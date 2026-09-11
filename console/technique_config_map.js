@@ -63,7 +63,13 @@ const TECHNIQUE_CONFIG_MAP = Object.freeze({
   'T1490': { configKey: 'shadow_copy', detector: 'shadow_copy_detector.cpp' },
   'T1497': { configKey: 'anti_analysis', detector: 'anti_analysis_detector.cpp' },
   'T1543.003': { configKey: 'service_dll_hijack', detector: 'service_dll_hijack_detector.cpp' },
+  // T1546.005 - WMI Event Subscription: covered by wmi_persistence detector and persist_burst (EDR-407)
+  'T1546.005': { configKey: 'persist_burst', detector: 'persistence_burst_detector.cpp' },
   'T1547.001': { configKey: 'registry_persistence', detector: 'registry_persistence_detector.cpp' },
+  // T1558.004 - Steal or Forge Kerberos Tickets: AS-REP Roasting: as_rep_roast detector (EDR-406)
+  'T1558.004': { configKey: 'as_rep_roast', detector: 'as_rep_roast_detector.cpp' },
+  // T1003.003 - OS Credential Dumping: NTDS: ntds_dit detector (EDR-379)
+  'T1003.003': { configKey: 'ntds_dit', detector: 'ntds_dit_detector.cpp' },
   'T1562.001': { configKey: 'av_tamper', detector: 'av_tamper_detector.cpp' },
   'T1562.004': { configKey: 'firewall_rule', detector: 'firewall_rule_detector.cpp' },
   // T1570 - Lateral Tool Transfer: no dedicated detector

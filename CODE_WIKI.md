@@ -1295,6 +1295,9 @@ ctest --test-dir build -C Release --output-on-failure
 | ShareChangeDetector | SHARE_CHANGE（enable_share_monitor 采集器） | 新增共享 20；隐藏共享(含$) +25；敏感路径（盘根/Users/Windows/ProgramData/Temp/Public/Inetpub/Sysvol） +30；修改敏感路径 +30；移除共享 10~15；print/ipc 忽略 | EDR-336 |
 | LocalAccountDetector | LOCAL_ACCOUNT（enable_local_account_monitor 采集器） | 新增本地用户 25；可疑用户名（admin/svc*/adm*/backup* 等） +30；全名含 admin +10；启用被禁用账户 +25；特权组(Administrators/Backup Operators/RDP Users 等)成员添加 35，可疑成员 +15 | EDR-337 |
 | ShadowCopyDetector | PROCESS_START（命令行） | vssadmin delete shadows /all 90 MALICIOUS；按卷删除 75；wmic shadowcopy delete 75；PowerShell Win32_ShadowCopy 移除 70；wbadmin delete catalog 70；bcdedit recoveryenabled off 60；卷影删除+关闭恢复组合 95 | EDR-348 |
+| NtdsDitDetector | PROCESS_START（命令行）+ FILE_READ（文件访问） | 命令面：卷影透视 90；ntdsutil IFM 85；esentutl / PowerShell 拷贝 80；拷贝工具 70；命令行引用 60。文件面：非系统进程读 `ntds.dit` 80（system32 / Windows 目录二进制豁免） | EDR-379 |
+| AsRepRoastDetector | TGT_REQUEST（4768 安全日志） | PreAuthType=0 单次 65 SUSPICIOUS；同源同账户重复 80~90 MALICIOUS；窗口内 3+ 不同无预认证账户 85 MALICIOUS（横扫） | EDR-406 |
+| PersistenceBurstDetector | REG_WRITE + SERVICE_CHANGE + TASK_SCHEDULER + WMI_EVENT（主机级窗口） | 服务创建/修改 35；Run/RunOnce 或 IFEO 启动键写 30；WMI 事件消费者订阅 25；计划任务注册/删除 20；3+ 不同机制 +20（上限 100）；与按 (pid,image) 聚合的 PersistenceChainDetector 互补 | EDR-407 |
 
 新增解析 EventID：4616（系统时间变更，EventData PreviousTime/NewTime 支持十进制与 0x 十六进制 FILETIME）、4728/4732/4756（组成员添加，TargetUserName=组名、MemberName/MemberSid=成员）、4719（审计策略变更）、1104（安全日志已满）。
 

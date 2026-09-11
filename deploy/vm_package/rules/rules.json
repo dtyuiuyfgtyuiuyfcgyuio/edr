@@ -1,0 +1,2954 @@
+{
+  "comment": "Custom JSON rule subset for the edr skeleton agent. NOT Sigma-compatible. Predicates per field: eq | contains | regex | not_regex; condition: all (default) | any. A leading (?i) in a regex maps to icase.",
+  "rules": [
+    {
+      "id": "EDR-031",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "match": {
+        "amsi_verdict": {
+          "eq": "detected"
+        }
+      }
+    },
+    {
+      "id": "EDR-001",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1059.001",
+        "T1059"
+      ],
+      "mitre_tactic": [
+        "Execution"
+      ],
+      "match": {
+        "image": {
+          "regex": "(?i)powershell(\\.exe)?$"
+        },
+        "command_line": {
+          "contains": "-enc"
+        }
+      }
+    },
+    {
+      "id": "EDR-002",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1218.011",
+        "T1204"
+      ],
+      "mitre_tactic": [
+        "Execution",
+        "Defense Evasion"
+      ],
+      "match": {
+        "image": {
+          "regex": "rundll32\\.exe$"
+        },
+        "parent_image": {
+          "not_regex": "explorer\\.exe$"
+        }
+      }
+    },
+    {
+      "id": "EDR-003",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1505.003",
+        "T1204"
+      ],
+      "mitre_tactic": [
+        "Execution",
+        "Defense Evasion"
+      ],
+      "match": {
+        "type": {
+          "eq": "FILE_CREATE"
+        },
+        "file_path": {
+          "regex": "(?i)\\\\(Temp|AppData\\\\Local\\\\Temp)\\\\[^\\\\]+\\.(exe|dll)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-004",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1547.001"
+      ],
+      "mitre_tactic": [
+        "Persistence",
+        "Privilege Escalation"
+      ],
+      "match": {
+        "type": {
+          "eq": "REG_WRITE"
+        },
+        "reg_key": {
+          "contains": "\\CurrentVersion\\Run"
+        }
+      }
+    },
+    {
+      "id": "EDR-005",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1071.001"
+      ],
+      "mitre_tactic": [
+        "Command and Control"
+      ],
+      "match": {
+        "type": {
+          "eq": "NET_CONNECT"
+        },
+        "dst_port": {
+          "regex": "^(4444|6666|1337|31337)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-006",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1059.003",
+        "T1204.002"
+      ],
+      "mitre_tactic": [
+        "Execution"
+      ],
+      "match": {
+        "type": {
+          "eq": "PROCESS_START"
+        },
+        "image": {
+          "regex": "(?i)cmd\\.exe$"
+        },
+        "command_line": {
+          "contains": " /c "
+        },
+        "parent_image": {
+          "regex": "(?i)(winword|excel|powerpnt|outlook)\\.exe$"
+        }
+      }
+    },
+    {
+      "id": "EDR-007",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1218.010"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion",
+        "Execution"
+      ],
+      "match": {
+        "type": {
+          "eq": "PROCESS_START"
+        },
+        "image": {
+          "regex": "(?i)regsvr32\\.exe$"
+        },
+        "command_line": {
+          "contains": "/s"
+        }
+      }
+    },
+    {
+      "id": "EDR-008",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1218.005"
+      ],
+      "mitre_tactic": [
+        "Execution",
+        "Defense Evasion"
+      ],
+      "match": {
+        "type": {
+          "eq": "PROCESS_START"
+        },
+        "image": {
+          "regex": "(?i)mshta\\.exe$"
+        }
+      }
+    },
+    {
+      "id": "EDR-009",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1204.001"
+      ],
+      "mitre_tactic": [
+        "Execution"
+      ],
+      "match": {
+        "type": {
+          "eq": "PROCESS_START"
+        },
+        "image": {
+          "regex": "(?i)wscript\\.exe$"
+        },
+        "parent_image": {
+          "not_regex": "(?i)explorer\\.exe$"
+        }
+      }
+    },
+    {
+      "id": "EDR-010",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1218.011",
+        "T1059.001"
+      ],
+      "mitre_tactic": [
+        "Execution",
+        "Defense Evasion"
+      ],
+      "match": {
+        "type": {
+          "eq": "PROCESS_START"
+        },
+        "image": {
+          "regex": "(?i)rundll32\\.exe$"
+        },
+        "command_line": {
+          "regex": "(?i)(javascript|http|url)"
+        }
+      }
+    },
+    {
+      "id": "EDR-011",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1053.005"
+      ],
+      "mitre_tactic": [
+        "Persistence",
+        "Privilege Escalation"
+      ],
+      "match": {
+        "type": {
+          "eq": "PROCESS_START"
+        },
+        "image": {
+          "regex": "(?i)schtasks\\.exe$"
+        },
+        "command_line": {
+          "regex": "(?i)/(create|change)\\b"
+        }
+      }
+    },
+    {
+      "id": "EDR-012",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1218.004"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "match": {
+        "type": {
+          "eq": "PROCESS_START"
+        },
+        "image": {
+          "regex": "(?i)certutil\\.exe$"
+        },
+        "command_line": {
+          "contains": "-urlcache"
+        }
+      }
+    },
+    {
+      "id": "EDR-013",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1057"
+      ],
+      "mitre_tactic": [
+        "Discovery"
+      ],
+      "match": {
+        "type": {
+          "eq": "REG_WRITE"
+        },
+        "reg_key": {
+          "regex": "(?i)\\\\(Categories|Policy)\\\\"
+        }
+      }
+    },
+    {
+      "id": "EDR-014",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1055"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion",
+        "Privilege Escalation"
+      ],
+      "match": {
+        "type": {
+          "eq": "PROCESS_ACCESS"
+        },
+        "cross_process": {
+          "eq": "true"
+        },
+        "access_create_thread": {
+          "eq": "true"
+        },
+        "access_vm_operation": {
+          "eq": "true"
+        },
+        "access_vm_write": {
+          "eq": "true"
+        }
+      }
+    },
+    {
+      "id": "EDR-015",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1543.003"
+      ],
+      "mitre_tactic": [
+        "Persistence",
+        "Privilege Escalation"
+      ],
+      "match": {
+        "type": {
+          "eq": "PROCESS_START"
+        },
+        "image": {
+          "regex": "(?i)svchost\\.exe$"
+        },
+        "parent_image": {
+          "not_regex": "(?i)services\\.exe$"
+        }
+      }
+    },
+    {
+      "id": "EDR-016",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1003.001"
+      ],
+      "mitre_tactic": [
+        "Credential Access"
+      ],
+      "match": {
+        "type": {
+          "eq": "PROCESS_ACCESS"
+        },
+        "cross_process": {
+          "eq": "true"
+        },
+        "target_image": {
+          "regex": "(?i)\\\\lsass\\.exe$"
+        },
+        "access_vm_read": {
+          "eq": "true"
+        }
+      }
+    },
+    {
+      "id": "EDR-017",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1543.003"
+      ],
+      "mitre_tactic": [
+        "Persistence",
+        "Privilege Escalation"
+      ],
+      "match": {
+        "type": {
+          "eq": "REG_WRITE"
+        },
+        "source": {
+          "eq": "sysmon"
+        },
+        "sysmon_event_id": {
+          "eq": "13"
+        },
+        "registry_operation": {
+          "regex": "(?i)^SetValue$"
+        },
+        "reg_key": {
+          "regex": "(?i)\\\\System\\\\CurrentControlSet\\\\Services\\\\[^\\\\]+\\\\ImagePath$"
+        }
+      }
+    },
+    {
+      "id": "EDR-018",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1053.005"
+      ],
+      "mitre_tactic": [
+        "Persistence",
+        "Privilege Escalation"
+      ],
+      "match": {
+        "type": {
+          "eq": "PROCESS_START"
+        },
+        "image": {
+          "regex": "(?i)(powershell|pwsh)\\.exe$"
+        },
+        "command_line": {
+          "regex": "(?i)(Register|Set|New)-ScheduledTask\\b"
+        }
+      }
+    },
+    {
+      "id": "EDR-019",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1053.005"
+      ],
+      "mitre_tactic": [
+        "Persistence",
+        "Privilege Escalation"
+      ],
+      "match": {
+        "type": {
+          "eq": "FILE_CREATE"
+        },
+        "source": {
+          "eq": "sysmon"
+        },
+        "sysmon_event_id": {
+          "eq": "11"
+        },
+        "file_path": {
+          "regex": "(?i)\\\\Windows\\\\System32\\\\Tasks\\\\"
+        }
+      }
+    },
+    {
+      "id": "SF-001",
+      "severity": "critical",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [],
+      "mitre_tactic": [],
+      "match": {
+        "silverfox_family": {
+          "eq": "SilverFox"
+        },
+        "silverfox_confidence": {
+          "eq": "high"
+        }
+      }
+    },
+    {
+      "id": "SF-002",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [],
+      "mitre_tactic": [],
+      "match": {
+        "silverfox_family": {
+          "eq": "SilverFox"
+        },
+        "silverfox_confidence": {
+          "eq": "medium"
+        },
+        "silverfox_evidence_count": {
+          "regex": "^([2-9]|[1-9]\\d+)$"
+        }
+      }
+    },
+    {
+      "id": "SF-003",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1204.002",
+        "T1218.011"
+      ],
+      "mitre_tactic": [
+        "Execution",
+        "Defense Evasion"
+      ],
+      "match": {
+        "silverfox_family": {
+          "eq": "SilverFox"
+        },
+        "silverfox_signals": {
+          "contains": "FAKE_INSTALLER_CHAIN"
+        }
+      }
+    },
+    {
+      "id": "SF-004",
+      "severity": "critical",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [],
+      "mitre_tactic": [],
+      "match": {
+        "silverfox_family": {
+          "eq": "SilverFox"
+        },
+        "silverfox_signals": {
+          "regex": "VERIFIED_(HASH|CERTIFICATE|NETWORK)_IOC"
+        }
+      }
+    },
+    {
+      "id": "SF-005",
+      "severity": "critical",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1574.002"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "match": {
+        "silverfox_family": {
+          "eq": "SilverFox"
+        },
+        "silverfox_signals": {
+          "contains": "CORRELATED_USER_WRITABLE_SIDELOAD"
+        }
+      }
+    },
+    {
+      "id": "SF-006",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1562.001"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "match": {
+        "silverfox_family": {
+          "eq": "SilverFox"
+        },
+        "silverfox_signals": {
+          "contains": "CORRELATED_DEFENDER_TAMPER"
+        }
+      }
+    },
+    {
+      "id": "SF-007",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1053.005",
+        "T1547.001"
+      ],
+      "mitre_tactic": [
+        "Persistence"
+      ],
+      "match": {
+        "silverfox_family": {
+          "eq": "SilverFox"
+        },
+        "silverfox_signals": {
+          "regex": "CORRELATED_(TASK|RUNKEY)_PERSISTENCE"
+        }
+      }
+    },
+    {
+      "id": "SF-008",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1055",
+        "T1105"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion",
+        "Command and Control"
+      ],
+      "match": {
+        "silverfox_family": {
+          "eq": "SilverFox"
+        },
+        "silverfox_signals": {
+          "contains": "POST_INJECTION_NETWORK"
+        }
+      }
+    },
+    {
+      "id": "SF-009",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1036.005"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "match": {
+        "silverfox_family": {
+          "eq": "SilverFox"
+        },
+        "silverfox_signals": {
+          "contains": "MASQUERADED_SYSTEM_BINARY"
+        }
+      }
+    },
+    {
+      "id": "SF-010",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [],
+      "mitre_tactic": [],
+      "match": {
+        "silverfox_family": {
+          "eq": "SilverFox"
+        },
+        "silverfox_confidence": {
+          "eq": "high"
+        },
+        "silverfox_evidence_count": {
+          "regex": "^([3-9]|[1-9]\\d+)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-020",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1543.003"
+      ],
+      "mitre_tactic": [
+        "Persistence",
+        "Privilege Escalation"
+      ],
+      "match": {
+        "type": {
+          "eq": "SERVICE_INSTALL"
+        },
+        "operation_type": {
+          "eq": "SERVICE_INSTALL"
+        },
+        "service_image_path": {
+          "regex": "(?i)(\\\\Temp\\\\|\\\\ProgramData\\\\|\\\\AppData\\\\)"
+        }
+      }
+    },
+    {
+      "id": "EDR-021",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1136",
+        "T1078",
+        "T1098"
+      ],
+      "mitre_tactic": [
+        "Persistence",
+        "Privilege Escalation",
+        "Credential Access"
+      ],
+      "match": {
+        "type": {
+          "eq": "ACCOUNT_CHANGE"
+        },
+        "operation_type": {
+          "eq": "ACCOUNT_CREATE"
+        }
+      }
+    },
+    {
+      "id": "EDR-022",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1110",
+        "T1110.001"
+      ],
+      "mitre_tactic": [
+        "Credential Access"
+      ],
+      "match": {
+        "type": {
+          "eq": "LOGON"
+        },
+        "operation_type": {
+          "eq": "LOGON_FAILURE"
+        },
+        "logon_type": {
+          "eq": "3"
+        },
+        "status": {
+          "eq": "0xc000006d"
+        }
+      }
+    },
+    {
+      "id": "EDR-023",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1546.003"
+      ],
+      "mitre_tactic": [
+        "Persistence",
+        "Privilege Escalation"
+      ],
+      "match": {
+        "type": {
+          "eq": "WMI_EVENT"
+        },
+        "operation_type": {
+          "eq": "TEMPORARY_EVENT_SUBSCRIPTION"
+        },
+        "wmi_query": {
+          "regex": "(?i)(RegistryValueChange|RegistryKeyChange|__InstanceCreation|__InstanceDeletion|Win32_Process\\b|Startup)"
+        }
+      }
+    },
+    {
+      "id": "EDR-024",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1546.003",
+        "T1105"
+      ],
+      "mitre_tactic": [
+        "Persistence",
+        "Privilege Escalation",
+        "Command and Control"
+      ],
+      "match": {
+        "type": {
+          "eq": "WMI_EVENT"
+        },
+        "operation_type": {
+          "eq": "PROVIDER_LOAD"
+        },
+        "wmi_provider_path": {
+          "regex": "(?i)(\\\\Temp\\\\|\\\\AppData\\\\)"
+        }
+      }
+    },
+    {
+      "id": "EDR-025",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1070.001"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "match": {
+        "type": {
+          "eq": "PROCESS_START"
+        },
+        "image": {
+          "regex": "(?i)(^|[\\\\/])wevtutil\\.exe$"
+        },
+        "command_line": {
+          "regex": "(?i)(^|[ \\t])(cl|clear-log)([ \\t]|$)"
+        }
+      }
+    },
+    {
+      "id": "EDR-026",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1490"
+      ],
+      "mitre_tactic": [
+        "Impact"
+      ],
+      "match": {
+        "type": {
+          "eq": "PROCESS_START"
+        },
+        "image": {
+          "regex": "(?i)(^|[\\\\/])vssadmin\\.exe$"
+        },
+        "command_line": {
+          "regex": "(?i)(^|[ \\t])delete[ \\t]+shadows([ \\t]|$)"
+        }
+      }
+    },
+    {
+      "id": "EDR-027",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1553.006"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "match": {
+        "type": {
+          "eq": "PROCESS_START"
+        },
+        "image": {
+          "regex": "(?i)(^|[\\\\/])bcdedit\\.exe$"
+        },
+        "command_line": {
+          "regex": "(?i)(^|[ \\t])(testsigning[ \\t]+on|nointegritychecks[ \\t]+on)([ \\t]|$)"
+        }
+      }
+    },
+    {
+      "id": "EDR-028",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1490"
+      ],
+      "mitre_tactic": [
+        "Impact"
+      ],
+      "match": {
+        "type": {
+          "eq": "PROCESS_START"
+        },
+        "image": {
+          "regex": "(?i)(^|[\\\\/])bcdedit\\.exe$"
+        },
+        "command_line": {
+          "regex": "(?i)(^|[ \\t])recoveryenabled[ \\t]+no([ \\t]|$)"
+        }
+      }
+    },
+    {
+      "id": "EDR-029",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1218.007"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "match": {
+        "type": {
+          "eq": "PROCESS_START"
+        },
+        "image": {
+          "regex": "(?i)(^|[\\\\/])msiexec\\.exe$"
+        },
+        "command_line": {
+          "regex": "(?i)(^|[ \\t\"=])https?://[^ \\t\"]+"
+        }
+      }
+    },
+    {
+      "id": "EDR-030",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1127.001"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion",
+        "Execution"
+      ],
+      "match": {
+        "type": {
+          "eq": "PROCESS_START"
+        },
+        "image": {
+          "regex": "(?i)(^|[\\\\/])msbuild\\.exe$"
+        },
+        "command_line": {
+          "regex": "(?i)(\"[A-Z]:[\\\\/][^\"\\r\\n]*[\\\\/](Temp|AppData)[\\\\/][^\"\\r\\n]*\\.(proj|csproj|xml)\"|\"%(TEMP|TMP|APPDATA|LOCALAPPDATA)%[\\\\/][^\"\\r\\n]*\\.(proj|csproj|xml)\"|[A-Z]:[\\\\/][^ \\t\"\\r\\n]*[\\\\/](Temp|AppData)[\\\\/][^ \\t\"\\r\\n]*\\.(proj|csproj|xml)([ \\t]|$)|%(TEMP|TMP|APPDATA|LOCALAPPDATA)%[\\\\/][^ \\t\"\\r\\n]*\\.(proj|csproj|xml)([ \\t]|$))"
+        }
+      }
+    },
+    {
+      "id": "EDR-032",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1053.005"
+      ],
+      "mitre_tactic": [
+        "Persistence",
+        "Privilege Escalation"
+      ],
+      "match": {
+        "type": {
+          "eq": "TASK_SCHEDULER"
+        },
+        "operation_type": {
+          "eq": "TASK_REGISTERED"
+        },
+        "task_name": {
+          "not_regex": "(?i)^\\\\Microsoft\\\\"
+        }
+      }
+    },
+    {
+      "id": "EDR-033",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1053.005"
+      ],
+      "mitre_tactic": [
+        "Persistence"
+      ],
+      "match": {
+        "type": {
+          "eq": "TASK_SCHEDULER"
+        },
+        "operation_type": {
+          "eq": "TASK_UPDATED"
+        },
+        "task_name": {
+          "not_regex": "(?i)^\\\\Microsoft\\\\"
+        }
+      }
+    },
+    {
+      "id": "EDR-034",
+      "severity": "low",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [
+        "T1053.005",
+        "T1070"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion",
+        "Persistence"
+      ],
+      "match": {
+        "type": {
+          "eq": "TASK_SCHEDULER"
+        },
+        "operation_type": {
+          "eq": "TASK_DELETED"
+        },
+        "task_name": {
+          "not_regex": "(?i)^\\\\Microsoft\\\\"
+        }
+      }
+    },
+    {
+      "id": "EDR-035",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1547.001"
+      ],
+      "mitre_tactic": [
+        "Persistence"
+      ],
+      "match": {
+        "type": {
+          "eq": "FILE_CREATE"
+        },
+        "source": {
+          "eq": "startup_folder_watch"
+        }
+      }
+    },
+    {
+      "id": "EDR-036",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1547.001"
+      ],
+      "mitre_tactic": [
+        "Persistence"
+      ],
+      "match": {
+        "type": {
+          "eq": "FILE_CREATE"
+        },
+        "source": {
+          "eq": "startup_folder_watch"
+        },
+        "file_path": {
+          "regex": "(?i)\\.(exe|dll|scr|bat|cmd|ps1|vbs|js|jse|lnk|hta)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-069",
+      "severity": "low",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [
+        "T1070.004"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "match": {
+        "type": {
+          "eq": "FILE_DELETE"
+        },
+        "source": {
+          "eq": "startup_folder_watch"
+        }
+      }
+    },
+    {
+      "id": "EDR-070",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1070.004",
+        "T1547.001"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion",
+        "Persistence"
+      ],
+      "match": {
+        "type": {
+          "eq": "FILE_DELETE"
+        },
+        "source": {
+          "eq": "startup_folder_watch"
+        },
+        "file_path": {
+          "regex": "(?i)\\.(exe|dll|scr|bat|cmd|ps1|vbs|js|jse|lnk|hta)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-037",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1546.012"
+      ],
+      "mitre_tactic": [
+        "Persistence",
+        "Privilege Escalation"
+      ],
+      "match": {
+        "type": {
+          "eq": "REG_WRITE"
+        },
+        "reg_key": {
+          "regex": "(?i)Image File Execution Options\\\\[^\\\\]+\\\\Debugger$"
+        }
+      }
+    },
+    {
+      "id": "EDR-038",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1547.004"
+      ],
+      "mitre_tactic": [
+        "Persistence"
+      ],
+      "match": {
+        "type": {
+          "eq": "REG_WRITE"
+        },
+        "reg_key": {
+          "regex": "(?i)\\\\Winlogon\\\\(Shell|Userinit)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-039",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1574.001",
+        "T1105"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion",
+        "Persistence"
+      ],
+      "match": {
+        "type": {
+          "eq": "IMAGE_LOAD"
+        },
+        "image_load_type": {
+          "eq": "load"
+        },
+        "image_loaded": {
+          "regex": "(?i)\\\\(Temp|AppData\\\\Local\\\\Temp|AppData\\\\Roaming|ProgramData|Downloads|Public)\\\\[^\\\\]+\\.(dll|sys)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-040",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1574.001"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion",
+        "Privilege Escalation"
+      ],
+      "match": {
+        "type": {
+          "eq": "IMAGE_LOAD"
+        },
+        "image_load_type": {
+          "eq": "load"
+        },
+        "image_loaded": {
+          "regex": "(?i)\\\\(Temp|AppData)\\\\[^\\\\]+\\.(dll|sys)$"
+        },
+        "pid": {
+          "not_regex": "^$"
+        }
+      }
+    },
+    {
+      "id": "EDR-041",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1574.001",
+        "T1105"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion",
+        "Command and Control"
+      ],
+      "match": {
+        "type": {
+          "eq": "IMAGE_LOAD"
+        },
+        "image_load_type": {
+          "eq": "load"
+        },
+        "image_loaded": {
+          "regex": "(?i)^\\\\\\\\[^\\\\]"
+        }
+      }
+    },
+    {
+      "id": "EDR-042",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1068"
+      ],
+      "mitre_tactic": [
+        "Privilege Escalation"
+      ],
+      "match": {
+        "type": {
+          "eq": "IMAGE_LOAD"
+        },
+        "image_load_type": {
+          "eq": "load"
+        },
+        "image_loaded": {
+          "regex": "(?i)\\.(sys)$",
+          "not_regex": "(?i)\\\\(System32\\\\drivers|SysWOW64\\\\drivers|Windows\\\\WinSxS|Windows\\\\assembly)\\\\"
+        }
+      }
+    },
+    {
+      "id": "EDR-043",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1078",
+        "T1134"
+      ],
+      "mitre_tactic": [
+        "Privilege Escalation",
+        "Defense Evasion"
+      ],
+      "match": {
+        "type": {
+          "eq": "PRIVILEGE"
+        },
+        "privilege_operation": {
+          "eq": "SENSITIVE_USED"
+        },
+        "privilege_list": {
+          "contains": "SeDebug"
+        }
+      }
+    },
+    {
+      "id": "EDR-044",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1134.002",
+        "T1134"
+      ],
+      "mitre_tactic": [
+        "Privilege Escalation",
+        "Defense Evasion"
+      ],
+      "match": {
+        "type": {
+          "eq": "PRIVILEGE"
+        },
+        "privilege_operation": {
+          "eq": "TOKEN_ADJUSTED"
+        },
+        "privilege_list": {
+          "regex": "(?i)(SeCreateToken|SeAssignPrimaryToken|SeTcb|SeTrustedCredManAccess)"
+        }
+      }
+    },
+    {
+      "id": "EDR-045",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1078",
+        "T1134"
+      ],
+      "mitre_tactic": [
+        "Privilege Escalation"
+      ],
+      "match": {
+        "type": {
+          "eq": "PRIVILEGE"
+        },
+        "privilege_operation": {
+          "eq": "SENSITIVE_USED"
+        },
+        "privilege_list": {
+          "regex": "(?i)(SeTcb|SeAudit|SeTrustedCredManAccess)"
+        }
+      }
+    },
+    {
+      "id": "EDR-046",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1134.002"
+      ],
+      "mitre_tactic": [
+        "Privilege Escalation",
+        "Defense Evasion"
+      ],
+      "match": {
+        "type": {
+          "eq": "PRIVILEGE"
+        },
+        "privilege_operation": {
+          "eq": "SENSITIVE_USED"
+        },
+        "privilege_list": {
+          "contains": "SeImpersonate"
+        },
+        "process_name": {
+          "not_regex": "(?i)(winlogon|lsass|services|svchost|smss|csrss|wininit|System)\\.exe$"
+        }
+      }
+    },
+    {
+      "id": "EDR-047",
+      "severity": "low",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [
+        "T1134"
+      ],
+      "mitre_tactic": [
+        "Privilege Escalation"
+      ],
+      "match": {
+        "type": {
+          "eq": "PRIVILEGE"
+        },
+        "privilege_operation": {
+          "eq": "TOKEN_ADJUSTED"
+        },
+        "privilege_list": {
+          "regex": "(?i)(SeDebug|SeAssignPrimaryToken|SeTcb)"
+        }
+      }
+    },
+    {
+      "id": "EDR-048",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1574.001",
+        "T1055.001"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "match": {
+        "type": {
+          "eq": "IMAGE_LOAD"
+        },
+        "image_load_type": {
+          "eq": "load"
+        },
+        "image_loaded": {
+          "regex": "(?i)^[A-Z]:\\\\[^\\\\]+\\.(dll|sys)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-049",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1059.001",
+        "T1105"
+      ],
+      "mitre_tactic": [
+        "Execution",
+        "Command and Control"
+      ],
+      "match": {
+        "type": {
+          "eq": "POWERSHELL_SCRIPT"
+        },
+        "script_block_text": {
+          "regex": "(?i)(Net\\.WebClient|Invoke-WebRequest|Start-BitsTransfer|Download(String|File)|System\\.Net\\.Http\\.HttpClient)"
+        }
+      }
+    },
+    {
+      "id": "EDR-050",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1562.001"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "match": {
+        "type": {
+          "eq": "POWERSHELL_SCRIPT"
+        },
+        "script_block_text": {
+          "regex": "(?i)(Amsi(Utils|ScanBuffer|Context)|amsi(InitFailed))"
+        }
+      }
+    },
+    {
+      "id": "EDR-051",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1055",
+        "T1620"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion",
+        "Execution"
+      ],
+      "match": {
+        "type": {
+          "eq": "POWERSHELL_SCRIPT"
+        },
+        "script_block_text": {
+          "regex": "(?i)(Reflection\\.Assembly.{0,32}Load|Virtual(Alloc)|Write(ProcessMemory)|Create(RemoteThread))"
+        }
+      }
+    },
+    {
+      "id": "EDR-052",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1055"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion",
+        "Privilege Escalation"
+      ],
+      "match": {
+        "type": {
+          "eq": "THREAD_CREATE"
+        },
+        "remote_thread": {
+          "eq": "true"
+        }
+      }
+    },
+    {
+      "id": "EDR-053",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1055"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion",
+        "Privilege Escalation"
+      ],
+      "match": {
+        "type": {
+          "eq": "THREAD_CREATE"
+        },
+        "remote_thread": {
+          "eq": "true"
+        },
+        "target_image": {
+          "regex": "(?i)\\\\(svchost|winlogon|services|csrss|smss|wininit|spoolsv|explorer)\\.exe$"
+        }
+      }
+    },
+    {
+      "id": "EDR-054",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1055",
+        "T1003.001"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion",
+        "Credential Access"
+      ],
+      "match": {
+        "type": {
+          "eq": "THREAD_CREATE"
+        },
+        "remote_thread": {
+          "eq": "true"
+        },
+        "target_image": {
+          "regex": "(?i)\\\\lsass\\.exe$"
+        }
+      }
+    },
+    {
+      "id": "EDR-055",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1055.001"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "match": {
+        "type": {
+          "eq": "THREAD_CREATE"
+        },
+        "source": {
+          "eq": "sysmon"
+        },
+        "sysmon_event_id": {
+          "eq": "8"
+        },
+        "start_module": {
+          "eq": ""
+        }
+      }
+    },
+    {
+      "id": "EDR-056",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1055"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion",
+        "Privilege Escalation"
+      ],
+      "match": {
+        "type": {
+          "eq": "PROCESS_ACCESS"
+        },
+        "cross_process": {
+          "eq": "true"
+        },
+        "access_create_thread": {
+          "eq": "true"
+        },
+        "access_vm_operation": {
+          "eq": "true"
+        }
+      }
+    },
+    {
+      "id": "EDR-057",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1055"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "match": {
+        "type": {
+          "eq": "PROCESS_ACCESS"
+        },
+        "cross_process": {
+          "eq": "true"
+        },
+        "access_duplicate_handle": {
+          "eq": "true"
+        }
+      }
+    },
+    {
+      "id": "EDR-058",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1003.001"
+      ],
+      "mitre_tactic": [
+        "Credential Access"
+      ],
+      "match": {
+        "type": {
+          "eq": "PROCESS_ACCESS"
+        },
+        "cross_process": {
+          "eq": "true"
+        },
+        "target_image": {
+          "regex": "(?i)\\\\lsass\\.exe$"
+        },
+        "access_query_information": {
+          "eq": "true"
+        }
+      }
+    },
+    {
+      "id": "EDR-059",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1055",
+        "T1055.002"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion",
+        "Privilege Escalation"
+      ],
+      "match": {
+        "type": {
+          "eq": "PROCESS_ACCESS"
+        },
+        "cross_process": {
+          "eq": "true"
+        },
+        "access_vm_read": {
+          "eq": "true"
+        },
+        "access_vm_write": {
+          "eq": "true"
+        },
+        "access_vm_operation": {
+          "eq": "true"
+        }
+      }
+    },
+    {
+      "id": "EDR-060",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1003.001"
+      ],
+      "mitre_tactic": [
+        "Credential Access"
+      ],
+      "match": {
+        "type": {
+          "eq": "PROCESS_READ"
+        },
+        "cross_process": {
+          "eq": "true"
+        },
+        "target_image": {
+          "regex": "(?i)\\\\lsass\\.exe$"
+        }
+      }
+    },
+    {
+      "id": "EDR-061",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1003"
+      ],
+      "mitre_tactic": [
+        "Credential Access"
+      ],
+      "match": {
+        "type": {
+          "eq": "PROCESS_READ"
+        },
+        "cross_process": {
+          "eq": "true"
+        },
+        "target_image": {
+          "regex": "(?i)\\\\(winlogon|csrss|wininit)\\.exe$"
+        }
+      }
+    },
+    {
+      "id": "EDR-062",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1003.002"
+      ],
+      "mitre_tactic": [
+        "Credential Access"
+      ],
+      "match": {
+        "type": {
+          "eq": "FILE_READ"
+        },
+        "file_path": {
+          "regex": "(?i)\\\\(SAM|SECURITY|SYSTEM)$"
+        },
+        "image": {
+          "not_regex": "(?i)(System|TrustedInstaller\\.exe|svchost\\.exe)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-063",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1003.001"
+      ],
+      "mitre_tactic": [
+        "Credential Access"
+      ],
+      "match": {
+        "type": {
+          "eq": "PROCESS_START"
+        },
+        "command_line": {
+          "regex": "(?i)(mimikatz|sekurlsa|procdump.{0,20}-ma|comsvcs\\.dll.{0,40}MiniDump)"
+        }
+      }
+    },
+    {
+      "id": "EDR-064",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1055.004"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion",
+        "Privilege Escalation"
+      ],
+      "match": {
+        "type": {
+          "eq": "APC_INJECT"
+        },
+        "cross_process": {
+          "eq": "true"
+        }
+      }
+    },
+    {
+      "id": "EDR-065",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1055.004"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "match": {
+        "type": {
+          "eq": "APC_INJECT"
+        },
+        "cross_process": {
+          "eq": "true"
+        },
+        "target_image": {
+          "regex": "(?i)\\\\(lsass|svchost|winlogon|explorer)\\.exe$"
+        }
+      }
+    },
+    {
+      "id": "EDR-066",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1055.005"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "match": {
+        "type": {
+          "eq": "CONTEXT_CHANGE"
+        },
+        "cross_process": {
+          "eq": "true"
+        }
+      }
+    },
+    {
+      "id": "EDR-067",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1055.002"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion",
+        "Privilege Escalation"
+      ],
+      "match": {
+        "type": {
+          "eq": "MEMORY_WRITE"
+        },
+        "cross_process": {
+          "eq": "true"
+        },
+        "target_image": {
+          "regex": "(?i)\\\\(lsass|svchost|winlogon)\\.exe$"
+        }
+      }
+    },
+    {
+      "id": "EDR-068",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1055.002"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "match": {
+        "type": {
+          "eq": "MEMORY_WRITE"
+        },
+        "cross_process": {
+          "eq": "true"
+        }
+      }
+    },
+    {
+      "id": "EDR-071",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1197",
+        "T1105"
+      ],
+      "mitre_tactic": [
+        "Persistence",
+        "Command and Control"
+      ],
+      "comments": "Data sources: PROCESS_START from ETW/poll/imonitor/sysmon.",
+      "match": {
+        "type": {
+          "eq": "PROCESS_START"
+        },
+        "image": {
+          "regex": "(?i)(^|[\\\\/])bitsadmin\\.exe$"
+        },
+        "command_line": {
+          "regex": "(?i)(/transfer|/create)"
+        }
+      }
+    },
+    {
+      "id": "EDR-072",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1197"
+      ],
+      "mitre_tactic": [
+        "Persistence"
+      ],
+      "comments": "Data sources: FILE_CREATE from file_fallback/startup_watch/sysmon ID 11/imonitor/driver (future).",
+      "match": {
+        "type": {
+          "eq": "FILE_CREATE"
+        },
+        "file_path": {
+          "regex": "(?i)ProgramData\\\\Microsoft\\\\Network\\\\Downloader"
+        },
+        "image": {
+          "not_regex": "(?i)svchost\\.exe$"
+        }
+      }
+    },
+    {
+      "id": "EDR-073",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1003.001"
+      ],
+      "mitre_tactic": [
+        "Credential Access"
+      ],
+      "comments": "Data sources: PROCESS_READ only from imonitor credential monitor (off by default).",
+      "match": {
+        "type": {
+          "eq": "PROCESS_READ"
+        },
+        "cross_process": {
+          "eq": "true"
+        },
+        "target_image": {
+          "regex": "(?i)lsass\\.exe$"
+        },
+        "memory_size": {
+          "regex": "^([4-9][0-9]{6}|[1-9][0-9]{7,})$"
+        }
+      }
+    },
+    {
+      "id": "EDR-074",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1490"
+      ],
+      "mitre_tactic": [
+        "Impact"
+      ],
+      "comments": "Data sources: REG_WRITE from driver reg/reg_watch/sysmon IDs 12-14.",
+      "match": {
+        "type": {
+          "eq": "REG_WRITE"
+        },
+        "reg_key": {
+          "regex": "(?i)SystemRestore\\\\"
+        },
+        "reg_value": {
+          "regex": "(?i)DisableSR"
+        }
+      }
+    },
+    {
+      "id": "EDR-075",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1562.004"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "comments": "Data sources: REG_WRITE from driver reg/reg_watch/sysmon IDs 12-14; the driver reg callback only reports Run/RunOnce/Services keys, so a driver-only deployment never triggers this rule (sysmon/reg_watch required).",
+      "match": {
+        "type": {
+          "eq": "REG_WRITE"
+        },
+        "reg_key": {
+          "regex": "(?i)\\\\(MpsSvc|BFE|mpssvc)\\\\Start$"
+        }
+      }
+    },
+    {
+      "id": "EDR-076",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1562.004"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "comments": "Data sources: PROCESS_START from all process sources.",
+      "match": {
+        "type": {
+          "eq": "PROCESS_START"
+        },
+        "image": {
+          "regex": "(?i)(^|[\\\\/])netsh\\.exe$"
+        },
+        "command_line": {
+          "regex": "(?i)advfirewall.{0,80}state[^a-z]{0,4}off"
+        }
+      }
+    },
+    {
+      "id": "EDR-077",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1562.001"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "comments": "Data sources: REG_WRITE from driver reg/reg_watch/sysmon IDs 12-14; driver-only deployments do not trigger (same limitation as EDR-075).",
+      "match": {
+        "type": {
+          "eq": "REG_WRITE"
+        },
+        "reg_key": {
+          "regex": "(?i)Windows Defender\\\\Real-Time Protection"
+        },
+        "reg_value": {
+          "regex": "(?i)(DisableRealtimeMonitoring|DisableAntiSpyware|DisableAntiVirus)"
+        }
+      }
+    },
+    {
+      "id": "EDR-078",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1053.005"
+      ],
+      "mitre_tactic": [
+        "Persistence",
+        "Privilege Escalation"
+      ],
+      "comments": "Data sources: PROCESS_START from all process sources.",
+      "match": {
+        "type": {
+          "eq": "PROCESS_START"
+        },
+        "image": {
+          "regex": "(?i)(^|[\\\\/])schtasks\\.exe$"
+        },
+        "command_line": {
+          "regex": "(?i)(/create|/change).{0,200}(/ru[ =]+system|/rl[ =]+highest)"
+        }
+      }
+    },
+    {
+      "id": "EDR-079",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1053.005"
+      ],
+      "mitre_tactic": [
+        "Persistence",
+        "Privilege Escalation"
+      ],
+      "comments": "Data sources: PROCESS_START from all process sources.",
+      "match": {
+        "type": {
+          "eq": "PROCESS_START"
+        },
+        "image": {
+          "regex": "(?i)(^|[\\\\/])(powershell|pwsh)\\.exe$"
+        },
+        "command_line": {
+          "regex": "(?i)(Register-ScheduledTask|New-ScheduledTask).{0,200}RunLevel.{0,60}(Highest|1)"
+        }
+      }
+    },
+    {
+      "id": "EDR-080",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1059.001",
+        "T1218"
+      ],
+      "mitre_tactic": [
+        "Execution",
+        "Defense Evasion"
+      ],
+      "comments": "Data sources: PROCESS_START from ETW/poll/imonitor/sysmon (the driver PROCESS_START event carries parent_image).",
+      "match": {
+        "type": {
+          "eq": "PROCESS_START"
+        },
+        "image": {
+          "regex": "(?i)(^|[\\\\/])(powershell|pwsh)\\.exe$"
+        },
+        "parent_image": {
+          "regex": "(?i)(chrome|msedge|firefox)\\.exe$"
+        }
+      }
+    },
+    {
+      "id": "EDR-081",
+      "severity": "medium",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [],
+      "mitre_tactic": [],
+      "comments": "Data sources: chain_score written by the BehaviorEnricher (behavior_enrich config, off by default); only fires when the enricher is enabled. Log action for first-version noise control.",
+      "match": {
+        "type": {
+          "eq": "PROCESS_START"
+        },
+        "chain_score": {
+          "regex": "^([6-9][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-082",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1071.004"
+      ],
+      "mitre_tactic": [
+        "Command and Control"
+      ],
+      "comments": "Data sources: DNS_QUERY from DNS ETW collector (enableDnsEtw config). Detects high-entropy subdomains typical of DNS tunneling / C2 beaconing.",
+      "match": {
+        "type": {
+          "eq": "DNS_QUERY"
+        },
+        "dns_entropy": {
+          "regex": "^(3\\.([5-9]|[1-9]\\d*)|[4-9]\\.\\d+)$"
+        },
+        "dns_subdomain_count": {
+          "regex": "^([5-9]|[1-9]\\d+)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-083",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1071.004"
+      ],
+      "mitre_tactic": [
+        "Command and Control"
+      ],
+      "comments": "Data sources: DNS_QUERY from DNS ETW collector. Detects excessive subdomain depth (e.g., many labels in query).",
+      "match": {
+        "type": {
+          "eq": "DNS_QUERY"
+        },
+        "dns_subdomain_count": {
+          "regex": "^(1[0-9]|[2-9]\\d+)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-084",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1071.004"
+      ],
+      "mitre_tactic": [
+        "Command and Control"
+      ],
+      "comments": "Data sources: DNS_QUERY from DNS ETW collector. Detects long domain labels (>52 chars) often used for data exfiltration.",
+      "match": {
+        "type": {
+          "eq": "DNS_QUERY"
+        },
+        "dns_max_label_length": {
+          "regex": "^([5-9][3-9]|[6-9]\\d+)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-085",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1071.004"
+      ],
+      "mitre_tactic": [
+        "Command and Control"
+      ],
+      "comments": "Data sources: DNS_QUERY from DNS ETW collector. Detects suspicious TXT record queries often used for C2 payload retrieval.",
+      "match": {
+        "type": {
+          "eq": "DNS_QUERY"
+        },
+        "dns_query_type": {
+          "eq": "TXT"
+        }
+      }
+    },
+    {
+      "id": "EDR-086",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1071.004"
+      ],
+      "mitre_tactic": [
+        "Command and Control"
+      ],
+      "comments": "Data sources: DNS_QUERY from DNS ETW collector. Detects non-standard DNS ports (not 53) which may indicate tunneling.",
+      "match": {
+        "type": {
+          "eq": "DNS_QUERY"
+        },
+        "dst_port": {
+          "not_regex": "^53$"
+        }
+      }
+    },
+    {
+      "id": "EDR-087",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1091",
+        "T1005"
+      ],
+      "mitre_tactic": [
+        "Initial Access",
+        "Collection"
+      ],
+      "comments": "Data sources: USB_DEVICE from the USB monitor collector (enable_usb_monitor, off by default). Detects new removable USB storage media; potential data exfiltration channel or malware propagation vector.",
+      "match": {
+        "type": {
+          "eq": "USB_DEVICE"
+        },
+        "usb_action": {
+          "eq": "added"
+        }
+      }
+    },
+    {
+      "id": "EDR-088",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1071.001"
+      ],
+      "mitre_tactic": [
+        "Command and Control"
+      ],
+      "comments": "Data sources: NET_LISTENER from the listener monitor collector (enable_listener_monitor, off by default). A process outside the normal system set opens a listening TCP port; possible backdoor / C2 listener.",
+      "match": {
+        "type": {
+          "eq": "NET_LISTENER"
+        },
+        "listener_action": {
+          "eq": "added"
+        },
+        "listener_protocol": {
+          "eq": "tcp"
+        },
+        "listener_process": {
+          "not_regex": "(?i)(svchost|lsass|services|winlogon|csrss|smss|wininit|System|spoolsv|SearchIndexer|WmiPrvSE|dllhost|taskhostw|sihost|RuntimeBroker|dwm|explorer|conhost|cmd)\\.exe$"
+        }
+      }
+    },
+    {
+      "id": "EDR-089",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1071.001",
+        "T1048"
+      ],
+      "mitre_tactic": [
+        "Command and Control",
+        "Exfiltration"
+      ],
+      "comments": "Data sources: NET_LISTENER from the listener monitor collector (off by default). A process begins listening on a non-standard high port; may indicate a staged C2 or exfiltration listener.",
+      "match": {
+        "type": {
+          "eq": "NET_LISTENER"
+        },
+        "listener_action": {
+          "eq": "added"
+        },
+        "listener_port": {
+          "regex": "^([4-9][0-9]{3}|[1-9][0-9]{4,})$"
+        }
+      }
+    },
+    {
+      "id": "EDR-090",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1543.003"
+      ],
+      "mitre_tactic": [
+        "Persistence",
+        "Privilege Escalation"
+      ],
+      "comments": "Data sources: SERVICE_CHANGE from the service monitor collector (enable_service_monitor, off by default). A service is created whose binary runs from a user-writable location; service persistence.",
+      "match": {
+        "type": {
+          "eq": "SERVICE_CHANGE"
+        },
+        "service_action": {
+          "eq": "added"
+        },
+        "service_image_path": {
+          "regex": "(?i)(\\\\Temp\\\\|\\\\ProgramData\\\\|\\\\AppData\\\\)"
+        }
+      }
+    },
+    {
+      "id": "EDR-091",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1562.001"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "comments": "Data sources: CRITICAL_PROCESS from the critical process monitor collector (enable_critical_process_monitor, off by default). A protected security process (e.g. Windows Defender) has been terminated or is missing.",
+      "match": {
+        "type": {
+          "eq": "CRITICAL_PROCESS"
+        },
+        "critical_process_action": {
+          "eq": "terminated"
+        }
+      }
+    },
+    {
+      "id": "EDR-103",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1555.003"
+      ],
+      "mitre_tactic": [
+        "Credential Access"
+      ],
+      "comments": "Data sources: FILE_READ from driver/minifilter/imonitor; PROCESS_START from all sources. Browser credential database access or credential decryption tools. Web browsers store passwords, cookies, and auto-fill data in encrypted local databases.",
+      "match": {
+        "type": {
+          "eq": "FILE_READ"
+        },
+        "file_path": {
+          "regex": "(?i)(Google\\\\Chrome\\\\User Data\\\\Default\\\\(Login Data|Cookies)|Mozilla\\\\Firefox\\\\Profiles\\\\.*\\\\(key4\\.db|logins\\.json)|Microsoft\\\\Edge\\\\User Data\\\\Default\\\\Login Data|BraveSoftware\\\\Brave-Browser\\\\User Data\\\\Default\\\\Login Data)"
+        }
+      }
+    },
+    {
+      "id": "EDR-104",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1003.002"
+      ],
+      "mitre_tactic": [
+        "Credential Access"
+      ],
+      "comments": "Data sources: FILE_READ from driver/minifilter/imonitor; PROCESS_START from all sources. SAM database or SYSTEM registry hive direct access. These files contain local account password hashes (LM/NTLM). Non-system processes reading these files indicate credential dumping.",
+      "match": {
+        "type": {
+          "eq": "FILE_READ"
+        },
+        "file_path": {
+          "regex": "(?i)\\\\System32\\\\config\\\\(SAM|SECURITY|SYSTEM)$"
+        },
+        "image": {
+          "not_regex": "(?i)(System|lsass\\.exe|svchost\\.exe|TrustedInstaller\\.exe|csrss\\.exe|wininit\\.exe|smss\\.exe)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-105",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1003"
+      ],
+      "mitre_tactic": [
+        "Credential Access"
+      ],
+      "comments": "Data sources: PROCESS_START from all sources. comsvcs.dll MiniDump pattern used to dump LSASS or other process memory without requiring procdump or mimikatz binaries on disk.",
+      "match": {
+        "type": {
+          "eq": "PROCESS_START"
+        },
+        "command_line": {
+          "regex": "(?i)(comsvcs\\.dll.*MiniDump|rundll32.*comsvcs|FullDump)"
+        }
+      }
+    },
+    {
+      "id": "EDR-106",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_tactic": [
+        "Execution"
+      ],
+      "comments": "Data source: Microsoft-Windows-Windows Defender/Operational event 1116. Defender reported a malware or potentially unwanted application detection. Review threat name, severity, path, process, and user context.",
+      "match": {
+        "type": {
+          "eq": "DEFENDER"
+        },
+        "operation_type": {
+          "eq": "MALWARE_DETECTED"
+        }
+      }
+    },
+    {
+      "id": "EDR-107",
+      "severity": "critical",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1562.001"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "comments": "Data source: Microsoft-Windows-Windows Defender/Operational event 5001. Defender real-time protection was disabled.",
+      "match": {
+        "type": {
+          "eq": "DEFENDER"
+        },
+        "operation_type": {
+          "eq": "REALTIME_PROTECTION_DISABLED"
+        }
+      }
+    },
+    {
+      "id": "EDR-108",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1562.001"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "comments": "Data source: Microsoft-Windows-Windows Defender/Operational event 5007. A Defender protection setting was changed to a disabled state. Event 5007 is otherwise retained as telemetry without alerting.",
+      "match": {
+        "type": {
+          "eq": "DEFENDER"
+        },
+        "operation_type": {
+          "eq": "CONFIG_CHANGED"
+        },
+        "defender_new_value": {
+          "regex": "(?i)(DisableRealtimeMonitoring|DisableBehaviorMonitoring|DisableAntiSpyware|DisableIOAVProtection).*(0x0*1|true)"
+        }
+      }
+    },
+    {
+      "id": "EDR-109",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "comments": "Data source: Microsoft-Windows-Windows Defender/Operational event 1117. Defender attempted a response action but reported a failure or incomplete remediation status.",
+      "match": {
+        "type": {
+          "eq": "DEFENDER"
+        },
+        "operation_type": {
+          "eq": "ACTION_TAKEN"
+        },
+        "defender_status": {
+          "regex": "(?i)(fail|error|not[ _-]?remediated|incomplete|unsuccessful)"
+        }
+      }
+    },
+    {
+      "id": "EDR-092",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1565.001"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "comments": "File Integrity Monitoring - critical system file modified. Detects changes to monitored system files that may indicate tampering or malware installation.",
+      "match": {
+        "type": {
+          "eq": "FILE_INTEGRITY"
+        },
+        "fim_action": {
+          "eq": "modified"
+        },
+        "fim_path": {
+          "regex": "(?i)\\\\(System32|SysWOW64|Windows\\\\WinSxS)\\\\"
+        }
+      }
+    },
+    {
+      "id": "EDR-093",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1565.001"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "comments": "FIM - new executable created in monitored location. May indicate malware deployment.",
+      "match": {
+        "type": {
+          "eq": "FILE_INTEGRITY"
+        },
+        "fim_action": {
+          "eq": "added"
+        },
+        "fim_path": {
+          "regex": "(?i)\\.(exe|dll|sys|scr|com)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-094",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1070.004"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion",
+        "Impact"
+      ],
+      "comments": "FIM - critical file deleted. May indicate anti-forensic or ransomware behavior.",
+      "match": {
+        "type": {
+          "eq": "FILE_INTEGRITY"
+        },
+        "fim_action": {
+          "eq": "removed"
+        },
+        "fim_path": {
+          "regex": "(?i)\\\\(System32|SysWOW64|Windows)\\\\"
+        }
+      }
+    },
+    {
+      "id": "EDR-095",
+      "severity": "medium",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [],
+      "mitre_tactic": [],
+      "comments": "FIM - baseline established for a new file. Informational only.",
+      "match": {
+        "type": {
+          "eq": "FILE_INTEGRITY"
+        },
+        "fim_action": {
+          "eq": "added"
+        },
+        "fim_baseline": {
+          "eq": "false"
+        }
+      }
+    },
+    {
+      "id": "EDR-096",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1021.002",
+        "T1071.001"
+      ],
+      "mitre_tactic": [
+        "Persistence",
+        "Command and Control"
+      ],
+      "comments": "New SMB share created. May indicate lateral movement preparation or data exfiltration channel.",
+      "match": {
+        "type": {
+          "eq": "SHARE_CHANGE"
+        },
+        "share_action": {
+          "eq": "added"
+        },
+        "share_path": {
+          "not_regex": "(?i)\\\\(Users|Public|Default|ADMIN\\$|IPC\\$)"
+        }
+      }
+    },
+    {
+      "id": "EDR-097",
+      "severity": "low",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [
+        "T1021.002"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "comments": "SMB share removed. Informational.",
+      "match": {
+        "type": {
+          "eq": "SHARE_CHANGE"
+        },
+        "share_action": {
+          "eq": "removed"
+        }
+      }
+    },
+    {
+      "id": "EDR-098",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1021.002"
+      ],
+      "mitre_tactic": [
+        "Lateral Movement"
+      ],
+      "comments": "SMB share modified - path or permissions changed. May indicate unauthorized share modification.",
+      "match": {
+        "type": {
+          "eq": "SHARE_CHANGE"
+        },
+        "share_action": {
+          "eq": "modified"
+        }
+      }
+    },
+    {
+      "id": "EDR-099",
+      "severity": "critical",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1498",
+        "T1499"
+      ],
+      "mitre_tactic": [
+        "Impact"
+      ],
+      "comments": "Host isolation triggered! The host has been isolated from the network due to a critical security event.",
+      "match": {
+        "type": {
+          "eq": "BLOCK"
+        },
+        "source": {
+          "eq": "host_isolation"
+        }
+      }
+    },
+    {
+      "id": "EDR-100",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1071",
+        "T1573"
+      ],
+      "mitre_tactic": [
+        "Command and Control"
+      ],
+      "comments": "Process connecting to a configured malicious-IP test range. This user-mode rule alerts only; kernel enforcement policy is configured and audited separately.",
+      "match": {
+        "type": {
+          "eq": "NET_CONNECT"
+        },
+        "dst_ip": {
+          "regex": "(?i)^(?:192\\.168\\.100\\.|10\\.0\\.99\\.)"
+        }
+      }
+    },
+    {
+      "id": "EDR-101",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1046"
+      ],
+      "mitre_tactic": [
+        "Discovery"
+      ],
+      "comments": "Port scan detected - rapid connections to multiple ports. Possible reconnaissance.",
+      "match": {
+        "type": {
+          "eq": "NET_CONNECT"
+        },
+        "dst_port": {
+          "regex": "^(22|23|445|3389|5985)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-102",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1566.001"
+      ],
+      "mitre_tactic": [
+        "Initial Access"
+      ],
+      "comments": "Suspicious process started from user-writable location with network connectivity. Possible phishing payload.",
+      "match": {
+        "type": {
+          "eq": "PROCESS_START"
+        },
+        "image": {
+          "regex": "(?i)\\\\(Users|Public|Downloads)\\\\[^\\\\]+\\.(exe|scr|com)$"
+        },
+        "command_line": {
+          "regex": "(?i)(http|\\\\\\\\)"
+        }
+      }
+    },
+    {
+      "id": "EDR-127",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1055.001"
+      ],
+      "mitre_tactic": [
+        "Privilege Escalation"
+      ],
+      "comments": "Data: APC_INJECT enriched by the InjectionChainDetector (inject_chain config, off by default). An APC injection fired on a (source, target) pair that already accumulated an injection chain score of at least 60, i.e. a prior cross-process ACCESS plus WRITE step: classic inject-then-execute primitive.",
+      "match": {
+        "type": {
+          "eq": "APC_INJECT"
+        },
+        "cross_process": {
+          "eq": "true"
+        },
+        "inject_chain_score": {
+          "regex": "^([6-9][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-128",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1055.001"
+      ],
+      "mitre_tactic": [
+        "Privilege Escalation"
+      ],
+      "comments": "Data: inject_chain_score written by the InjectionChainDetector (inject_chain config, off by default). A THREAD_CREATE on a (source, target) pair whose chain already includes ACCESS plus WRITE plus EXECUTE steps (score 70+): full WriteProcessMemory + CreateRemoteThread sequence.",
+      "match": {
+        "type": {
+          "eq": "THREAD_CREATE"
+        },
+        "inject_chain_score": {
+          "regex": "^([7-9][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-129",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1055.001"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "comments": "Data: SECTION_MAP from the iMonitor section hook + cross_process flag. A cross-process section map of a module in a user-writable directory (Users/Public/Temp/AppData/ProgramData/Downloads) into another process: reflective loading of attacker-supplied code.",
+      "match": {
+        "type": {
+          "eq": "SECTION_MAP"
+        },
+        "cross_process": {
+          "eq": "true"
+        },
+        "section_path": {
+          "regex": "(?i)\\\\(Users|Public|Downloads|Temp|AppData|ProgramData)\\\\"
+        }
+      }
+    },
+    {
+      "id": "EDR-130",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1055.001"
+      ],
+      "mitre_tactic": [
+        "Credential Access"
+      ],
+      "comments": "Data: HANDLE_DUPLICATE from the iMonitor handle hook (enable_hooks_handle, off by default). A handle to lsass.exe was duplicated across processes: the standard prelude to lsass access/credential dumping.",
+      "match": {
+        "type": {
+          "eq": "HANDLE_DUPLICATE"
+        },
+        "target_image": {
+          "regex": "(?i)lsass\\.exe$"
+        }
+      }
+    },
+    {
+      "id": "EDR-131",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1055.001"
+      ],
+      "mitre_tactic": [
+        "Execution"
+      ],
+      "comments": "Data: RPC_CREATE_PROCESS from the iMonitor RPC hook (enable_hooks_rpc_create_process, off by default). A remote process was created via RPC and its image lives in a user-writable directory: lateral-movement / remote-execution shape.",
+      "match": {
+        "type": {
+          "eq": "RPC_CREATE_PROCESS"
+        },
+        "file_path": {
+          "regex": "(?i)\\\\(Users|Public|Downloads|Temp|AppData|ProgramData)\\\\"
+        }
+      }
+    },
+    {
+      "id": "EDR-132",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1056.001"
+      ],
+      "mitre_tactic": [
+        "Credential Access"
+      ],
+      "comments": "Data: WINDOWS_HOOK from the iMonitor windows-hook hook (enable_hooks_windows_hook, off by default). A SetWindowsHookEx with thread id 0 installs a global (cross-process) hook, typically a keylogger or message interceptor.",
+      "match": {
+        "type": {
+          "eq": "WINDOWS_HOOK"
+        },
+        "hook_thread_id": {
+          "eq": "0"
+        }
+      }
+    },
+    {
+      "id": "EDR-133",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1003.001"
+      ],
+      "mitre_tactic": [
+        "Credential Access"
+      ],
+      "comments": "Data: inject_chain_stage/inject_chain_score written by the InjectionChainDetector (inject_chain config, off by default). A process read of a credential target on an injection pair whose chain reached the READ stage: the injecting process turns around and reads lsass/winlogon/csrss.",
+      "match": {
+        "type": {
+          "eq": "PROCESS_READ"
+        },
+        "inject_chain_stage": {
+          "eq": "READ"
+        },
+        "inject_chain_score": {
+          "regex": "^([6-9][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-134",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1059.001"
+      ],
+      "mitre_tactic": [
+        "Execution"
+      ],
+      "comments": "Data: attack_chain_score written by the AttackChainDetector (attack_chain config, off by default). A process start arrives while its pid already carries four or more distinct attack-chain tactics (60+ score): multi-stage campaign shape on one process.",
+      "match": {
+        "type": {
+          "eq": "PROCESS_START"
+        },
+        "attack_chain_score": {
+          "regex": "^([6-9][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-135",
+      "severity": "medium",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [],
+      "mitre_tactic": [],
+      "comments": "Data sources: chain_score/chain_reasons written by the BehaviorEnricher (behavior_enrich config, off by default). An executable started from a user-writable directory with a chain score of at least 50. Log action for first-version noise control.",
+      "match": {
+        "type": {
+          "eq": "PROCESS_START"
+        },
+        "chain_score": {
+          "regex": "^([5-9][0-9]|100)$"
+        },
+        "chain_reasons": {
+          "contains": "user_writable_dir"
+        }
+      }
+    },
+    {
+      "id": "EDR-136",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1003.001"
+      ],
+      "mitre_tactic": [
+        "Credential Access"
+      ],
+      "comments": "Data: lsass_read_burst_bytes written by the BehaviorEnricher (behavior_enrich config, off by default). A single process dumped 10 MB or more from lsass.exe within the burst window: characteristic of full-memory credential harvesting.",
+      "match": {
+        "type": {
+          "eq": "PROCESS_READ"
+        },
+        "lsass_read_burst_bytes": {
+          "regex": "^[1-9][0-9]{7,}$"
+        }
+      }
+    }
+  ]
+}

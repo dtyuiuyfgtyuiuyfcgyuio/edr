@@ -1,0 +1,19 @@
+{
+  "comment": "Syslog forwarder verification config. Points the RFC 5424 UDP forwarder at the local test receiver; collectors are disabled so --selftest alerts are the only traffic.",
+  "enable_driver_collector": false,
+  "enable_file_fallback": false,
+  "enable_net_fallback": false,
+  "enable_net_etw": false,
+  "enable_reg_watch": false,
+  "enable_proc_etw": false,
+  "enable_rat_analyzer": false,
+  "rules_path": "rules\\rules.json",
+  "alerts_path": "run\\syslog-test-alerts.jsonl",
+  "event_log": false,
+  "syslog": {
+    "enable": true,
+    "host": "127.0.0.1",
+    "port": 5514,
+    "facility": 16
+  }
+}

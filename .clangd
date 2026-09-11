@@ -1,0 +1,30 @@
+# clangd configuration for the EDR user-mode agent.
+#
+# The exported compile_commands.json carries only the project -I flags; the
+# real build gets the MSVC and Windows SDK header paths from the environment
+# that vcvarsall.bat sets up (INCLUDE), which clangd never sees. Without
+# them clangd cannot resolve <windows.h>, so every TU that includes it
+# reports a cascade of bogus errors -- CP_UTF8 undeclared, no type named
+# 'char_type' in std::char_traits, "no member named 'size' in
+# std::basic_string" -- none of which the real compiler emits.
+#
+# Keep the SDK version in sync with CMAKE_SYSTEM_VERSION in CMakeLists.txt
+# (10.0.22621.0) and the MSVC toolset used by the build scripts.
+CompileFlags:
+  Add:
+    - -isystemD:/BT2/VC/Tools/MSVC/14.44.35207/include
+    - -isystemC:/Program Files (x86)/Windows Kits/10/Include/10.0.22621.0/ucrt
+    - -isystemC:/Program Files (x86)/Windows Kits/10/Include/10.0.22621.0/um
+    - -isystemC:/Program Files (x86)/Windows Kits/10/Include/10.0.22621.0/shared
+    - -isystemC:/Program Files (x86)/Windows Kits/10/Include/10.0.22621.0/winrt
+    - -D_MSC_VER=1944
+    - -DWIN32
+    - -D_WIN32
+    - -D_WIN64
+    - -DNOMINMAX
+    - -DUNICODE
+    - -D_UNICODE
+    - -D_CRT_SECURE_NO_WARNINGS
+    - -fms-compatibility
+    - -fms-extensions
+    - -std=c++17

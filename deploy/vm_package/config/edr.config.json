@@ -1,0 +1,157 @@
+{
+  "enable_driver_collector": true,
+  "driver_enable_file": true,
+  "driver_enable_net": true,
+  "driver_enable_block": false,
+  "driver_block_file_paths": [
+    "\\Windows\\System32\\drivers\\etc\\hosts"
+  ],
+  "driver_net_rules": [
+    { "ip": "192.0.2.1", "port": 443 }
+  ],
+  "enable_file_fallback": true,
+  "enable_net_fallback": true,
+  "enable_reg_baseline": false,
+  "enable_reg_watch": true,
+  "enable_proc_etw": true,
+  "proc_etw_full_image": true,
+  "proc_etw_user_sid": false,
+  "enable_rat_analyzer": true,
+  "silverfox": {
+    "enable": true,
+    "ioc_path": "rules\\silverfox_ioc.v2.json",
+    "correlation_window_seconds": 600,
+    "state_capacity": 4096
+  },
+  "behavior_enrich": {
+    "enable": false,
+    "state_capacity": 8192,
+    "window_seconds": 300,
+    "lsass_burst_window_seconds": 60,
+    "lsass_burst_threshold_bytes": 4194304
+  },
+  "enable_imonitor": false,
+  "enable_imonitor_process_open": false,
+  "enable_imonitor_remote_thread": false,
+  "enable_imonitor_credential_monitor": false,
+  "enable_imonitor_injection_deep": false,
+  "enable_sysmon": false,
+  "enable_sysmon_image_load": false,
+  "enable_sysmon_process_access": false,
+  "enable_sysmon_remote_thread": false,
+  "enable_security_log": false,
+  "security_log_queue_capacity": 4096,
+  "security_log_workers": 4,
+  "security_log_max_xml_bytes": 524288,
+  "enable_wmi_collector": false,
+  "wmi_queue_capacity": 512,
+  "wmi_workers": 2,
+  "wmi_max_xml_bytes": 262144,
+  "enable_taskscheduler_log": false,
+  "taskscheduler_queue_capacity": 512,
+  "taskscheduler_workers": 2,
+  "taskscheduler_max_xml_bytes": 131072,
+  "enable_defender_log": false,
+  "defender_queue_capacity": 512,
+  "defender_workers": 2,
+  "defender_max_xml_bytes": 262144,
+  "enable_powershell_log": false,
+  "powershell_queue_capacity": 512,
+  "powershell_workers": 2,
+  "powershell_max_xml_bytes": 524288,
+  "powershell_max_script_chars": 131072,
+  "powershell_reassembly": { "enable": false, "max_fragments": 64, "max_assembled_bytes": 1048576, "state_capacity": 256, "max_buffered_bytes": 33554432, "timeout_seconds": 30 },
+  "enable_startup_watch": false,
+  "startup_watch_dirs": [],
+  "enable_image_load": false,
+  "image_load_queue_capacity": 1024,
+  "enable_privilege_esc": false,
+  "privilege_esc_queue_capacity": 512,
+  "privilege_esc_workers": 2,
+  "privilege_esc_max_xml_bytes": 262144,
+  "enable_dns_etw": false,
+  "enable_usb_monitor": false,
+  "usb_poll_ms": 5000,
+  "usb_dedup_window_ms": 60000,
+  "enable_listener_monitor": false,
+  "listener_poll_ms": 10000,
+  "enable_service_monitor": false,
+  "service_poll_ms": 15000,
+  "enable_critical_process_monitor": false,
+  "critical_process_poll_ms": 5000,
+  "critical_process_missing_threshold": 2,
+  "critical_process_images": [
+    "MsMpEng.exe",
+    "msmpeng.exe"
+  ],
+  "enable_fim_monitor": false,
+  "fim_poll_ms": 60000,
+  "fim_max_file_bytes": 67108864,
+  "fim_watch_files": [
+    "C:\\Windows\\System32\\drivers\\etc\\hosts",
+    "C:\\Windows\\System32\\drivers\\etc\\networks"
+  ],
+  "enable_share_monitor": false,
+  "share_poll_ms": 30000,
+  "enable_host_isolation": false,
+  "host_isolation_allowed_ports": "443,8080",
+  "host_isolation_management_ip": "",
+  "enable_process_tree_enrich": false,
+  "process_tree_max_depth": 5,
+  "process_tree_prune_age_ms": 3600000,
+  "sysmon_queue_capacity": 512,
+  "sysmon_workers": 2,
+  "sysmon_max_xml_bytes": 262144,
+  "file_reputation": {
+    "enable": false,
+    "max_file_bytes": 67108864,
+    "cache_only_trust": true
+  },
+  "amsi": {
+    "enable": false,
+    "max_content_chars": 4096
+  },
+  "enable_proc_poll": true,
+  "watch_dirs": [
+    "%TEMP%",
+    "C:\\Users\\Public\\Downloads"
+  ],
+  "net_poll_ms": 5000,
+  "reg_baseline_ms": 60000,
+  "alerts_path": "alerts.jsonl",
+  "redact": true,
+  "eventlog": true,
+  "rules_path": "rules\\rules.json",
+  "reporter": {
+    "enable": true,
+    "url": "http://127.0.0.1:8080/ingest",
+    "api_key": ""
+  },
+  "response_channel": {
+    "enable": false,
+    "enable_process_termination": false,
+    "enable_quarantine": false,
+    "quarantine_dir": "",
+    "quarantine_max_file_bytes": 268435456,
+    "max_tree_size": 32,
+    "pipe_name": "\\\\.\\pipe\\edr-response-v1",
+    "command_key_file": "",
+    "audit_path": ""
+  },
+  "auto_response": {
+    "enable": false,
+    "min_severity": "high",
+    "max_per_minute": 4,
+    "tree_termination": false,
+    "suspend_before_terminate": false
+  },
+  "script_host_abuse": {
+    "enable": false
+  },
+  "account_op": {
+    "enable": false
+  },
+  "tunnel_tool": {
+    "enable": false
+  }
+}

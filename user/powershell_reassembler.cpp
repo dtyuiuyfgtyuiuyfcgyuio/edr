@@ -55,7 +55,9 @@ public:
     State(PowerShellReassemblyConfig settings, Clock now, Hasher digest)
         : config(std::move(settings)), clock(std::move(now)), hasher(std::move(digest)) {}
 
-    std::vector<Event> Accept(Event event) {
+    std::vector<Event> Accept(Event event, bool* exactTombstoneDuplicate) {
+        if (exactTombstoneDuplicate != nullptr)
+            *exactTombstoneDuplicate = false;
         std::lock_guard<std::mutex> lock(mutex); PurgeTombstones();
         uint32_t index = 0, total = 0; std::string key;
         if (!Eligible(event, index, total, key)) return {std::move(event)};
@@ -68,7 +70,11 @@ public:
         auto tomb = tombstones.find(key);
         if (tomb != tombstones.end()) {
             auto old = tomb->second.parts.find(index);
-            if (tomb->second.total == total && old != tomb->second.parts.end() && Matches(old->second, digest)) return OriginalFirst(std::move(event), prior);
+            if (tomb->second.total == total && old != tomb->second.parts.end() && Matches(old->second, digest)) {
+                if (exactTombstoneDuplicate != nullptr)
+                    *exactTombstoneDuplicate = true;
+                return OriginalFirst(std::move(event), prior);
+            }
             return Terminal(std::move(event), prior, key, index, total, digest, "tombstone_mismatch");
         }
 
@@ -99,6 +105,12 @@ public:
         if (block->second.parts.size() != total) return OriginalFirst(std::move(event), prior);
         Event derived = Derived(block->second, nullptr, 0, "complete", "");
         AddTombstone(key, block->second); Erase(block); return OriginalDerivedFirst(std::move(event), std::move(derived), prior);
+    }
+
+    bool TryGetFragmentKey(const Event& event, std::string& key) const {
+        uint32_t index = 0;
+        uint32_t total = 0;
+        return Eligible(event, index, total, key);
     }
 
     std::vector<Event> Flush(bool all) {
@@ -181,7 +193,17 @@ private:
 
 PowerShellReassembler::PowerShellReassembler(PowerShellReassemblyConfig config, Clock clock, Hasher hasher) : m_state(std::make_unique<State>(std::move(config), std::move(clock), std::move(hasher))) {}
 PowerShellReassembler::~PowerShellReassembler() = default;
-std::vector<Event> PowerShellReassembler::Accept(Event event) { return m_state->Accept(std::move(event)); }
+std::vector<Event> PowerShellReassembler::Accept(Event event) {
+    return m_state->Accept(std::move(event), nullptr);
+}
+std::vector<Event> PowerShellReassembler::Accept(
+    Event event, bool* exactTombstoneDuplicate) {
+    return m_state->Accept(std::move(event), exactTombstoneDuplicate);
+}
+bool PowerShellReassembler::TryGetFragmentKey(const Event& event,
+                                               std::string& key) const {
+    return m_state->TryGetFragmentKey(event, key);
+}
 std::vector<Event> PowerShellReassembler::FlushExpired() { return m_state->Flush(false); }
 std::vector<Event> PowerShellReassembler::FlushAll() { return m_state->Flush(true); }
 

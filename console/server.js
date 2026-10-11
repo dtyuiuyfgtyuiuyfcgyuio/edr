@@ -2,15 +2,20 @@ const crypto = require('crypto');
 const express = require('express');
 const fs = require('fs');
 const http = require('http');
+const https = require('https');
 const path = require('path');
-const { ResponseClient } = require('./response_client');
+const { ResponseClient, assertResponseAuditWritable } = require('./response_client');
 const {
     RESPONSE_AUDIT_STATUSES,
     RESPONSE_AUDIT_STATUSES_BY_ACTION,
     responseAuditStatusSupported,
 } = require('./response_statuses');
 const playbooks = require('./playbooks');
+const incidents = require('./incidents');
+const { resolveWithinBase } = require('./path_guard');
 const { TECHNIQUE_CONFIG_MAP } = require('./technique_config_map');
+const { resolveDeploymentSecurity, assertBindAllowed } = require('./deployment_security');
+const { buildProcessHunt } = require('./process_hunt');
 
 const LIMITS = Object.freeze({
     bodyBytes: 256 * 1024,
@@ -37,17 +42,23 @@ const TRIAGE_PRIORITIES = new Set(['low', 'normal', 'high', 'urgent']);
 const SEVERITY_RANK = Object.freeze({ info: 0, low: 1, medium: 2, high: 3, critical: 4 });
 
 /* Reference set of widely-abused ATT&CK Enterprise techniques used by
- * /api/rules/coverage to surface blind spots in the deployed rule catalog. */
+ * /api/rules/coverage to surface blind spots in the deployed rule catalog.
+ * Includes every technique that has a wired detector behind it (2026-10-04
+ * sweep added the 24 implemented-but-unlisted ones). */
 const REFERENCE_TECHNIQUES = Object.freeze([
-    'T1003', 'T1003.001', 'T1005', 'T1007', 'T1012', 'T1016', 'T1018',
-    'T1021.001', 'T1021.002', 'T1021.003', 'T1021.006', 'T1027',
+    'T1003', 'T1003.001', 'T1003.003', 'T1005', 'T1007', 'T1012', 'T1016', 'T1018',
+    'T1021', 'T1021.001', 'T1021.002', 'T1021.003', 'T1021.004', 'T1021.006', 'T1027',
     'T1036', 'T1041', 'T1046', 'T1047', 'T1053.005', 'T1055',
     'T1055.001', 'T1057', 'T1059.001', 'T1059.003', 'T1059.007',
-    'T1068', 'T1069.002', 'T1070.004', 'T1078', 'T1082', 'T1083',
-    'T1087.002', 'T1090.001', 'T1090.003', 'T1098', 'T1105', 'T1110',
-    'T1112', 'T1113', 'T1115', 'T1134', 'T1136.001', 'T1486',
-    'T1490', 'T1497', 'T1543.003', 'T1547.001', 'T1562.001',
-    'T1562.004', 'T1570',
+    'T1068', 'T1069.002', 'T1070.001', 'T1070.004',
+    'T1071.001', 'T1071.004', 'T1078', 'T1082', 'T1083',
+    'T1087.002', 'T1090.001', 'T1090.003', 'T1098', 'T1098.002', 'T1105',
+    'T1110', 'T1112', 'T1113', 'T1114.003', 'T1115',
+    'T1134', 'T1136.001', 'T1201', 'T1218.002', 'T1486',
+    'T1490', 'T1497', 'T1531',
+    'T1543.003', 'T1546.005', 'T1546.016', 'T1547.001', 'T1547.002',
+    'T1552.005', 'T1552.006', 'T1555.005', 'T1556.008', 'T1557.001', 'T1557.002', 'T1558.004',
+    'T1561.001', 'T1562.001', 'T1562.002', 'T1562.004', 'T1564.002', 'T1570', 'T1583.001', 'T1654',
 ]);
 
 const EVIDENCE_FILES = Object.freeze(['snapshot.txt', 'process_tree.json', 'alert.json', 'response.json', 'manifest.json']);
@@ -90,10 +101,7 @@ function evidenceFilePathWithinBase(baseDir, requestId, fileName) {
     const baseResolved = path.resolve(baseDir);
     const target = path.resolve(baseResolved, requestId, fileName);
     const relative = path.relative(baseResolved, target);
-    if (relative.startsWith('..') || path.isAbsolute(relative) && relative.includes('..')) {
-        throw new ValidationError('path traversal is not allowed');
-    }
-    if (!target.startsWith(baseResolved + path.sep) && target !== baseResolved) {
+    if (!relative || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) {
         throw new ValidationError('path traversal is not allowed');
     }
     return target;
@@ -377,7 +385,11 @@ function normalizeRawEvent(input, sourceId) {
     return { eventId, sourceId, type, timestamp, processKey, parentProcessKey, raw: boundedRaw(input.raw ?? input) };
 }
 
-function appendJsonLine(file, value) {
+function appendJsonLineImpl(file, value) {
+    if (path.basename(file) === 'audit.jsonl') {
+        require('./audit_chain').appendChainedRecord(file, value);
+        return;
+    }
     const descriptor = fs.openSync(file, 'a', 0o600);
     try {
         fs.writeFileSync(descriptor, `${JSON.stringify(value)}\n`, 'utf8');
@@ -440,7 +452,7 @@ function rejectDuplicateJsonKeys(text) {
     if (offset !== text.length) fail();
 }
 
-function readJsonLines(file, maxLines) {
+function readJsonLinesImpl(file, maxLines) {
     try {
         if (!fs.existsSync(file)) return [];
         return fs.readFileSync(file, 'utf8').split(/\r?\n/).filter(Boolean).slice(-maxLines).flatMap(line => {
@@ -451,10 +463,17 @@ function readJsonLines(file, maxLines) {
     }
 }
 
+/* Direct-importers entry point: unguarded, resolves to the raw
+ * implementation. createRuntime installs dataDir-contained wrappers for all
+ * of its own call sites. */
+function readJsonLinesTail(file, options = {}) {
+    return readJsonLinesTailImpl(file, options);
+}
+
 /* Read only a bounded tail of an append-only JSONL ledger. Records are
  * returned newest-first. Starting in the middle of a line is safe: the
  * incomplete prefix is discarded before parsing. */
-function readJsonLinesTail(file, options = {}) {
+function readJsonLinesTailImpl(file, options = {}) {
     const maxBytes = options.maxBytes ?? LIMITS.auditScanBytes;
     const maxLineBytes = options.maxLineBytes ?? LIMITS.auditLineBytes;
     const maxRecords = options.maxRecords ?? LIMITS.auditEvents;
@@ -637,11 +656,14 @@ function createRuntime(options = {}) {
     const env = options.env || process.env;
     const dataDir = options.dataDir || __dirname;
     const logger = options.logger || console;
+    const deploymentSecurity = resolveDeploymentSecurity(env);
     const evidenceDir = env.EDR_EVIDENCE_DIR || 'C:\\ProgramData\\EDR\\evidence';
     const responseFoundationEnabled = env.EDR_RESPONSE_CHANNEL_ENABLE === 'true';
     const realTerminationEnabled = env.EDR_ENABLE_PROCESS_TERMINATION === 'true';
     const realQuarantineEnabled = env.EDR_ENABLE_QUARANTINE === 'true';
     const realDeleteFileEnabled = env.EDR_ENABLE_DELETE_FILE === 'true';
+    const realSuspendEnabled = env.EDR_ENABLE_PROCESS_SUSPEND === 'true';
+    const realResumeEnabled = env.EDR_ENABLE_PROCESS_RESUME === 'true';
     const hostIsolationEnabled = env.EDR_ENABLE_HOST_ISOLATION === 'true';
     const hostIsolationManagementIp = env.EDR_HOST_ISOLATION_MANAGEMENT_IP || '';
     const hostIsolationAllowedPorts = env.EDR_HOST_ISOLATION_ALLOWED_PORTS || '';
@@ -668,6 +690,21 @@ function createRuntime(options = {}) {
         triage: path.join(dataDir, 'triage.jsonl'),
         playbooks: path.join(dataDir, 'playbooks.jsonl'),
     };
+    /* Sink-side containment for the JSONL persistence layer: every ledger
+     * path this runtime touches must resolve inside dataDir, so even a
+     * future caller that forwards request-controlled strings cannot point
+     * reads or appends outside it. These locals shadow the unguarded module
+     * helpers for every in-runtime call site. */
+    const withinDataDir = (file) => {
+        try {
+            return resolveWithinBase(dataDir, file);
+        } catch (_) {
+            throw new ValidationError('ledger path escapes the data directory');
+        }
+    };
+    const appendJsonLine = (file, value) => appendJsonLineImpl(withinDataDir(file), value);
+    const readJsonLines = (file, maxLines) => readJsonLinesImpl(withinDataDir(file), maxLines);
+    const readJsonLinesTail = (file, options) => readJsonLinesTailImpl(withinDataDir(file), options);
     /* Detection rule catalog used by the coverage report: explicit option,
      * then env override, then the conventional repo layouts. Resolved to a
      * concrete existing file so /api/rules/coverage can stat it later. */
@@ -897,6 +934,8 @@ function createRuntime(options = {}) {
                 return res.status(503).json({ error: 'admin API key is not configured' });
             }
             if (!expected) {
+                if (deploymentSecurity.production)
+                    return res.status(503).json({ error: `${role} API key is not configured` });
                 req.auth = { role, sourceId: sourceIdentity('') };
                 return next();
             }
@@ -908,6 +947,10 @@ function createRuntime(options = {}) {
 
     const app = express();
     app.disable('x-powered-by');
+    /* The loopback TLS-proxy deployment keeps Express proxy trust disabled.
+     * Forwarded headers are informational only and never satisfy auth or
+     * alter transport/security decisions. */
+    app.set('trust proxy', false);
     app.use((req, res, next) => {
         if (Object.prototype.hasOwnProperty.call(req.query, 'api_key')) {
             return res.status(400).json({ error: 'query-string API keys are not accepted' });
@@ -1296,6 +1339,34 @@ function createRuntime(options = {}) {
         } catch (error) { next(error); }
     });
 
+    app.get('/api/process-hunt', auth('read'), (req, res, next) => {
+        try {
+            const allowed = new Set(['processKey', 'maxNodes', 'maxDepth', 'eventLimit']);
+            if (Object.keys(req.query).some(key => !allowed.has(key)))
+                throw new ValidationError('query parameter is not supported');
+            const processKey = req.query.processKey;
+            if (typeof processKey !== 'string' || !processKey || processKey.length > 1024)
+                throw new ValidationError('processKey must be a single non-empty string of at most 1024 characters');
+
+            const positiveInteger = (value, name, fallback, maximum) => {
+                if (value === undefined) return fallback;
+                if (typeof value !== 'string' || !/^[1-9]\d*$/.test(value))
+                    throw new ValidationError(`${name} must be a positive integer string`);
+                const parsed = Number(value);
+                if (!Number.isSafeInteger(parsed) || parsed > maximum)
+                    throw new ValidationError(`${name} must be in [1, ${maximum}]`);
+                return parsed;
+            };
+            const result = buildProcessHunt(processes, events, processKey, {
+                maxNodes: positiveInteger(req.query.maxNodes, 'maxNodes', 200, 1000),
+                maxDepth: positiveInteger(req.query.maxDepth, 'maxDepth', 16, 64),
+                eventLimit: positiveInteger(req.query.eventLimit, 'eventLimit', 500, 1000),
+            });
+            if (!result) return res.status(404).json({ error: 'process not found' });
+            return res.json(result);
+        } catch (error) { return next(error); }
+    });
+
     app.get('/api/process-tree', auth('read'), (_req, res) => {
         const nodes = [...processes.values()].map(process => ({ ...process, children: [] }));
         const byKey = new Map(nodes.map(node => [node.processKey, node]));
@@ -1381,6 +1452,7 @@ function createRuntime(options = {}) {
                                 return res.status(503).json({ ok: false, action,
                                     effective_mode: 'real', status: 'not_ready', target });
                             }
+                            if (realTerminationEnabled) assertResponseAuditWritable(readiness);
                             if (!realTerminationEnabled && readinessMode !== 'dry_run') {
                                 if (readinessMode === 'real') {
                                     const audit = {
@@ -1438,14 +1510,16 @@ function createRuntime(options = {}) {
                             appendJsonLine(files.audit, {
                                 timestamp: new Date().toISOString(), action,
                                 effective_mode: realTerminationEnabled ? 'real' : 'dry_run',
-                                status: uncertain ? 'outcome_unknown' :
-                                    (realTerminationEnabled ? 'not_ready' : 'native_unavailable'),
+                                status: error.code === 'EDR_RESPONSE_AUDIT_UNAVAILABLE' ? 'audit_failed' :
+                                    (uncertain ? 'outcome_unknown' :
+                                        (realTerminationEnabled ? 'not_ready' : 'native_unavailable')),
                                 reason, target, requestedBy: sourceIdentity(req.get('x-api-key')),
                             });
                             return res.status(503).json({ ok: false, action,
                                 effective_mode: realTerminationEnabled ? 'real' : 'dry_run',
-                                status: uncertain ? 'outcome_unknown' :
-                                    (realTerminationEnabled ? 'not_ready' : 'native_unavailable'), target });
+                                status: error.code === 'EDR_RESPONSE_AUDIT_UNAVAILABLE' ? 'audit_failed' :
+                                    (uncertain ? 'outcome_unknown' :
+                                        (realTerminationEnabled ? 'not_ready' : 'native_unavailable')), target });
                         }
                     }
                 }
@@ -1477,6 +1551,7 @@ function createRuntime(options = {}) {
                                 return res.status(503).json({ ok: false, action,
                                     effective_mode: 'real', status: 'native_not_ready', target });
                             }
+                            assertResponseAuditWritable(readiness);
                             const result = await responseClient.quarantine({ reason, target });
                             if (result.effective_mode !== 'real')
                                 return res.status(503).json({ ok: false, action,
@@ -1496,7 +1571,8 @@ function createRuntime(options = {}) {
                                 console_audit_written: consoleAuditWritten,
                             });
                         } catch (error) {
-                            const status = error.dispatched ? 'outcome_unknown' : 'native_unavailable';
+                            const status = error.code === 'EDR_RESPONSE_AUDIT_UNAVAILABLE' ? 'audit_failed' :
+                                (error.dispatched ? 'outcome_unknown' : 'native_unavailable');
                             logger.warn('[edr-console] native response unavailable', error.message);
                             appendJsonLine(files.audit, {
                                 timestamp: new Date().toISOString(), action,
@@ -1520,8 +1596,214 @@ function createRuntime(options = {}) {
         };
     }
 
+    function suspendResumeResponse(action) {
+        const enableReal = action === 'suspend' ? realSuspendEnabled : realResumeEnabled;
+        const capabilityKey = action;
+        const clientMethod = action;
+        return async (req, res, next) => {
+            try {
+                if (Object.keys(req.query).length)
+                    throw new ValidationError('query parameters are not accepted');
+                rejectDuplicateJsonKeys(req.rawJsonBody || '');
+                if (!isObject(req.body)) throw new ValidationError('request body must be an object');
+                exactKeys(req.body, ['reason', 'target'], 'request body');
+                const reason = boundedString(req.body.reason, 'reason', 1024, true);
+                for (const character of reason) {
+                    const code = character.charCodeAt(0);
+                    if ((code < 0x20 && code !== 0x09) || code === 0x7f)
+                        throw new ValidationError('reason contains forbidden control characters');
+                }
+                if (!isObject(req.body.target)) throw new ValidationError('target is required');
+                exactKeys(req.body.target, ['pid', 'createTime100ns'], 'target');
+                const pid = boundedInteger(req.body.target.pid, 'target.pid');
+                if (pid === undefined || pid === 0 || pid === 4)
+                    throw new ValidationError('target.pid is required and must not be protected');
+                const createTime100ns = decimalUint64String(req.body.target.createTime100ns, 'target.createTime100ns', true);
+                const target = { pid, createTime100ns };
+                const requestedBy = sourceIdentity(req.get('x-api-key'));
+                if (!enableReal || !responseFoundationEnabled || !responseClient) {
+                    if (responseFoundationEnabled && responseClient) {
+                        try {
+                            await responseClient.readiness();
+                            const result = await responseClient[clientMethod]({ reason, target });
+                            if (result.effective_mode === 'dry_run') {
+                                let consoleAuditWritten = true;
+                                try {
+                                    appendJsonLine(files.audit, {
+                                        timestamp: new Date().toISOString(), action, ...result, reason, target, requestedBy,
+                                    });
+                                } catch (auditError) {
+                                    consoleAuditWritten = false;
+                                    logger.error('[edr-console] native result audit failed', auditError.message);
+                                }
+                                return res.status(result.ok ? 200 : 503).json({
+                                    action, target, ...result, console_audit_written: consoleAuditWritten,
+                                });
+                            }
+                            const audit = {
+                                timestamp: new Date().toISOString(), action,
+                                effective_mode: 'dry_run', status: 'native_not_ready', reason, target, requestedBy,
+                            };
+                            appendJsonLine(files.audit, audit);
+                            return res.status(503).json({ ok: false, action, effective_mode: 'dry_run', status: 'native_not_ready', target });
+                        } catch (error) {
+                            if (error instanceof ValidationError) throw error;
+                            const dispatched = Boolean(error.dispatched);
+                            const status = dispatched ? 'outcome_unknown' : 'native_not_ready';
+                            logger.warn('[edr-console] native response unavailable', error.message);
+                            appendJsonLine(files.audit, {
+                                timestamp: new Date().toISOString(), action,
+                                effective_mode: 'dry_run', status, reason, target, requestedBy,
+                            });
+                            return res.status(503).json({ ok: false, action, effective_mode: 'dry_run', status, target });
+                        }
+                    }
+                    const audit = {
+                        timestamp: new Date().toISOString(), action,
+                        effective_mode: 'dry_run', status: 'not_ready', reason, target, requestedBy,
+                    };
+                    appendJsonLine(files.audit, audit);
+                    return res.status(503).json({ ok: false, action, effective_mode: 'dry_run', status: 'not_ready', target });
+                }
+                try {
+                    const readiness = await responseClient.readiness();
+                    if (readiness.capabilities?.[capabilityKey] !== 'real') {
+                        const audit = {
+                            timestamp: new Date().toISOString(), action,
+                            effective_mode: 'dry_run', status: 'native_not_ready', reason, target, requestedBy,
+                        };
+                        appendJsonLine(files.audit, audit);
+                        return res.status(503).json({ ok: false, action, effective_mode: 'dry_run', status: 'native_not_ready', target });
+                    }
+                    assertResponseAuditWritable(readiness);
+                    const result = await responseClient[clientMethod]({ reason, target });
+                    if (result.effective_mode !== 'real') {
+                        const audit = {
+                            timestamp: new Date().toISOString(), action,
+                            effective_mode: 'real', status: 'outcome_unknown', reason, target, requestedBy,
+                        };
+                        appendJsonLine(files.audit, audit);
+                        return res.status(503).json({ ok: false, action, effective_mode: 'real', status: 'outcome_unknown', target });
+                    }
+                    let consoleAuditWritten = true;
+                    try {
+                        appendJsonLine(files.audit, {
+                            timestamp: new Date().toISOString(), action, ...result, reason, target, requestedBy,
+                        });
+                    } catch (auditError) {
+                        consoleAuditWritten = false;
+                        logger.error('[edr-console] native result audit failed', auditError.message);
+                    }
+                    return res.status(result.ok ? 200 : 503).json({
+                        action, target, ...result, console_audit_written: consoleAuditWritten,
+                    });
+                } catch (error) {
+                    if (error instanceof ValidationError) throw error;
+                    const dispatched = Boolean(error.dispatched);
+                    const status = error.code === 'EDR_RESPONSE_AUDIT_UNAVAILABLE' ? 'audit_failed' :
+                        (dispatched ? 'outcome_unknown' : 'native_unavailable');
+                    logger.warn('[edr-console] native response unavailable', error.message);
+                    appendJsonLine(files.audit, {
+                        timestamp: new Date().toISOString(), action,
+                        effective_mode: 'real', status, reason, target, requestedBy,
+                    });
+                    return res.status(503).json({ ok: false, action, effective_mode: 'real', status, target });
+                }
+            } catch (error) { return next(error); }
+        };
+    }
+
     app.post('/api/response/terminate', auth('admin'), dryRunResponse('terminate'));
     app.post('/api/response/quarantine', auth('admin'), dryRunResponse('quarantine'));
+    app.post('/api/response/restore_quarantine', auth('admin'), async (req, res, next) => {
+        try {
+            if (Object.keys(req.query).length)
+                throw new ValidationError('query parameters are not accepted');
+            rejectDuplicateJsonKeys(req.rawJsonBody || '');
+            if (!isObject(req.body)) throw new ValidationError('request body must be an object');
+            exactKeys(req.body, ['reason', 'sourceRequestId'], 'request body');
+            const reason = boundedString(req.body.reason, 'reason', 1024, true);
+            const sourceRequestId = boundedString(req.body.sourceRequestId,
+                'sourceRequestId', 64, true);
+            if (sourceRequestId.length < 16 || !/^[A-Za-z0-9-]+$/.test(sourceRequestId) ||
+                !sourceRequestId.includes('-'))
+                throw new ValidationError('sourceRequestId must be a valid quarantine request ID');
+            const target = { sourceRequestId };
+            const requestedBy = sourceIdentity(req.get('x-api-key'));
+            if (!realQuarantineEnabled) {
+                const audit = {
+                    timestamp: new Date().toISOString(), action: 'restore_quarantine',
+                    effective_mode: 'dry_run', status: 'local_only', reason, target,
+                    requestedBy,
+                };
+                appendJsonLine(files.audit, audit);
+                return res.json({ ok: true, action: 'restore_quarantine',
+                    effective_mode: 'dry_run', status: 'local_only', target,
+                    audit_timestamp: audit.timestamp });
+            }
+            if (!responseFoundationEnabled || !responseClient) {
+                appendJsonLine(files.audit, {
+                    timestamp: new Date().toISOString(), action: 'restore_quarantine',
+                    effective_mode: 'real', status: 'not_ready', reason, target,
+                    requestedBy,
+                });
+                return res.status(503).json({ ok: false, action: 'restore_quarantine',
+                    effective_mode: 'real', status: 'not_ready', target });
+            }
+            try {
+                const readiness = await responseClient.readiness();
+                if (readiness.capabilities?.quarantine_restore !== 'real') {
+                    appendJsonLine(files.audit, {
+                        timestamp: new Date().toISOString(), action: 'restore_quarantine',
+                        effective_mode: 'real', status: 'native_not_ready', reason, target,
+                        requestedBy,
+                    });
+                    return res.status(503).json({ ok: false,
+                        action: 'restore_quarantine', effective_mode: 'real',
+                        status: 'native_not_ready', target });
+                }
+                assertResponseAuditWritable(readiness);
+                const result = await responseClient.restoreQuarantine({
+                    reason, sourceRequestId,
+                });
+                if (result.effective_mode !== 'real')
+                    return res.status(503).json({ ok: false,
+                        action: 'restore_quarantine', effective_mode: 'real',
+                        status: 'outcome_unknown', target });
+                let consoleAuditWritten = true;
+                try {
+                    appendJsonLine(files.audit, {
+                        timestamp: new Date().toISOString(),
+                        action: 'restore_quarantine', ...result, reason, target,
+                        requestedBy,
+                    });
+                } catch (auditError) {
+                    consoleAuditWritten = false;
+                    logger.error('[edr-console] native restore result audit failed',
+                        auditError.message);
+                }
+                return res.status(result.ok ? 200 : 503).json({
+                    action: 'restore_quarantine', target, ...result,
+                    console_audit_written: consoleAuditWritten,
+                });
+            } catch (error) {
+                const status = error.code === 'EDR_RESPONSE_AUDIT_UNAVAILABLE'
+                    ? 'audit_failed' :
+                    (error.dispatched ? 'outcome_unknown' : 'native_unavailable');
+                logger.warn('[edr-console] native quarantine restore unavailable',
+                    error.message);
+                appendJsonLine(files.audit, {
+                    timestamp: new Date().toISOString(), action: 'restore_quarantine',
+                    effective_mode: 'real', status, reason, target, requestedBy,
+                });
+                return res.status(503).json({ ok: false,
+                    action: 'restore_quarantine', effective_mode: 'real',
+                    status, target });
+            }
+        } catch (error) { return next(error); }
+    });
+    app.post('/api/response/suspend', auth('admin'), suspendResumeResponse('suspend'));
+    app.post('/api/response/resume', auth('admin'), suspendResumeResponse('resume'));
     app.post('/api/response/delete_file', auth('admin'), async (req, res, next) => {
         try {
             if (Object.keys(req.query).length)
@@ -1599,6 +1881,7 @@ function createRuntime(options = {}) {
                     appendJsonLine(files.audit, audit);
                     return res.status(503).json({ ok: false, action: 'delete_file', effective_mode: 'dry_run', status: 'native_not_ready', target });
                 }
+                assertResponseAuditWritable(readiness);
                 const result = await responseClient.deleteFile({ reason, target });
                 if (result.effective_mode !== 'real') {
                     const audit = {
@@ -1623,7 +1906,8 @@ function createRuntime(options = {}) {
             } catch (error) {
                 if (error instanceof ValidationError) throw error;
                 const dispatched = Boolean(error.dispatched);
-                const status = dispatched ? 'outcome_unknown' : 'native_unavailable';
+                const status = error.code === 'EDR_RESPONSE_AUDIT_UNAVAILABLE' ? 'audit_failed' :
+                    (dispatched ? 'outcome_unknown' : 'native_unavailable');
                 const effectiveMode = dispatched ? 'real' : 'real';
                 logger.warn('[edr-console] native response unavailable', error.message);
                 appendJsonLine(files.audit, {
@@ -1671,6 +1955,7 @@ function createRuntime(options = {}) {
                         return res.status(503).json({ ok: false, action,
                             effective_mode: 'real', status: 'native_not_ready' });
                     }
+                    assertResponseAuditWritable(readiness);
                     const method = enable ? 'isolate' : 'unisolate';
                     const result = await responseClient[method]({ reason,
                         managementIp: hostIsolationManagementIp,
@@ -1690,7 +1975,8 @@ function createRuntime(options = {}) {
                     return res.status(result.ok ? 200 : 503).json({ action, ...result,
                         console_audit_written: consoleAuditWritten });
                 } catch (error) {
-                    const status = error.dispatched ? 'outcome_unknown' : 'native_unavailable';
+                    const status = error.code === 'EDR_RESPONSE_AUDIT_UNAVAILABLE' ? 'audit_failed' :
+                        (error.dispatched ? 'outcome_unknown' : 'native_unavailable');
                     logger.warn('[edr-console] native response unavailable', error.message);
                     appendJsonLine(files.audit, {
                         timestamp: new Date().toISOString(), action,
@@ -1724,7 +2010,7 @@ function createRuntime(options = {}) {
         }
     });
 
-    const RESPONSE_AUDIT_ACTIONS = new Set(['terminate', 'quarantine', 'isolate', 'unisolate', 'delete_file']);
+    const RESPONSE_AUDIT_ACTIONS = new Set(['terminate', 'quarantine', 'restore_quarantine', 'isolate', 'unisolate', 'delete_file', 'suspend', 'resume']);
     const RESPONSE_AUDIT_STATUS_SET = new Set(RESPONSE_AUDIT_STATUSES);
     const SECRET_AUDIT_KEYS = new Set([
         'apikey', 'xapikey', 'authorization', 'commandkey', 'token',
@@ -1771,7 +2057,7 @@ function createRuntime(options = {}) {
 
     app.get('/api/response/audit', auth('admin'), (req, res, next) => {
         try {
-            exactKeys(req.query, ['limit', 'offset', 'action', 'status', 'since', 'until'], 'query');
+            exactKeys(req.query, ['limit', 'offset', 'action', 'status', 'phase', 'since', 'until', 'runId', 'caseId'], 'query');
             const parseQueryInteger = (value, name, fallback, minimum, maximum) => {
                 if (value === undefined) return fallback;
                 if (typeof value !== 'string' || !/^(0|[1-9][0-9]*)$/.test(value))
@@ -1785,6 +2071,11 @@ function createRuntime(options = {}) {
             const offset = parseQueryInteger(req.query.offset, 'offset', 0, 0, LIMITS.auditEvents);
             const action = boundedString(req.query.action, 'action', 32);
             const status = boundedString(req.query.status, 'status', 64);
+            const phase = boundedString(req.query.phase, 'phase', 16);
+            if (phase && !['attempt', 'outcome'].includes(phase)) throw new ValidationError('phase is not supported');
+            const runId = boundedString(req.query.runId, 'runId', 64);
+            const caseId = boundedString(req.query.caseId, 'caseId', 64);
+            if (runId && !REQUEST_ID_RE.test(runId)) throw new ValidationError('runId must be a lowercase UUID');
             const since = req.query.since === undefined ? undefined : boundedTimestamp(req.query.since, 'since', true);
             const until = req.query.until === undefined ? undefined : boundedTimestamp(req.query.until, 'until', true);
             if (action && !RESPONSE_AUDIT_ACTIONS.has(action))
@@ -1803,6 +2094,9 @@ function createRuntime(options = {}) {
             let records = tail.records.filter(isObject);
             if (action) records = records.filter(record => record.action === action);
             if (status) records = records.filter(record => record.status === status);
+            if (phase) records = records.filter(record => record.phase === phase);
+            if (runId) records = records.filter(record => record.runId === runId);
+            if (caseId) records = records.filter(record => record.caseId === caseId);
             if (since) records = records.filter(record => typeof record.timestamp === 'string' && record.timestamp >= since);
             if (until) records = records.filter(record => typeof record.timestamp === 'string' && record.timestamp <= until);
             const total = records.length;
@@ -1825,6 +2119,113 @@ function createRuntime(options = {}) {
             });
         } catch (error) { return next(error); }
     });
+
+    app.get('/api/audit/chain/verify', auth('read'), (req, res, next) => {
+        try {
+            const file = boundedString(req.query.file, 'file', 32, true);
+            if (!['alerts','incidents','response'].includes(file)) throw new ValidationError('file must be alerts|incidents|response');
+            const map = { alerts: files.alerts, incidents: withinDataDir('incidents.jsonl'), response: files.audit };
+            if (Object.keys(req.query).some(k=>k!=='file')) throw new ValidationError('unknown query param');
+            const result = require('./audit_chain').verifyFile(map[file]);
+            res.json(result);
+        } catch(e){ next(e); }
+    });
+
+    /* Correlated incidents (kill chain). Read-only: the console never creates
+     * or mutates an incident - the native agent's correlation engine owns
+     * them, and incidents.jsonl is the only source of truth. */
+    /* NOTE: /summary must be registered before /:incidentId, otherwise Express
+     * matches the parameterised route first and 'summary' is read as an id. */
+    function incidentUnavailable(res, loaded) {
+        if (loaded.completeness.status === 'limit_exceeded') {
+            res.status(503).json({
+                error: 'incident replay incomplete',
+                integrity: loaded.integrity,
+                completeness: loaded.completeness,
+            });
+            return true;
+        }
+        if (loaded.integrity.status !== 'broken' && loaded.integrity.status !== 'unreadable') return false;
+        res.status(503).json({ error: 'incident ledger unavailable', integrity: loaded.integrity });
+        return true;
+    }
+    app.get('/api/incidents/summary', auth('read'), async (req, res, next) => {
+        try {
+            if (Object.keys(req.query).length) throw new ValidationError('query parameters are not accepted');
+            const loaded = await incidents.loadIncidentsAsync(dataDir);
+            if (incidentUnavailable(res, loaded)) return;
+            return res.json({
+                ...incidents.summarize(loaded.incidents),
+                malformed: loaded.malformed,
+                source: 'incidents.jsonl',
+                integrity: loaded.integrity,
+            });
+        } catch (error) { return next(error); }
+    });
+
+    app.get('/api/incidents', auth('read'), async (req, res, next) => {
+        try {
+            const limit = Math.min(Math.max(Number.parseInt(req.query.limit, 10) || 50, 1), LIMITS.queryLimit);
+            const offset = Math.max(Number.parseInt(req.query.offset, 10) || 0, 0);
+            const severity = boundedString(req.query.severity, 'severity', 16);
+            const state = boundedString(req.query.state, 'state', 16);
+            const host = boundedString(req.query.host, 'host', 256);
+            const tactic = boundedString(req.query.tactic, 'tactic', 64);
+            const q = boundedString(req.query.q, 'q', 256);
+            const minScoreRaw = req.query.min_score;
+            if (severity && !Object.prototype.hasOwnProperty.call(SEVERITY_RANK, severity))
+                throw new ValidationError('severity is not supported');
+            if (state && state !== 'open' && state !== 'closed')
+                throw new ValidationError('state must be open or closed');
+            let minScore;
+            if (minScoreRaw !== undefined) {
+                minScore = Number.parseInt(minScoreRaw, 10);
+                if (!Number.isFinite(minScore) || minScore < 0 || minScore > 100)
+                    throw new ValidationError('min_score must be an integer between 0 and 100');
+            }
+            const loaded = await incidents.loadIncidentsAsync(dataDir);
+            if (incidentUnavailable(res, loaded)) return;
+            const filtered = incidents.filterIncidents(loaded.incidents, {
+                severity, state, host, tactic, q, minScore,
+            });
+            const total = filtered.length;
+            const page = filtered.slice(offset, offset + limit);
+            return res.json({
+                total,
+                malformed: loaded.malformed,
+                incidents: page,
+                summary: incidents.summarize(filtered),
+                integrity: loaded.integrity,
+            });
+        } catch (error) { return next(error); }
+    });
+
+    app.get('/api/incidents/:incidentId', auth('read'), async (req, res, next) => {
+        try {
+            if (Object.keys(req.query).length) throw new ValidationError('query parameters are not accepted');
+            const incidentId = boundedString(req.params.incidentId, 'incidentId', 64, true);
+            const loaded = await incidents.loadIncidentsAsync(dataDir);
+            if (incidentUnavailable(res, loaded)) return;
+            const found = loaded.incidents.find(item => item.id === incidentId);
+            if (!found) return res.status(404).json({ error: 'incident not found', integrity: loaded.integrity });
+            return res.json({ incident: found, integrity: loaded.integrity });
+        } catch (error) { return next(error); }
+    });
+
+    app.get('/api/incidents/:incidentId/graph', auth('read'), async (req, res, next) => {
+        try {
+            if (Object.keys(req.query).length) throw new ValidationError('query parameters are not accepted');
+            const incidentId = boundedString(req.params.incidentId, 'incidentId', 64, true);
+            const loaded = await incidents.loadIncidentsAsync(dataDir);
+            if (incidentUnavailable(res, loaded)) return;
+            const found = loaded.incidents.find(item => item.id === incidentId);
+            if (!found) return res.status(404).json({ error: 'incident not found', integrity: loaded.integrity });
+            const graph = incidents.buildGraph(found);
+            if (!graph) return res.status(404).json({ error: 'incident not found', integrity: loaded.integrity });
+            return res.json({ graph, integrity: loaded.integrity });
+        } catch (error) { return next(error); }
+    });
+
 
     /* SOAR playbooks - manual trigger only */
     app.get('/api/playbooks', auth('admin'), (req, res, next) => {
@@ -1860,6 +2261,9 @@ function createRuntime(options = {}) {
                 if (item.target !== undefined) {
                     if (!isObject(item.target)) throw new ValidationError(`steps[${index}].target must be an object`);
                     target = boundedObject(item.target, `steps[${index}].target`);
+                    const targetKeys = action === 'quarantine' ? ['path', 'sha256'] :
+                        ['terminate', 'suspend', 'resume'].includes(action) ? ['pid', 'createTime100ns'] : [];
+                    exactKeys(target, targetKeys, `steps[${index}].target`);
                 }
                 const reason = boundedString(item.reason, `steps[${index}].reason`, 1024) || undefined;
                 const out = { action };
@@ -1894,10 +2298,13 @@ function createRuntime(options = {}) {
             if (!Array.isArray(caseIdsRaw) || caseIdsRaw.length === 0 || caseIdsRaw.length > 100)
                 throw new ValidationError('caseIds must be an array of 1 to 100 case IDs');
             const caseIds = caseIdsRaw.map((value, index) => boundedString(value, `caseIds[${index}]`, 64, true));
+            if (new Set(caseIds).size !== caseIds.length)
+                throw new ValidationError('caseIds must not contain duplicates');
             const runReason = boundedString(req.body.reason, 'reason', 1024) || 'playbook run';
             const playbookId = boundedString(req.params.id, 'id', 64, true);
             const pb = playbooks.findPlaybook(dataDir, playbookId);
             if (!pb) return res.status(404).json({ error: 'playbook not found' });
+            const runId = crypto.randomUUID();
 
             const hostIsolationIp = hostIsolationManagementIp;
             const hostIsolationPorts = hostIsolationAllowedPorts;
@@ -1905,12 +2312,7 @@ function createRuntime(options = {}) {
             const results = [];
             const missing = [];
             let hasUncertain = false;
-
-            function isoToFiletime(iso) {
-                const millis = Date.parse(iso);
-                if (!Number.isFinite(millis)) return '1';
-                return (BigInt(millis) * 10000n + 116444736000000000n).toString();
-            }
+            let hasFailed = false;
 
             for (const caseId of caseIds) {
                 const alert = alerts.find(item => alertCaseId(item) === caseId);
@@ -1920,6 +2322,7 @@ function createRuntime(options = {}) {
                         timestamp: new Date().toISOString(),
                         action: 'playbook',
                         playbookId,
+                        runId,
                         step: 0,
                         caseId,
                         status: 'not_found',
@@ -1927,10 +2330,12 @@ function createRuntime(options = {}) {
                         reason: runReason,
                         requestedBy: sourceIdentity(req.get('x-api-key')),
                     };
-                    try { appendJsonLine(files.audit, auditMissing); } catch (_) {}
+                    appendJsonLine(files.audit, auditMissing);
+                    hasFailed = true;
                     results.push({ caseId, status: 'not_found', action: 'playbook', step: 0 });
-                    continue;
+                    break;
                 }
+                let sawDryRun = false;
                 for (let index = 0; index < pb.steps.length; index += 1) {
                     const step = pb.steps[index];
                     const action = step.action;
@@ -1941,29 +2346,52 @@ function createRuntime(options = {}) {
                     let effectiveMode = 'dry_run';
                     let outcomeDetail = null;
                     let dispatched = false;
+                    const stepWouldBeReal = (action === 'terminate' && realTerminationEnabled) ||
+                        (action === 'quarantine' && realQuarantineEnabled) ||
+                        (action === 'suspend' && realSuspendEnabled) ||
+                        (action === 'resume' && realResumeEnabled) ||
+                        action === 'isolate' || action === 'unisolate';
+                    appendJsonLine(files.audit, {
+                        timestamp: new Date().toISOString(), action, playbookId, runId,
+                        step: stepNumber, caseId, phase: 'attempt', status: 'planned',
+                        requested_mode: stepWouldBeReal ? 'real' : 'dry_run',
+                        reason: stepReason,
+                        requestedBy: sourceIdentity(req.get('x-api-key')),
+                    });
                     try {
-                        if (action === 'terminate') {
+                        if (sawDryRun && stepWouldBeReal) {
+                            status = 'not_ready';
+                            effectiveMode = 'real';
+                            outcomeDetail = { error: 'a prior playbook step was dry_run' };
+                        } else if (action === 'terminate' || action === 'suspend' || action === 'resume') {
                             const pidRaw = alert.event?.pid ?? alert.event?.ProcessId ?? valueFrom(alert.event || {}, ['pid', 'ProcessId']);
-                            const pid = boundedInteger(pidRaw, 'target.pid');
-                            if (pid === undefined || pid === 0 || pid === 4) throw new ValidationError('terminate target pid missing or protected');
-                            const createTimeRaw = alert.event?.createTime100ns || alert.event?.CreateTime100ns || isoToFiletime(alert.timestamp);
-                            const createTime100ns = decimalUint64String(String(createTimeRaw), 'target.createTime100ns', true);
+                            const pid = boundedInteger(step.target?.pid ?? pidRaw, 'target.pid');
+                            if (pid === undefined || pid === 0 || pid === 4) throw new ValidationError('process target pid missing or protected');
+                            if (pidRaw !== undefined && step.target?.pid !== undefined && pid !== boundedInteger(pidRaw, 'alert.pid'))
+                                throw new ValidationError('target.pid does not match the alert');
+                            const createTimeRaw = step.target?.createTime100ns ?? alert.event?.createTime100ns ?? alert.event?.CreateTime100ns;
+                            const createTime100ns = decimalUint64String(createTimeRaw, 'target.createTime100ns', true);
+                            const alertCreateTime = alert.event?.createTime100ns ?? alert.event?.CreateTime100ns;
+                            if (alertCreateTime !== undefined && step.target?.createTime100ns !== undefined &&
+                                createTime100ns !== String(alertCreateTime))
+                                throw new ValidationError('target.createTime100ns does not match the alert');
                             target = { pid, createTime100ns };
-                            if (step.target && step.target.pid !== undefined) {
-                                const overridePid = boundedInteger(step.target.pid, 'target.pid');
-                                if (overridePid !== undefined) target.pid = overridePid;
-                            }
+                            const enableReal = action === 'terminate' ? realTerminationEnabled :
+                                action === 'suspend' ? realSuspendEnabled : realResumeEnabled;
                             if (responseFoundationEnabled && responseClient) {
                                 try {
                                     const readiness = await responseClient.readiness();
                                     const readinessMode = readiness === true ? 'dry_run' : readiness && readiness.effective_mode;
-                                    if (realTerminationEnabled) {
-                                        if (readiness.effective_mode !== 'real') {
+                                    if (enableReal) {
+                                        if ((action === 'terminate' &&
+                                            (readiness.effective_mode !== 'real' || readiness.capabilities?.terminate === 'dry_run')) ||
+                                            (action !== 'terminate' && readiness.capabilities?.[action] !== 'real')) {
                                             status = 'not_ready';
                                             effectiveMode = 'real';
                                         } else {
-                                            const result = await responseClient.terminate({ reason: stepReason, target });
-                                            status = result.status || (result.ok ? 'terminated' : 'failed');
+                                            assertResponseAuditWritable(readiness);
+                                            const result = await responseClient[action]({ reason: stepReason, target });
+                                            status = result.status || 'failed';
                                             effectiveMode = result.effective_mode || 'real';
                                             outcomeDetail = result;
                                             if (result.effective_mode !== 'real') {
@@ -1981,7 +2409,7 @@ function createRuntime(options = {}) {
                                                 effectiveMode = 'dry_run';
                                             }
                                         } else {
-                                            const result = await responseClient.terminate({ reason: stepReason, target });
+                                            const result = await responseClient[action]({ reason: stepReason, target });
                                             if (result.effective_mode === 'dry_run' && result.ok !== false) {
                                                 status = 'native_dry_run_accepted';
                                                 effectiveMode = 'dry_run';
@@ -1994,12 +2422,13 @@ function createRuntime(options = {}) {
                                     }
                                 } catch (error) {
                                     dispatched = Boolean(error.dispatched);
-                                    status = dispatched ? 'outcome_unknown' : (realTerminationEnabled ? 'not_ready' : 'native_unavailable');
-                                    effectiveMode = realTerminationEnabled ? 'real' : 'dry_run';
+                                    status = error.code === 'EDR_RESPONSE_AUDIT_UNAVAILABLE' ? 'audit_failed' :
+                                        (dispatched ? 'outcome_unknown' : (enableReal ? 'not_ready' : 'native_unavailable'));
+                                    effectiveMode = enableReal ? 'real' : 'dry_run';
                                     outcomeDetail = { error: error.message, dispatched };
                                 }
                             } else {
-                                if (realTerminationEnabled) {
+                                if (enableReal) {
                                     status = 'not_ready';
                                     effectiveMode = 'real';
                                 } else {
@@ -2008,20 +2437,22 @@ function createRuntime(options = {}) {
                                 }
                             }
                         } else if (action === 'quarantine') {
-                            let sha = alert.event?.sha256 || alert.event?.hash || valueFrom(alert.event || {}, ['sha256', 'hash', 'Hashes']);
+                            const alertSha = alert.event?.sha256 ?? alert.event?.hash ?? valueFrom(alert.event || {}, ['sha256', 'hash', 'Hashes']);
+                            let sha = step.target?.sha256 ?? alertSha;
                             if (Array.isArray(sha)) sha = sha[0];
-                            if (typeof sha !== 'string' || !/^[a-f0-9]{64}$/i.test(sha)) sha = 'a'.repeat(64);
-                            const p = alert.event?.image || alert.event?.file_path || alert.event?.path || 'C:\\temp\\sample.exe';
+                            if (typeof sha !== 'string' || !/^[a-f0-9]{64}$/i.test(sha))
+                                throw new ValidationError('quarantine requires a SHA-256 digest');
+                            const p = step.target?.path ?? alert.event?.file_path ?? alert.event?.path ?? alert.event?.image;
+                            if (p === undefined) throw new ValidationError('quarantine requires a file path');
                             const filePath = boundedString(String(p), 'target.path', LIMITS.output, true);
                             target = { path: filePath, sha256: sha.toLowerCase() };
-                            if (step.target) {
-                                if (step.target.path) target.path = boundedString(step.target.path, 'target.path', LIMITS.output, true);
-                                if (step.target.sha256) {
-                                    const h = boundedString(step.target.sha256, 'target.sha256', 64, true);
-                                    if (!/^[a-f0-9]{64}$/i.test(h)) throw new ValidationError('target.sha256 must be a SHA-256 digest');
-                                    target.sha256 = h.toLowerCase();
-                                }
-                            }
+                            const alertPaths = [alert.event?.file_path, alert.event?.path, alert.event?.image]
+                                .filter(value => typeof value === 'string' && value);
+                            if (step.target?.path && alertPaths.length && !alertPaths.includes(step.target.path))
+                                throw new ValidationError('target.path does not match the alert');
+                            if (step.target?.sha256 && typeof alertSha === 'string' && /^[a-f0-9]{64}$/i.test(alertSha) &&
+                                step.target.sha256.toLowerCase() !== alertSha.toLowerCase())
+                                throw new ValidationError('target.sha256 does not match the alert');
                             if (realQuarantineEnabled && responseFoundationEnabled && responseClient) {
                                 try {
                                     const readiness = await responseClient.readiness();
@@ -2029,6 +2460,7 @@ function createRuntime(options = {}) {
                                         status = 'native_not_ready';
                                         effectiveMode = 'real';
                                     } else {
+                                        assertResponseAuditWritable(readiness);
                                         const result = await responseClient.quarantine({ reason: stepReason, target });
                                         if (result.effective_mode !== 'real') {
                                             status = 'outcome_unknown';
@@ -2041,7 +2473,8 @@ function createRuntime(options = {}) {
                                     }
                                 } catch (error) {
                                     dispatched = Boolean(error.dispatched);
-                                    status = dispatched ? 'outcome_unknown' : 'native_unavailable';
+                                    status = error.code === 'EDR_RESPONSE_AUDIT_UNAVAILABLE' ? 'audit_failed' :
+                                        (dispatched ? 'outcome_unknown' : 'native_unavailable');
                                     effectiveMode = 'real';
                                     outcomeDetail = { error: error.message, dispatched };
                                 }
@@ -2064,6 +2497,7 @@ function createRuntime(options = {}) {
                                         status = 'native_not_ready';
                                         effectiveMode = 'real';
                                     } else {
+                                        assertResponseAuditWritable(readiness);
                                         const method = enable ? 'isolate' : 'unisolate';
                                         const result = await responseClient[method]({ reason: stepReason, managementIp: hostIsolationIp, allowedPorts: hostIsolationPorts });
                                         status = result.status || (result.ok ? (enable ? 'isolated' : 'restored') : 'failed');
@@ -2072,7 +2506,8 @@ function createRuntime(options = {}) {
                                     }
                                 } catch (error) {
                                     dispatched = Boolean(error.dispatched);
-                                    status = dispatched ? 'outcome_unknown' : 'native_unavailable';
+                                    status = error.code === 'EDR_RESPONSE_AUDIT_UNAVAILABLE' ? 'audit_failed' :
+                                        (dispatched ? 'outcome_unknown' : 'native_unavailable');
                                     effectiveMode = 'real';
                                     outcomeDetail = { error: error.message, dispatched };
                                 }
@@ -2082,10 +2517,14 @@ function createRuntime(options = {}) {
                             effectiveMode = 'dry_run';
                         }
                     } catch (error) {
-                        if (error instanceof ValidationError) throw error;
-                        dispatched = Boolean(error.dispatched);
-                        status = dispatched ? 'outcome_unknown' : 'native_unavailable';
-                        outcomeDetail = { error: error.message, dispatched };
+                        if (error instanceof ValidationError) {
+                            status = 'target_invalid';
+                            outcomeDetail = { error: error.message };
+                        } else {
+                            dispatched = Boolean(error.dispatched);
+                            status = dispatched ? 'outcome_unknown' : 'native_unavailable';
+                            outcomeDetail = { error: error.message, dispatched };
+                        }
                     }
 
                     if (status === 'outcome_unknown') hasUncertain = true;
@@ -2094,8 +2533,10 @@ function createRuntime(options = {}) {
                         timestamp: new Date().toISOString(),
                         action,
                         playbookId,
+                        runId,
                         step: stepNumber,
                         caseId,
+                        phase: 'outcome',
                         status,
                         effective_mode: effectiveMode,
                         reason: stepReason,
@@ -2106,11 +2547,19 @@ function createRuntime(options = {}) {
                     if (outcomeDetail && typeof outcomeDetail === 'object') {
                         if (outcomeDetail.win32_error !== undefined) auditEntry.win32_error = outcomeDetail.win32_error;
                         if (outcomeDetail.requestId) auditEntry.requestId = outcomeDetail.requestId;
+                        if (outcomeDetail.error) auditEntry.error = outcomeDetail.error;
                     }
-                    try { appendJsonLine(files.audit, auditEntry); } catch (_) {}
+                    try { appendJsonLine(files.audit, auditEntry); }
+                    catch (error) {
+                        logger.error('[edr-console] playbook outcome audit failed', error.message);
+                        hasUncertain = true;
+                        return res.status(503).json({ ok: false, playbookId, runId,
+                            overall: 'outcome_unknown', hasUncertain: true, missing, steps: results });
+                    }
 
                     results.push({
                         caseId,
+                        runId,
                         step: stepNumber,
                         action,
                         status,
@@ -2120,11 +2569,19 @@ function createRuntime(options = {}) {
                         outcome_unknown: status === 'outcome_unknown',
                         detail: outcomeDetail,
                     });
+                    if (!playbooks.stepSucceeded(action, status, effectiveMode) || outcomeDetail?.ok === false) {
+                        hasFailed = true;
+                        break;
+                    }
+                    if (effectiveMode === 'dry_run') sawDryRun = true;
                 }
+                if (hasFailed || hasUncertain) break;
             }
 
-            const overall = hasUncertain ? 'outcome_unknown' : (missing.length && results.length === missing.length ? 'not_found' : 'success');
-            return res.json({ ok: !hasUncertain && missing.length === 0, playbookId, overall, hasUncertain, missing, steps: results });
+            const overall = hasUncertain ? 'outcome_unknown' :
+                (hasFailed ? (missing.length && results.length === missing.length ? 'not_found' : 'failed') : 'success');
+            return res.status(hasUncertain ? 503 : 200).json({ ok: !hasFailed && !hasUncertain,
+                playbookId, runId, overall, hasUncertain, missing, steps: results });
         } catch (error) { return next(error); }
     });
 
@@ -2776,7 +3233,9 @@ function createRuntime(options = {}) {
         return res.status(500).json({ error: 'internal error' });
     });
 
-    const server = http.createServer(app);
+    const server = deploymentSecurity.usesHttps
+        ? https.createServer(deploymentSecurity.tlsOptions, app)
+        : http.createServer(app);
     try {
         const { WebSocketServer } = require('ws');
         const wss = new WebSocketServer({ noServer: true });
@@ -2786,6 +3245,8 @@ function createRuntime(options = {}) {
             wss.handleUpgrade(req, socket, head, ws => wss.emit('connection', ws));
         });
         wss.on('connection', ws => {
+            // Protocol errors can arrive before the authentication message.
+            ws.on('error', () => ws.terminate());
             let authenticated = false;
             const timer = setTimeout(() => ws.close(1008, 'authentication required'), 5000);
             ws.once('message', data => {
@@ -2808,16 +3269,17 @@ function createRuntime(options = {}) {
     }
 
     function start(port = Number.parseInt(env.PORT, 10) || 8080, host = env.EDR_BIND_HOST || '127.0.0.1') {
-        const normalizedHost = String(host).toLowerCase();
-        const loopback = normalizedHost === '127.0.0.1' || normalizedHost === 'localhost' ||
-            normalizedHost === '::1';
-        if (!loopback && (!keys.ingest || !keys.read))
-            return Promise.reject(new Error('non-loopback binding requires ingest and read API keys'));
+        try {
+            assertBindAllowed(deploymentSecurity, keys, host);
+        } catch (error) {
+            return Promise.reject(error);
+        }
         return new Promise((resolve, reject) => {
             server.once('error', reject);
             server.listen(port, host, () => {
                 server.removeListener('error', reject);
-                logger.log(`[edr-console] listening on http://${host}:${server.address().port}`);
+                const protocol = deploymentSecurity.usesHttps ? 'https' : 'http';
+                logger.log(`[edr-console] listening on ${protocol}://${host}:${server.address().port}`);
                 resolve(server);
             });
         });

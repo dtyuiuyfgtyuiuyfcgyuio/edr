@@ -56,10 +56,10 @@ public:
      * bad regex, ...). */
     void LoadFromFile(const std::string& path);
 
-    /* Hot reload: stats the rules file and reloads it when the mtime or
-     * size changed since the last successful load. A failed parse keeps
-     * the previous rule set and is retried only after the file changes
-     * again. Thread-safe: may be called from a maintenance thread while
+    /* Hot reload: stats the rules file and reloads it when the mtime, size,
+     * or content fingerprint changed since the last processed load. A failed
+     * parse keeps the previous rule set and is retried only after the file
+     * changes again. Thread-safe: may be called from a maintenance thread while
      * OnEvent runs on the consumer thread. Returns true when rules were
      * swapped. */
     bool MaybeReload();
@@ -98,6 +98,8 @@ private:
     std::vector<Rule> ParseRulesFile(const std::string& path);
     static bool StatRulesFile(const std::string& path,
                               uint64_t* writeTime100ns, uint64_t* size);
+    static bool FingerprintRulesFile(const std::string& path,
+                                     std::string* fingerprint);
     static bool EvalPredicate(const FieldPredicate& pred, const Event& ev);
 
     mutable std::shared_mutex m_mutex;
@@ -108,6 +110,8 @@ private:
     bool m_haveSeenStat = false;
     uint64_t m_seenWriteTime100ns = 0;
     uint64_t m_seenSize = 0;
+    bool m_haveSeenFingerprint = false;
+    std::string m_seenFingerprint;
     size_t m_reloadCount = 0;
 };
 

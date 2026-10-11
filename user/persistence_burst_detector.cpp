@@ -140,8 +140,14 @@ void PersistenceBurstDetector::WriteState(Event& event,
     uint32_t weight = 0;
     for (const auto& key : state.keys) {
         const char* colon = std::strchr(key.first.c_str(), ':');
-        if (colon) mechanisms.insert(std::string(key.first.c_str(), colon));
-        else mechanisms.insert(key.first);
+        if (!colon) {
+            mechanisms.insert(key.first);
+            continue;
+        }
+        const std::string prefix(key.first.c_str(), colon);
+        if (prefix == "svc") mechanisms.insert("service");
+        else if (prefix == "reg") mechanisms.insert("startup");
+        else mechanisms.insert(prefix);
     }
     /* Weight is recomputed from the live keys so expired entries do not
      * inflate the score. */
@@ -151,7 +157,7 @@ void PersistenceBurstDetector::WriteState(Event& event,
         else if (key.first.compare(0, 4, "wmi:") == 0) weight += 25;
         else if (key.first.compare(0, 5, "task:") == 0) weight += 20;
     }
-    if (mechanisms.size() >= 3) weight += 20;
+    if (mechanisms.size() >= 4) weight += 20;
 
     weight = std::min(100u, weight);
     event.fields[field::kPersistBurstScore] = std::to_string(weight);
@@ -208,7 +214,7 @@ void PersistenceBurstDetector::Enrich(Event& event) {
         if (colon) mechanisms.insert(std::string(key.first.c_str(), colon));
         else mechanisms.insert(key.first);
     }
-    if (mechanisms.size() >= 3) total += 20;
+    if (mechanisms.size() >= 4) total += 20;
     total = std::min(100u, total);
 
     if (total < m_minScore) return;

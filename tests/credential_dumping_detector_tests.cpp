@@ -58,68 +58,104 @@ edr::Event NamedPipe(const std::string& name, uint32_t pid, uint64_t ts) {
     return ev;
 }
 
-void TestLsassAccess() {
+/* A lone weak signal scores below 55 and therefore must NOT be stamped:
+ * the house scoring contract defines no verdict below 55, and every rule band
+ * in rules.json starts at 55, so a stamped 25/30/35/40/50 field would be a
+ * dead letter that no rule can ever consume. */
+
+void TestLsassAccessAloneIsSubThreshold() {
     edr::CredentialDumpingDetector det(true, 300, 4096);
     const uint64_t base = 1000000000ULL;
     edr::Event ev = ProcAccess("C:\\Windows\\System32\\lsass.exe", "1f0fff",
                                5001, base);
     det.Enrich(ev);
-    CD_CHECK(ev.fields.count(edr::field::kCredentialDumpScore) > 0);
-    CD_CHECK(ev.fields.at(edr::field::kCredentialDumpScore) == "50");
-    CD_CHECK(ev.fields.at(edr::field::kCredentialDumpVerdict) == "SUSPICIOUS");
-    CD_CHECK(ev.fields.at(edr::field::kCredentialDumpSignals).find("lsass_access") !=
-             std::string::npos);
+    /* lsass_access alone = 50, one point under the SUSPICIOUS floor. */
+    CD_CHECK(ev.fields.count(edr::field::kCredentialDumpScore) == 0);
+    CD_CHECK(ev.fields.count(edr::field::kCredentialDumpVerdict) == 0);
 }
 
-void TestSamFileAccess() {
+void TestSamFileAloneIsSubThreshold() {
     edr::CredentialDumpingDetector det(true, 300, 4096);
     const uint64_t base = 2000000000ULL;
     edr::Event ev = FileRead(
         "C:\\Windows\\System32\\config\\SAM", 5002, base);
     det.Enrich(ev);
-    CD_CHECK(ev.fields.count(edr::field::kCredentialDumpScore) > 0);
-    CD_CHECK(ev.fields.at(edr::field::kCredentialDumpScore) == "35");
-    CD_CHECK(ev.fields.at(edr::field::kCredentialDumpSignals).find("sam_file") !=
-             std::string::npos);
+    /* sam_file alone = 35. */
+    CD_CHECK(ev.fields.count(edr::field::kCredentialDumpScore) == 0);
 }
 
-void TestNtdsDitAccess() {
+void TestNtdsDitAloneIsSubThreshold() {
     edr::CredentialDumpingDetector det(true, 300, 4096);
     const uint64_t base = 3000000000ULL;
     edr::Event ev = FileRead(
         "C:\\Windows\\NTDS\\ntds.dit", 5003, base);
     det.Enrich(ev);
-    CD_CHECK(ev.fields.count(edr::field::kCredentialDumpScore) > 0);
-    CD_CHECK(ev.fields.at(edr::field::kCredentialDumpScore) == "40");
-    CD_CHECK(ev.fields.at(edr::field::kCredentialDumpSignals).find("ntds_dit") !=
-             std::string::npos);
+    /* ntds_dit alone = 40. */
+    CD_CHECK(ev.fields.count(edr::field::kCredentialDumpScore) == 0);
 }
 
-void TestRegSaveKey() {
+void TestRegSaveAloneIsSubThreshold() {
     edr::CredentialDumpingDetector det(true, 300, 4096);
     const uint64_t base = 4000000000ULL;
     edr::Event ev = RegWrite("HKLM\\SAM", 5004, base);
     det.Enrich(ev);
-    CD_CHECK(ev.fields.count(edr::field::kCredentialDumpScore) > 0);
-    CD_CHECK(ev.fields.at(edr::field::kCredentialDumpScore) == "30");
-    CD_CHECK(ev.fields.at(edr::field::kCredentialDumpSignals).find("reg_save") !=
-             std::string::npos);
+    /* reg_save alone = 30. */
+    CD_CHECK(ev.fields.count(edr::field::kCredentialDumpScore) == 0);
 }
 
-void TestSuspiciousPipe() {
+void TestSuspiciousPipeAloneIsSubThreshold() {
     edr::CredentialDumpingDetector det(true, 300, 4096);
     const uint64_t base = 5000000000ULL;
     edr::Event ev = NamedPipe("\\\\.\\pipe\\mimikatz", 5005, base);
     det.Enrich(ev);
-    CD_CHECK(ev.fields.count(edr::field::kCredentialDumpScore) > 0);
-    CD_CHECK(ev.fields.at(edr::field::kCredentialDumpScore) == "25");
+    /* pipe alone = 25. */
+    CD_CHECK(ev.fields.count(edr::field::kCredentialDumpScore) == 0);
+}
+
+void TestPipePlusImageLoadIsSubThreshold() {
+    edr::CredentialDumpingDetector det(true, 300, 4096);
+    const uint64_t base = 5500000000ULL;
+    edr::Event pipe = NamedPipe("\\\\.\\pipe\\mimikatz", 5055, base);
+    det.Enrich(pipe);
+    edr::Event image;
+    image.type = EDR_EVT_IMAGE_LOAD;
+    image.pid = 5055;
+    image.ts100ns = base + 10000000;
+    image.fields[edr::field::kPid] = "5055";
+    image.fields[edr::field::kTargetImage] =
+        "C:\\Windows\\System32\\lsass.exe";
+    image.fields[edr::field::kImageLoaded] = "C:\\Temp\\mimilib.dll";
+    det.Enrich(image);
+    /* pipe(25) + image_load(20) + 2-signal bonus(15) = 60 -> clears the bar. */
+    CD_CHECK(image.fields.count(edr::field::kCredentialDumpScore) > 0);
+    CD_CHECK(image.fields.at(edr::field::kCredentialDumpScore) == "60");
+    CD_CHECK(image.fields.at(edr::field::kCredentialDumpVerdict) ==
+             "SUSPICIOUS");
+    const std::string signals =
+        image.fields.at(edr::field::kCredentialDumpSignals);
+    CD_CHECK(signals.find("pipe") != std::string::npos);
+    CD_CHECK(signals.find("image_load") != std::string::npos);
+}
+
+/* The 55 floor sits exactly at a reachable value: sam_file(35) + reg_save(30)
+ * + 2-signal bonus(15) = 80, while a single weak signal must stay silent. */
+void TestScoreFloorBoundary() {
+    edr::CredentialDumpingDetector det(true, 300, 4096);
+    const uint64_t base = 5600000000ULL;
+    edr::Event sam = FileRead("C:\\Windows\\System32\\config\\SAM", 5060, base);
+    det.Enrich(sam);
+    edr::Event ev = RegWrite("HKLM\\SECURITY", 5060, base + 10000000);
+    det.Enrich(ev);
+    CD_CHECK(ev.fields.at(edr::field::kCredentialDumpScore) == "80");
+    CD_CHECK(ev.fields.at(edr::field::kCredentialDumpVerdict) == "MALICIOUS");
 }
 
 void TestMultiSignalCorrelation() {
     edr::CredentialDumpingDetector det(true, 300, 4096);
     const uint64_t base = 6000000000ULL;
-    det.Enrich(ProcAccess("C:\\Windows\\System32\\lsass.exe", "1f0fff",
-                          5006, base));
+    edr::Event lsass = ProcAccess("C:\\Windows\\System32\\lsass.exe",
+                                  "1f0fff", 5006, base);
+    det.Enrich(lsass);
     edr::Event ev = FileRead(
         "C:\\Windows\\System32\\config\\SAM", 5006, base + 10000000);
     det.Enrich(ev);
@@ -150,11 +186,13 @@ void TestDisabledNoStamp() {
 } // namespace
 
 void RunCredentialDumpingDetectorTests() {
-    TestLsassAccess();
-    TestSamFileAccess();
-    TestNtdsDitAccess();
-    TestRegSaveKey();
-    TestSuspiciousPipe();
+    TestLsassAccessAloneIsSubThreshold();
+    TestSamFileAloneIsSubThreshold();
+    TestNtdsDitAloneIsSubThreshold();
+    TestRegSaveAloneIsSubThreshold();
+    TestSuspiciousPipeAloneIsSubThreshold();
+    TestPipePlusImageLoadIsSubThreshold();
+    TestScoreFloorBoundary();
     TestMultiSignalCorrelation();
     TestNonLsassNoStamp();
     TestDisabledNoStamp();

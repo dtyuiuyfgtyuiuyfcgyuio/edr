@@ -17,6 +17,7 @@
       "severity": "high",
       "action": "alert",
       "condition": "all",
+      "comments": "Encoded PowerShell command on process start. Match a complete -enc or -EncodedCommand switch on powershell.exe or pwsh.exe; a substring inside an unrelated argument is insufficient.",
       "mitre_attack": [
         "T1059.001",
         "T1059"
@@ -25,11 +26,14 @@
         "Execution"
       ],
       "match": {
+        "type": {
+          "eq": "PROCESS_START"
+        },
         "image": {
-          "regex": "(?i)powershell(\\.exe)?$"
+          "regex": "(?i)(^|[\\\\/])(powershell|pwsh)\\.exe$"
         },
         "command_line": {
-          "contains": "-enc"
+          "regex": "(?i)(^|[ \\t])-(enc|encodedcommand)([ \\t:]|$)"
         }
       }
     },
@@ -38,6 +42,7 @@
       "severity": "medium",
       "action": "alert",
       "condition": "all",
+      "comments": "Only PROCESS_START with complete, case-insensitive rundll32.exe and non-Explorer parent basenames is evidence for this alert.",
       "mitre_attack": [
         "T1218.011",
         "T1204"
@@ -47,19 +52,23 @@
         "Defense Evasion"
       ],
       "match": {
+        "type": {
+          "eq": "PROCESS_START"
+        },
         "image": {
-          "regex": "rundll32\\.exe$"
+          "regex": "(?i)(^|[\\\\/])rundll32\\.exe$"
         },
         "parent_image": {
-          "not_regex": "explorer\\.exe$"
+          "not_regex": "(?i)(^|[\\\\/])explorer\\.exe$"
         }
       }
     },
     {
       "id": "EDR-003",
       "severity": "medium",
-      "action": "delete_file",
+      "action": "alert",
       "condition": "all",
+      "comments": "A Temp executable creation alone is insufficient evidence for deletion. Keep this rule ID for compatibility and alert for investigation.",
       "mitre_attack": [
         "T1505.003",
         "T1204"
@@ -80,8 +89,9 @@
     {
       "id": "EDR-003-KILL",
       "severity": "high",
-      "action": "kill",
+      "action": "alert",
       "condition": "all",
+      "comments": "A Temp process start alone is insufficient evidence for termination. Keep this rule ID for compatibility and alert for investigation.",
       "mitre_attack": [
         "T1204.002"
       ],
@@ -102,6 +112,7 @@
       "severity": "high",
       "action": "alert",
       "condition": "all",
+      "comments": "Registry Run and RunOnce autorun writes are case-insensitive; require a complete key segment to avoid similarly named non-autorun keys.",
       "mitre_attack": [
         "T1547.001"
       ],
@@ -114,7 +125,7 @@
           "eq": "REG_WRITE"
         },
         "reg_key": {
-          "contains": "\\CurrentVersion\\Run"
+          "regex": "(?i)\\\\CurrentVersion\\\\Run(?:Once)?(?:\\\\|$)"
         }
       }
     },
@@ -927,6 +938,7 @@
       "mitre_tactic": [
         "Impact"
       ],
+      "comments": "Only a mutating bcdedit /set recoveryenabled no|off command is matched; read-only enumeration and unrelated arguments remain silent.",
       "match": {
         "type": {
           "eq": "PROCESS_START"
@@ -935,7 +947,7 @@
           "regex": "(?i)(^|[\\\\/])bcdedit\\.exe$"
         },
         "command_line": {
-          "regex": "(?i)(^|[ \\t])recoveryenabled[ \\t]+no([ \\t]|$)"
+          "regex": "(?i)(^|[ \\t])/set[ \\t]+(?:\\{[^}]+\\}[ \\t]+)?recoveryenabled[ \\t]+(?:no|off)([ \\t]|$)"
         }
       }
     },
@@ -2159,7 +2171,7 @@
           "eq": "PROCESS_START"
         },
         "chain_score": {
-          "regex": "^([6-9][0-9]|100)$"
+          "regex": "^(?:6[0-9]|[7-9][0-9]|100)$"
         }
       }
     },
@@ -3152,7 +3164,7 @@
           "eq": "true"
         },
         "inject_chain_score": {
-          "regex": "^([6-9][0-9]|100)$"
+          "regex": "^(?:6[0-9]|[7-9][0-9]|100)$"
         }
       }
     },
@@ -3284,7 +3296,7 @@
           "eq": "READ"
         },
         "inject_chain_score": {
-          "regex": "^([6-9][0-9]|100)$"
+          "regex": "^(?:6[0-9]|[7-9][0-9]|100)$"
         }
       }
     },
@@ -3305,7 +3317,7 @@
           "eq": "PROCESS_START"
         },
         "attack_chain_score": {
-          "regex": "^([6-9][0-9]|100)$"
+          "regex": "^(?:6[0-9]|[7-9][0-9]|100)$"
         }
       }
     },
@@ -3322,7 +3334,7 @@
           "eq": "PROCESS_START"
         },
         "chain_score": {
-          "regex": "^([5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         },
         "chain_reasons": {
           "contains": "user_writable_dir"
@@ -5589,7 +5601,7 @@
           "eq": "PROCESS_START"
         },
         "hollow_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -5626,7 +5638,7 @@
       "mitre_tactic": [
         "Command and Control"
       ],
-      "comments": "DNS beaconing / DGA enrichment (DnsBeaconDetector, opt-in via dns_beacon.enable, off by default). Stamps DNS_QUERY events with dns_beacon_score when a process exceeds dns_beacon.min_query_count queries AND dns_beacon.min_high_entropy_count of them carry dns_entropy > 3.5 bits/char in the window. High-entropy domain names are a strong DGA / DNS-tunnel indicator. Noisy — tune min_query_count and min_high_entropy_count upward, or set min_high_entropy_count=0 for pure volume-based detection. High-confidence band (score 20..100); the low band EDR-244 covers 10..19 and does not overlap.",
+      "comments": "DNS beaconing / DGA enrichment (DnsBeaconDetector, opt-in via dns_beacon.enable, off by default). Stamps DNS_QUERY events with dns_beacon_score when a process exceeds dns_beacon.min_query_count queries AND dns_beacon.min_high_entropy_count of them carry dns_entropy > 3.5 bits/char in the window. High-entropy domain names are a strong DGA / DNS-tunnel indicator. Noisy 鈥?tune min_query_count and min_high_entropy_count upward, or set min_high_entropy_count=0 for pure volume-based detection. High-confidence band (score 20..100); the low band EDR-244 covers 10..19 and does not overlap.",
       "match": {
         "type": {
           "eq": "DNS_QUERY"
@@ -5647,7 +5659,7 @@
       "mitre_tactic": [
         "Command and Control"
       ],
-      "comments": "Lower-confidence DNS beaconing band (DnsBeaconDetector, same opt-in). Fires at score 10..19, covering early-window accumulation or configuration with a lower threshold. Log action by design — pure volume without sufficient high-entropy evidence is ambiguous.",
+      "comments": "Lower-confidence DNS beaconing band (DnsBeaconDetector, same opt-in). Fires at score 10..19, covering early-window accumulation or configuration with a lower threshold. Log action by design 鈥?pure volume without sufficient high-entropy evidence is ambiguous.",
       "match": {
         "type": {
           "eq": "DNS_QUERY"
@@ -5695,7 +5707,7 @@
         "Lateral Movement",
         "Discovery"
       ],
-      "comments": "Lower-confidence lateral movement band (LateralMovementDetector, same opt-in). Score 15..39 covers early scans that have not yet reached the high-confidence threshold. Log action — single-tool admin or IT automation commonly touches multiple hosts on management ports.",
+      "comments": "Lower-confidence lateral movement band (LateralMovementDetector, same opt-in). Score 15..39 covers early scans that have not yet reached the high-confidence threshold. Log action 鈥?single-tool admin or IT automation commonly touches multiple hosts on management ports.",
       "match": {
         "type": {
           "eq": "NET_CONNECT"
@@ -5718,7 +5730,7 @@
         "Command and Control",
         "Execution"
       ],
-      "comments": "RAT analyzer MALICIOUS verdict (collector rat_analyzer, opt-in via enable_rat_analyzer, on in the shipped config). A running process scored >= 55: masquerading loader with abnormal parent, protected system basename outside System32, and/or analysis/anti-debug tool plus user-writable placement. Heuristic — tune rat_analyzer_min_score or downgrade to log if false positives dominate.",
+      "comments": "RAT analyzer MALICIOUS verdict (collector rat_analyzer, opt-in via enable_rat_analyzer, on in the shipped config). A running process scored >= 55: masquerading loader with abnormal parent, protected system basename outside System32, and/or analysis/anti-debug tool plus user-writable placement. Heuristic 鈥?tune rat_analyzer_min_score or downgrade to log if false positives dominate.",
       "match": {
         "type": {
           "eq": "RAT_ANALYZER"
@@ -5741,7 +5753,7 @@
         "Command and Control",
         "Execution"
       ],
-      "comments": "RAT analyzer SUSPICIOUS verdict (same opt-in collector). Score 30..54: loader or evasion signal without the full MALICIOUS combination. Heuristic — legitimate security tools and debuggers on analyst machines score in this band; tune or downgrade.",
+      "comments": "RAT analyzer SUSPICIOUS verdict (same opt-in collector). Score 30..54: loader or evasion signal without the full MALICIOUS combination. Heuristic 鈥?legitimate security tools and debuggers on analyst machines score in this band; tune or downgrade.",
       "match": {
         "type": {
           "eq": "RAT_ANALYZER"
@@ -5764,7 +5776,7 @@
         "Command and Control",
         "Execution"
       ],
-      "comments": "RAT analyzer MONITOR verdict (same opt-in collector). Score 1..29: a weak single signal such as one analysis tool without other indicators. Log only — procmon/Wireshark-style utilities are routinely present on monitored machines.",
+      "comments": "RAT analyzer MONITOR verdict (same opt-in collector). Score 1..29: a weak single signal such as one analysis tool without other indicators. Log only 鈥?procmon/Wireshark-style utilities are routinely present on monitored machines.",
       "match": {
         "type": {
           "eq": "RAT_ANALYZER"
@@ -5816,7 +5828,7 @@
           "regex": "^(?:REG_WRITE|TASK_SCHEDULER|SERVICE_CHANGE|FILE_CREATE|WMI_EVENT)$"
         },
         "persist_chain_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -6109,7 +6121,7 @@
       "mitre_tactic": [
         "Credential Access"
       ],
-      "comments": "ntdsutil.exe start — NTDS.dit / IFM dump tool (T1003.003). Domain-controller administration is a legitimate source; tune on DCs.",
+      "comments": "ntdsutil.exe start 鈥?NTDS.dit / IFM dump tool (T1003.003). Domain-controller administration is a legitimate source; tune on DCs.",
       "match": {
         "type": {
           "eq": "PROCESS_START"
@@ -6200,7 +6212,7 @@
       "mitre_tactic": [
         "Execution"
       ],
-      "comments": "wmic process call create — remote or local process launch via WMI.",
+      "comments": "wmic process call create 鈥?remote or local process launch via WMI.",
       "match": {
         "type": {
           "eq": "PROCESS_START"
@@ -6246,7 +6258,7 @@
       "mitre_tactic": [
         "Command and Control"
       ],
-      "comments": "netsh interface portproxy add — port forwarding / RDP tunnel helper. Complements EDR-261 registry coverage.",
+      "comments": "netsh interface portproxy add 鈥?port forwarding / RDP tunnel helper. Complements EDR-261 registry coverage.",
       "match": {
         "type": {
           "eq": "PROCESS_START"
@@ -6699,7 +6711,7 @@
       "comments": "LOLBin chain enrichment (LolbinChainDetector, opt-in via lolbin_chain.enable): one parent image repeatedly launching suspicious child binaries (mshta/rundll32/powershell/...) inside the window. Score 55+.",
       "match": {
         "lolbin_chain_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -6719,7 +6731,7 @@
       "comments": "PowerShell download-execute chain enrichment (PowerShellDownloadExecuteDetector, opt-in via powershell_download_execute.enable): repeated remote download-and-execute child launches by one parent. Score 55+.",
       "match": {
         "powershell_download_execute_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -6737,7 +6749,7 @@
       "comments": "RDP chain enrichment (RdpChainDetector, opt-in via rdp_chain.enable): the same user reaching the host from multiple source IPs inside the window. Score 55+.",
       "match": {
         "rdp_chain_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -6756,7 +6768,7 @@
       "comments": "UAC bypass chain enrichment (UacBypassDetector, opt-in via uac_bypass_chain.enable): an auto-elevation binary starts while bypass registry keys were recently written. Score 55+.",
       "match": {
         "uac_bypass_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -6774,7 +6786,7 @@
       "comments": "WMI event-subscription persistence enrichment (WmiPersistenceDetector, opt-in via wmi_persistence.enable): suspicious WMI __EventFilter/__EventConsumer operations. Score 55+.",
       "match": {
         "wmi_persistence_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -6792,7 +6804,7 @@
       "comments": "Memory scanner enrichment (MemoryScannerDetector, opt-in via memory_scanner.enable): cross-process memory access combinations (read/write/query on a foreign process). Score 55+.",
       "match": {
         "memory_scan_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -6812,7 +6824,7 @@
       "comments": "Driver load enrichment (DriverLoadDetector, opt-in via driver_load.enable): unsigned or vulnerable (BYOVD) kernel driver loads. Score 55+.",
       "match": {
         "driver_scan_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -6832,7 +6844,7 @@
       "comments": "Fileless attack enrichment (FilelessAttackDetector, opt-in via fileless_attack.enable): in-memory PowerShell/WMI techniques (download-execute cradles, obfuscation, reflection). Score 55+.",
       "match": {
         "fileless_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -6850,7 +6862,7 @@
       "comments": "API hook enrichment (ApiHookDetector, opt-in via api_hook.enable): inline hooks on ETW/AMSI/security APIs that impair telemetry. Score 55+.",
       "match": {
         "api_hook_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -6927,7 +6939,7 @@
       "comments": "Remote access / remote support tool enrichment (RemoteAccessDetector, opt-in via remote_access.enable): AnyDesk/TeamViewer-class tools plus listener/pipe/service signals. Score 55+.",
       "match": {
         "remote_access_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -7085,7 +7097,7 @@
       "comments": "Credential dumping detector (credential_dumping.enable) correlates LSASS memory access, SAM/SYSTEM/SECURITY hive file access, ntds.dit access, reg-save, and suspicious named-pipe creation. 55+ alerted; 75+ malicious.",
       "match": {
         "credential_dump_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -7104,7 +7116,7 @@
       "comments": "Data exfiltration detector (data_exfiltration.enable) correlates outbound connections to external IPs, DNS tunneling, and bulk file reads. 55+ alerted.",
       "match": {
         "data_exfil_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -7125,7 +7137,7 @@
       "comments": "Privilege escalation detector (privilege_escalation.enable) correlates suspicious service installs, token manipulation, SeDebugPrivilege, and DLL sideloading into elevated processes. 55+ alerted; 75+ malicious.",
       "match": {
         "priv_esc_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -7144,7 +7156,7 @@
       "comments": "NTLM relay detector (ntlm_relay.enable) correlates NTLM Type-3 logons from multiple source IPs/workstations to same target account. 55+ alerted.",
       "match": {
         "ntlm_relay_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -7162,7 +7174,7 @@
       "comments": "Browser credential theft detector (browser_theft.enable) detects non-browser processes accessing browser credential databases, cookie stores, and decryption keys. 55+ alerted.",
       "match": {
         "browser_theft_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -7181,7 +7193,7 @@
       "comments": "Cryptominer detector (cryptominer.enable) detects known miner binaries, mining pool DNS queries, and stratum protocol connections. 55+ alerted; 75+ malicious.",
       "match": {
         "crypto_miner_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -7201,7 +7213,7 @@
       "comments": "Anti-analysis / sandbox evasion detector (anti_analysis.enable) detects VM detection, debugger checks, sleep bombing, and analysis-tool parent processes. 55+ alerted.",
       "match": {
         "anti_analysis_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -7220,7 +7232,7 @@
       "comments": "Archive staging detector (archive_staging.enable) correlates archive utility launches, archive reads/renames, and extraction into temp/download/profile locations. 55+ alerted; 75+ malicious.",
       "match": {
         "archive_staging_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -7242,7 +7254,7 @@
       "comments": "Script host abuse detector (script_host_abuse.enable) flags wscript/cscript/mshta launching remote (http/UNC) payloads, inline mshta scripting, scripts staged in transient directories, encoded blob arguments, and script-host proxy execution. 55+ alerted; 75+ malicious.",
       "match": {
         "script_host_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -7262,7 +7274,7 @@
         "Privilege Escalation",
         "Credential Access"
       ],
-      "comments": "Account operation detector (account_op.enable) flags malicious account management through net.exe/net1.exe/dsadd.exe: adding users to the local administrators group or domain groups, creating accounts, enabling disabled accounts, and password resets. 75+ malicious (admin/domain group adds); 50+ alerted.",
+      "comments": "Account operation detector (account_op.enable) flags malicious account management through net.exe/net1.exe/dsadd.exe: adding users to the local administrators group or domain groups, creating accounts, enabling disabled accounts, and password resets. 75+ malicious (admin/domain group adds) alerted by this rule; the 55-74 delete/disable signals route through EDR-495 (account_delete|account_disable token), and sub-55 events are never stamped.",
       "match": {
         "account_op_score": {
           "regex": "^(?:7[5-9]|[89][0-9]|100)$"
@@ -7284,7 +7296,7 @@
       "comments": "Tunneling tool detector (tunnel_tool.enable) flags reverse/local/dynamic SSH or plink port forwards, netsh portproxy rules, netcat/socat listener relays, and packaged tunnel clients (ngrok, chisel, frp, ligolo, rinetd, iodine, dnscat2). 50+ alerted; 75+ malicious.",
       "match": {
         "tunnel_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -7305,7 +7317,7 @@
       "comments": "User-activity surveillance detector (surveillance.enable, off by default; data from the iMonitor surveillance hooks enable_hooks_surveillance). One process accumulating multiple distinct surveillance signals (clipboard access, keylogging, wallpaper/camera capture) inside the window, or running a known surveillance-tool binary. 55+ alerted; 75+ malicious.",
       "match": {
         "surveillance_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -7324,7 +7336,7 @@
       "comments": "Web shell staging detector (webshell.enable, off by default). Script files (php/aspx/asp/jsp/...) created inside web roots (inetpub\\wwwroot, htdocs, xampp, phpstudy, ...); suspicious basenames (cmd, shell, c99, r57, ...) or non-webserver writers raise the score. 55+ alerted; 75+ malicious.",
       "match": {
         "webshell_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -7343,7 +7355,7 @@
       "comments": "Removable-media exfiltration detector (usb_exfil.enable, off by default). File creation/rename activity on known removable drives: bulk copies and copies of sensitive documents (doc/xls/pdf/db/key stores/...) are scored. 55+ alerted; 75+ malicious.",
       "match": {
         "usb_exfil_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -7368,7 +7380,7 @@
       "comments": "Registry-based persistence detector (registry_persistence.enable, off by default). Flags processes writing to known persistence locations (Run keys, IFEO Debugger, Winlogon, AppInit_DLLs, LSA packages, WMI subscriptions, service ImagePath). Distinct mechanism accumulation with rising-edge stamping; score 55+ alerted; 75+ malicious.",
       "match": {
         "registry_persistence_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -7386,7 +7398,7 @@
       "comments": "Anti-forensics detector (anti_forensics.enable, off by default). Consumes AUDIT_LOG events: Security log cleared (1102) scored 55; event-log service stop (1100) scored 20; repeated clears or clear+stop within window escalate. 55+ alerted; 75+ malicious.",
       "match": {
         "anti_forensics_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -7404,7 +7416,7 @@
       "comments": "System time-change evasion detector (time_change.enable, off by default). Parses 4616 security events; clock rollbacks scored 65 (temporal anti-analysis adjacent to T1070.006), large forward jumps 45, moderate shifts stamped below alerting; NTP-scale corrections ignored. Repeated rollbacks escalate to 80. 55+ alerted; 75+ malicious.",
       "match": {
         "time_change_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -7425,7 +7437,7 @@
       "comments": "Privileged-group membership detector (privileged_group.enable, off by default). Parses Security 4728/4732/4756 member-add events; additions to sensitive groups (Administrators/Domain Admins/Enterprise Admins/Schema Admins/Backup Operators/Account Operators/Server Operators/Remote Desktop Users) score 60 and alert immediately; repeated sensitive adds or volume escalation reach 80+. Non-sensitive group churn stays visible below the band. 55+ alerted; 75+ malicious.",
       "match": {
         "privileged_group_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -7443,7 +7455,7 @@
       "comments": "Firewall rule detector (firewall_rule.enable, off by default) flags suspicious inbound allow rules, RDP exposure, any-protocol rules, and rules allowing scripting or tunneling tools. 55+ alerted; 75+ malicious.",
       "match": {
         "firewall_rule_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -7463,7 +7475,7 @@
       "comments": "Share change detector (share_change.enable, off by default) flags new or modified SMB disk shares targeting sensitive paths and hidden administrative shares. 55+ alerted; 75+ malicious.",
       "match": {
         "share_change_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -7483,7 +7495,7 @@
       "comments": "Local account detector (local_account.enable, off by default) flags new suspicious users and additions to privileged local groups such as Administrators, Backup Operators, and Remote Desktop Users. 55+ alerted; 75+ malicious.",
       "match": {
         "local_account_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -7502,7 +7514,7 @@
       "comments": "BITS abuse detector (bits_abuse.enable, off by default) flags bitsadmin/Start-BitsTransfer download or upload jobs pulling from remote URLs into executable or transient paths (LOLBITS). 55+ alerted; 75+ malicious.",
       "match": {
         "bits_abuse_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -7521,7 +7533,7 @@
       "comments": "DoH abuse detector (doh_abuse.enable, off by default) flags processes resolving known DNS-over-HTTPS resolver endpoints, especially non-browser tools, repeated lookups, and multi-provider bootstrap bursts that bypass local DNS monitoring. 55+ alerted; 75+ malicious.",
       "match": {
         "doh_abuse_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -7542,7 +7554,7 @@
       "comments": "Service install detector (svc_install.enable, off by default) flags 4697 service creations with transient-dir or LOLBin binaries, encoded PowerShell cradles, web/UNC payloads, and auto-start persistence. 55+ alerted; 75+ malicious.",
       "match": {
         "svc_install_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -7560,7 +7572,7 @@
       "comments": "System-restore suppression detector (shadow_copy.enable, off by default) flags deletion of Volume Shadow Copies and recovery-disable commands: vssadmin delete shadows /all (90), per-volume vssadmin deletes (75), wmic shadowcopy delete (75), PowerShell Win32_ShadowCopy removal (70), wbadmin delete catalog (70), and bcdedit recoveryenabled off (60). Shadow wipe combined with recovery-disable escalates to 95. 55+ alerted; 75+ malicious.",
       "match": {
         "shadow_copy_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -7580,7 +7592,7 @@
       "comments": "Canary file honeypot (canary.enable, off by default): any interaction with a deployed decoy document - read access (60), modification/replacement (80), or deletion (90). Legitimate software never touches canaries, so every hit is high-confidence. 55+ alerted; 75+ malicious.",
       "match": {
         "canary_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -7602,7 +7614,7 @@
       "comments": "Hook persistence detector (hook_persistence.enable / hook_scan.enable, off by default) flags registry-borne execution hooks: debugger backdoors on accessibility binaries (85), IFEO Debugger values launching interpreters or user-writable payloads (75), and COM InprocServer32/LocalServer32 hijacks in the user hive (65-75). 55+ alerted; 75+ malicious.",
       "match": {
         "hook_persist_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -7621,7 +7633,7 @@
       "comments": "Scheduled task abuse detector (task_abuse.enable, off by default; requires enable_task_scheduler_log) flags suspicious task registrations: RTLO-disguised or double-extension names (75), interpreter keywords or user-writable paths embedded in the name (70), GUID-only names (55), and mass task-deletion bursts (60, cleanup anti-forensics). 55+ alerted; 75+ malicious.",
       "match": {
         "task_abuse_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -7639,7 +7651,63 @@
       "comments": "Filename masquerading detector (masquerade.enable, off by default) flags executable image names built to deceive: RTLO-disguised names (85), ASCII lookalikes of protected system binaries such as svch0st.exe (80), double extensions like invoice.pdf.exe (70), and whitespace/trailing-dot padding (60). Wrong-directory execution of real system basenames is covered separately by process_hollowing (EDR-0xx). 55+ alerted; 75+ malicious.",
       "match": {
         "masquerade_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-436",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1134.004"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion",
+        "Privilege Escalation"
+      ],
+      "comments": "PPID spoofing detector (ppid_spoof.enable, off by default) flags parentage anomalies on process start: critical system binaries spawned by an unexpected parent (90; e.g. svchost.exe not under services.exe, lsass.exe not under winlogon.exe) and user-mode processes reporting PID 0 or PID 4 (kernel) as their parent (60). Dedup keyed on parent/child basename pair. 55+ alerted; 75+ malicious.",
+      "match": {
+        "ppid_spoof_score": {
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-437",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1018",
+        "T1049"
+      ],
+      "mitre_tactic": [
+        "Discovery"
+      ],
+      "comments": "Network discovery burst detector (net_discovery.enable, off by default) flags single-category enumeration: netstat with PID correlation -o (70), AD recon nltest /dclist / net group /domain (60), net view / plain netstat / Get-NetTCPConnection / arp -a (55), and same-category bursts of 4+ distinct targets in-window including ping sweeps (80). Complements discovery_recon multi-category correlation. 55+ alerted; 75+ malicious.",
+      "match": {
+        "net_discovery_score": {
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-438",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1552.004"
+      ],
+      "mitre_tactic": [
+        "Credential Access"
+      ],
+      "comments": "Private key theft detector (private_key.enable, off by default) flags key-material access: mimikatz crypto:: module (90), certutil -exportPFX (90), Export-PfxCertificate (80), non-standard process reading id_rsa/*.ppk/*.pfx/*.p12/.pem/.key under .ssh/.gnupg/.aws or .aws\\credentials (75), key writes into transient/UNC locations (85), copy/read verbs aimed at key files (70), staging writes (60), bare key-file mentions (55). Legitimate consumers (ssh/sshd/ssh-keygen/git/putty/pageant) exempt. 55+ alerted; 75+ malicious.",
+      "match": {
+        "private_key_score": {
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -7657,7 +7725,7 @@
       "comments": "AV tampering detector (av_tamper.enable, off by default) flags Defender configuration tampering: engine capability disables via Set-MpPreference/Add-MpPreference (90), MSI uninstall of Defender (85) or policy registry writes under the Windows Defender Policies key (85), exclusion additions (80), and MpCmdRun signature removal (75). Generic protected-service stop/config is covered separately by defense_evasion. 55+ alerted; 75+ malicious.",
       "match": {
         "av_tamper_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -7675,7 +7743,7 @@
       "comments": "Timestomping detector (timestomp.enable, off by default) flags deliberate file-time manipulation: dedicated timestomp tools (85), PowerShell file-time property assignment such as (Get-Item f).LastWriteTime= (70), and .NET [IO.File]::Set*Time setters (70). Read-only time listings never fire. 55+ alerted; 75+ malicious.",
       "match": {
         "timestomp_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -7693,7 +7761,7 @@
       "comments": "One-liner LSASS dump detector (lsass_dump.enable, off by default) flags command-plane credential dumping: comsvcs.dll MiniDump one-liners (90), known dump tool tokens such as mimikatz/nanodump/secretsdump/pypykatz (90), procdump targeting lsass (85), and .Dump()/lsass-named .dmp output from custom dumpers (80). Handle-access and named-pipe planes are covered separately by credential_dumping. 55+ alerted; 75+ malicious.",
       "match": {
         "lsass_dump_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
       }
     },
@@ -8174,7 +8242,8 @@
       "condition": "all",
       "mitre_attack": [
         "T1547.005",
-        "T1556.002"
+        "T1556.002",
+        "T1547.002"
       ],
       "mitre_tactic": [
         "Persistence",
@@ -8632,8 +8701,13 @@
       "severity": "high",
       "action": "alert",
       "condition": "all",
-      "mitre_attack": ["T1574.011"],
-      "mitre_tactic": ["Persistence", "Privilege Escalation"],
+      "mitre_attack": [
+        "T1574.011"
+      ],
+      "mitre_tactic": [
+        "Persistence",
+        "Privilege Escalation"
+      ],
       "comments": "ServiceDll hijack detector (service_dll_hijack.enable, off by default). ServiceDll pointing to writable directory 90, outside system32 85, slot with no payload 75. System32 and read-only queries stay silent. 55+ alerted; 75+ malicious.",
       "match": {
         "service_dll_hijack_score": {
@@ -8646,8 +8720,14 @@
       "severity": "high",
       "action": "alert",
       "condition": "all",
-      "mitre_attack": ["T1574.002"],
-      "mitre_tactic": ["Persistence", "Privilege Escalation", "Defense Evasion"],
+      "mitre_attack": [
+        "T1574.002"
+      ],
+      "mitre_tactic": [
+        "Persistence",
+        "Privilege Escalation",
+        "Defense Evasion"
+      ],
       "comments": "DLL search order hijack detector (dll_search_order.enable, off by default). KnownDLLs hijack 90, DLL written to application image directory 85, writable directory 80, name-only KnownDLLs 75. System32 and TrustedInstaller/msiexec writes stay silent. 55+ alerted; 75+ malicious.",
       "match": {
         "dll_search_order_score": {
@@ -8660,8 +8740,14 @@
       "severity": "high",
       "action": "alert",
       "condition": "all",
-      "mitre_attack": ["T1037.004", "T1543.003"],
-      "mitre_tactic": ["Persistence", "Privilege Escalation"],
+      "mitre_attack": [
+        "T1037.004",
+        "T1543.003"
+      ],
+      "mitre_tactic": [
+        "Persistence",
+        "Privilege Escalation"
+      ],
       "comments": "Service recovery hijack detector (svc_recovery.enable, off by default). Interpreter or writable path 90, non-system exe 85, slot with no payload 75. System32 and read-only queries stay silent. 55+ alerted; 75+ malicious.",
       "match": {
         "svc_recovery_score": {
@@ -8674,8 +8760,13 @@
       "severity": "high",
       "action": "alert",
       "condition": "all",
-      "mitre_attack": ["T1546.015"],
-      "mitre_tactic": ["Persistence", "Privilege Escalation"],
+      "mitre_attack": [
+        "T1546.015"
+      ],
+      "mitre_tactic": [
+        "Persistence",
+        "Privilege Escalation"
+      ],
       "comments": "COM hijack detector (com_hijack.enable, off by default). Writable/interpreter path 90, outside system32 85, name-only 75. System32 and read-only queries silent. 55+ alerted; 75+ malicious.",
       "match": {
         "com_hijack_score": {
@@ -8688,8 +8779,13 @@
       "severity": "high",
       "action": "alert",
       "condition": "all",
-      "mitre_attack": ["T1547.004"],
-      "mitre_tactic": ["Persistence", "Privilege Escalation"],
+      "mitre_attack": [
+        "T1547.004"
+      ],
+      "mitre_tactic": [
+        "Persistence",
+        "Privilege Escalation"
+      ],
       "comments": "Winlogon hijack detector (winlogon_hijack.enable, off by default). Writable/interpreter path 90, outside system32 85, name-only 75. System32 defaults silent. 55+ alerted; 75+ malicious.",
       "match": {
         "winlogon_hijack_score": {
@@ -8702,8 +8798,12 @@
       "severity": "high",
       "action": "alert",
       "condition": "all",
-      "mitre_attack": ["T1218.005"],
-      "mitre_tactic": ["Defense Evasion"],
+      "mitre_attack": [
+        "T1218.005"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
       "comments": "Mshta abuse detector (mshta_abuse.enable, off by default). Remote http 90, javascript/vbscript 85, hta in writable 80, hta elsewhere 75. Bare mshta silent. 55+ alerted; 75+ malicious.",
       "match": {
         "mshta_abuse_score": {
@@ -8716,8 +8816,12 @@
       "severity": "high",
       "action": "alert",
       "condition": "all",
-      "mitre_attack": ["T1558.004"],
-      "mitre_tactic": ["Credential Access"],
+      "mitre_attack": [
+        "T1558.004"
+      ],
+      "mitre_tactic": [
+        "Credential Access"
+      ],
       "comments": "AS-REP roasting detector (as_rep_roast.enable, off by default; requires enable_security_log). Flags Kerberos TGT requests for accounts without pre-authentication (PreAuthType=0): one request 65 suspicious, repeated requests 80-90 malicious, 3+ distinct roastable accounts in the window 85 malicious (mass sweep). 55+ alerted; 75+ malicious.",
       "match": {
         "as_rep_roast_score": {
@@ -8730,8 +8834,16 @@
       "severity": "high",
       "action": "alert",
       "condition": "all",
-      "mitre_attack": ["T1053.005", "T1543.003", "T1547.001", "T1546.005"],
-      "mitre_tactic": ["Persistence", "Execution"],
+      "mitre_attack": [
+        "T1053.005",
+        "T1543.003",
+        "T1547.001",
+        "T1546.005"
+      ],
+      "mitre_tactic": [
+        "Persistence",
+        "Execution"
+      ],
       "comments": "Mass-persistence ransomware precursor (persist_burst.enable, off by default). Host-wide correlation of persistence surfaces inside the window: service create/modify 35, Run/RunOnce or IFEO startup-key write 30, WMI event-consumer subscription 25, scheduled task register/delete 20; 3+ distinct mechanisms +20. Weighted 55+ alerted; 75+ malicious. Complements persist_chain, which correlates per-process.",
       "match": {
         "persist_burst_score": {
@@ -8744,8 +8856,15 @@
       "severity": "high",
       "action": "alert",
       "condition": "all",
-      "mitre_attack": ["T1055", "T1003.001"],
-      "mitre_tactic": ["Privilege Escalation", "Defense Evasion", "Credential Access"],
+      "mitre_attack": [
+        "T1055",
+        "T1003.001"
+      ],
+      "mitre_tactic": [
+        "Privilege Escalation",
+        "Defense Evasion",
+        "Credential Access"
+      ],
       "comments": "Handle guard detector (handle_guard.enable, off by default; requires the driver HANDLE_OPEN/ObRegisterCallbacks collector). Scores process VM read/write/operation and remote-thread rights, or thread context/suspend rights. 55+ alerted; 75+ malicious. Detection only; no automatic blocking.",
       "match": {
         "handle_guard_score": {
@@ -8758,8 +8877,12 @@
       "severity": "high",
       "action": "alert",
       "condition": "all",
-      "mitre_attack": ["T1559"],
-      "mitre_tactic": ["Execution"],
+      "mitre_attack": [
+        "T1559"
+      ],
+      "mitre_tactic": [
+        "Execution"
+      ],
       "comments": "Named-pipe abuse detector (named_pipe_abuse.enable, off by default; requires the named-pipe ETW collector). Scores known offensive tool names, GUID/high-entropy names, repeated connections, cross-process activity, and bursts. 55+ alerted; 75+ malicious. Detection only; no automatic blocking.",
       "match": {
         "named_pipe_abuse_score": {
@@ -8772,8 +8895,12 @@
       "severity": "high",
       "action": "alert",
       "condition": "all",
-      "mitre_attack": ["T1115"],
-      "mitre_tactic": ["Collection"],
+      "mitre_attack": [
+        "T1115"
+      ],
+      "mitre_tactic": [
+        "Collection"
+      ],
       "comments": "Clipboard theft detector (clipboard_theft.enable, off by default; requires hook surveillance CLIPBOARD_ACCESS telemetry). Scores text clipboard reads, unusual readers, known collection-tool images, repeated reads, and access bursts. 55+ alerted; 75+ malicious. Detection only; clipboard contents are never stored and no automatic blocking is performed.",
       "match": {
         "clipboard_theft_score": {
@@ -8786,12 +8913,22 @@
       "severity": "high",
       "action": "alert",
       "condition": "all",
-      "mitre_attack": ["T1027"],
-      "mitre_tactic": ["Defense Evasion"],
-      "comments": "Obfuscation detector (obfuscation.enable, off by default). Scores base64 long tokens, -enc/FromBase64String, caret/quote concatenation, env substring, high entropy and special char ratio. 55+ alerted; 75+ malicious.",
+      "mitre_attack": [
+        "T1027"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "comments": "Obfuscation structural evidence only (obfuscation.enable, off by default). PROCESS_START score 55+ requires obfuscation_hard_signal=true. Statistical entropy/base64/symbol signals alone are soft and logged by EDR-513.",
       "match": {
         "obfuscation_score": {
           "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
+        },
+        "type": {
+          "eq": "PROCESS_START"
+        },
+        "obfuscation_hard_signal": {
+          "eq": "true"
         }
       }
     },
@@ -8800,12 +8937,1855 @@
       "severity": "medium",
       "action": "alert",
       "condition": "all",
-      "mitre_attack": ["T1027.001"],
-      "mitre_tactic": ["Defense Evasion"],
-      "comments": "Obfuscation script body detector (obfuscation.enable, off by default). Triggers on POWERSHELL_SCRIPT obfuscation signals via kScriptBlockText. 55+ alerted; 75+ malicious.",
+      "mitre_attack": [
+        "T1027.001"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "comments": "Obfuscation structural evidence only (obfuscation.enable, off by default). POWERSHELL_SCRIPT score 55+ requires obfuscation_hard_signal=true. Statistical entropy/base64/symbol signals alone are soft and logged by EDR-513.",
       "match": {
         "obfuscation_score": {
           "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
+        },
+        "type": {
+          "eq": "POWERSHELL_SCRIPT"
+        },
+        "obfuscation_hard_signal": {
+          "eq": "true"
+        }
+      }
+    },
+    {
+      "id": "EDR-413",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1202"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "comments": "WSL abuse detector (wsl_abuse.enable, off by default). Cross-boundary Windows exec via --exec 90; distribution staging (--import/--export/--mount) and bash -c 85; /mnt/<letter> access and --exec payload 80; implicit distro exec and \\\\wsl$ staging 75. Bare wsl and admin list/status verbs stay silent. Complements indirect_exec (EDR-357), which has no WSL facet. 55+ alerted; 75+ malicious.",
+      "match": {
+        "wsl_abuse_score": {
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-414",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1203"
+      ],
+      "mitre_tactic": [
+        "Execution"
+      ],
+      "comments": "MSDT abuse detector (msdt_abuse.enable, off by default). ms-msdt: URI handler invocation (Follina CVE-2022-30190) 90; msdt remote payload reference 90; script-interpreter reference or writable-path diagnostic 85; other msdt with arguments 75 (Office parent boosts to 85). Bare msdt.exe stays silent. Plain /id troubleshooting packs score 75, so raise min_score to 85 to keep only weaponized shapes. 55+ alerted; 75+ malicious.",
+      "match": {
+        "msdt_abuse_score": {
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-415",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1553.005"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "comments": "Disk-image mount abuse detector (iso_mount.enable, off by default). Mount-DiskImage from a writable path 90; other Mount-DiskImage 85; Explorer double-click mount of .iso/.img/.vhd/.vhdx 75. Read-only dism /get-imageinfo, Get-DiskImage queries, dismount cleanup and archive listing stay silent. Complements motw_bypass (EDR-376), which covers Zone.Identifier stripping. 55+ alerted; 75+ malicious.",
+      "match": {
+        "iso_mount_score": {
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-416",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1112"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "comments": "UAC security-control downgrade (reg_modify.enable, off by default): EnableLUA=0 / ConsentPromptBehaviorAdmin=0 / PromptOnSecureDesktop=0 / FilterAdministratorToken=0 / LocalAccountTokenFilterPolicy=1. 55+ alerted; 75+ malicious (EnableLUA alone is 75).",
+      "match": {
+        "reg_modify_score": {
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-417",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1112"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "comments": "LSA / authentication policy downgrade: LmCompatibilityLevel<3, NoLMHash=0, RunAsPPL=0, LimitBlankPasswordUse=0, RestrictAnonymous=0, DisableDomainCreds=1. Deliberately excludes the LSA DisableRestrictedAdmin value owned by EDR-298 and the WDigest SecurityProviders write owned by EDR-260.",
+      "match": {
+        "reg_modify_score": {
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-418",
+      "severity": "medium",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [
+        "T1112"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "comments": "SMB signing disabled (LanmanServer\\Parameters RequireSecuritySignature=0) and machine-level PowerShell execution policy flipped to Bypass/Unrestricted. Excludes Run-key (registry_persistence), COM/Winlogon, service-DLL, file-assoc and screensaver persistence owned by other detectors.",
+      "match": {
+        "reg_modify_score": {
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-419",
+      "severity": "medium",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [
+        "T1112"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "comments": "SmartScreen disabled (EnableSmartScreen / SmartScreen = 0|off|disable) and same-host multi-key breadth escalation: score = min(100, peak base + (distinct security-control keys - 1) * 19), so three or more distinct tampered keys cross into the malicious band.",
+      "match": {
+        "reg_modify_score": {
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-420",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1047"
+      ],
+      "mitre_tactic": [
+        "Execution"
+      ],
+      "comments": "wmic process call create / wmic process create (WmiExecDetector, wmi_exec.enable, off by default). 75+ -> malicious. Complements the raw command-line rules EDR-144 / EDR-268, which stay unchanged: this detector adds aggregation, non-system32 image paths and scoring.",
+      "match": {
+        "wmi_exec_score": {
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-421",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1047"
+      ],
+      "mitre_tactic": [
+        "Execution"
+      ],
+      "comments": "WMI process creation from the PowerShell CIM/WMI surface: Invoke-CimMethod / Invoke-WmiMethod with -MethodName Create, and Get-WmiObject / Get-CimInstance Win32_Process followed by .Create( . This is the surface the existing wmic.exe regex rules cannot see.",
+      "match": {
+        "wmi_exec_score": {
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-422",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1047"
+      ],
+      "mitre_tactic": [
+        "Execution",
+        "Defense Evasion"
+      ],
+      "comments": "Win32_ProcessStartup hidden-window evasion (ShowWindow / CreateFlags) used to make a WMI-spawned process invisible. 75+ -> malicious.",
+      "match": {
+        "wmi_exec_score": {
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-423",
+      "severity": "medium",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [
+        "T1047"
+      ],
+      "mitre_tactic": [
+        "Execution",
+        "Lateral Movement"
+      ],
+      "comments": "wmic /node:<host> remote execution with explicit credentials (-u/-p) and/or wmic run from a non-system32 user-writable or temp path. 55-74 -> suspicious (remote+creds lands at 74). WMI event-subscription persistence stays owned by wmi_persistence / persist_burst.",
+      "match": {
+        "wmi_exec_score": {
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-424",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1005"
+      ],
+      "mitre_tactic": [
+        "Collection"
+      ],
+      "comments": "Recursive enumeration of a user profile directory (Desktop / Documents / Downloads / OneDrive / AppData) combined with a copy to a local staging path (LocalCollectDetector, local_collect.enable, off by default). 60 -> suspicious.",
+      "match": {
+        "local_collect_score": {
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-425",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1005"
+      ],
+      "mitre_tactic": [
+        "Collection"
+      ],
+      "comments": "Compress-Archive / archive tool packaging a user profile directory together with enumeration (75 -> malicious). Opposite direction to archive_staging (T1560.001), which detects extraction and landing.",
+      "match": {
+        "local_collect_score": {
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-426",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1005"
+      ],
+      "mitre_tactic": [
+        "Collection"
+      ],
+      "comments": "Short-window document READ burst followed by a same-name file appearing in a staging directory (65 -> suspicious). The per-process correlation state expires on a hardcoded 900s episode window, which is deliberately separate from the dedup window.",
+      "match": {
+        "local_collect_score": {
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-427",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1005"
+      ],
+      "mitre_tactic": [
+        "Collection"
+      ],
+      "comments": "Large document READ burst (>= 8 document reads in one process episode) ending in a staged copy or landing (75 -> malicious). A single document read or an ordinary archiving command stays silent.",
+      "match": {
+        "local_collect_score": {
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-428",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1005"
+      ],
+      "mitre_tactic": [
+        "Collection"
+      ],
+      "comments": "Bulk local collection / staging of user-profile material (enumeration + staging copy + document burst) crossing the malicious band. Excludes cred_file_hunt / reg_cred_hunt, data_exfiltration / web_exfil, browser_theft, usb_exfil and canary.",
+      "match": {
+        "local_collect_score": {
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-429",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1570"
+      ],
+      "mitre_tactic": [
+        "Lateral Movement"
+      ],
+      "comments": "Direct remote payload execution (LateralTransferDetector, lateral_transfer.enable, off by default): the process image itself is a UNC path to an executable or script (\\\\host\\share\\tool.exe). Score 90 -> malicious.",
+      "match": {
+        "lateral_transfer_score": {
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-430",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1570"
+      ],
+      "mitre_tactic": [
+        "Lateral Movement",
+        "Execution"
+      ],
+      "comments": "Tool pull or push through an SMB administrative share (\\\\host\\c$ | admin$ | ipc$) with a transfer verb, or an executable/script written out to a remote admin share. Score 90 -> malicious.",
+      "match": {
+        "lateral_transfer_score": {
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-431",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1570"
+      ],
+      "mitre_tactic": [
+        "Lateral Movement",
+        "Defense Evasion"
+      ],
+      "comments": "esentutl /y against a UNC target (LOLBin copy trick) or PowerShell remoting file copy (Copy-Item / Move-Item / Get-Content -FromSession). Score 90 -> malicious.",
+      "match": {
+        "lateral_transfer_score": {
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-432",
+      "severity": "medium",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [
+        "T1570"
+      ],
+      "mitre_tactic": [
+        "Lateral Movement"
+      ],
+      "comments": "Transfer verb against a non-administrative remote share: executable/script payload at 85 (malicious), generic file at 75 (malicious), admin-share executable reference at 74 (suspicious), plain-share executable reference at 55 (suspicious). Excludes BITS (bits_abuse, T1105) and authenticated SMB/RDP/WinRM movement (lateral_movement, T1021).",
+      "match": {
+        "lateral_transfer_score": {
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-433",
+      "severity": "medium",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [
+        "T1570"
+      ],
+      "mitre_tactic": [
+        "Lateral Movement"
+      ],
+      "comments": "Multi-host breadth escalation: distinct remote hosts touched through remote-share tool references inside the hardcoded 900s episode window add +10 to the score (a 54 reference escalates to 64 and alerts). Catches farming a fleet with a single tool.",
+      "match": {
+        "lateral_transfer_score": {
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-434",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1218.009"
+      ],
+      "mitre_tactic": [
+        "Execution"
+      ],
+      "comments": ".NET registration proxy execution: regasm/regsvcs remote or user-writable assembly and interpreter combinations score in the malicious band.",
+      "match": {
+        "dotnet_proxy_exec_score": {
+          "regex": "^(?:7[5-9]|[89][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-435",
+      "severity": "medium",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [
+        "T1218.009"
+      ],
+      "mitre_tactic": [
+        "Execution"
+      ],
+      "comments": ".NET registration proxy execution suspicious floor for ordinary assembly arguments.",
+      "match": {
+        "dotnet_proxy_exec_score": {
+          "regex": "^(?:5[5-9]|6[0-9]|7[0-4])$"
+        }
+      }
+    },
+    {
+      "id": "EDR-439",
+      "severity": "critical",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1071.001",
+        "T1583.001"
+      ],
+      "mitre_tactic": [
+        "Command and Control",
+        "Resource Development"
+      ],
+      "comments": "Threat-intel hash hit on malware. Matches ONLY when the operator-armed threat_intel detector reports a sha256 indicator match against a PROCESS_START image hash or an IMAGE_LOAD checksum, and two or more distinct indicator categories fired for the same subject (hash + network/certificate corroboration). Hardcoded operator-curated feeds, so a hit is high-confidence by construction. 85+ alerted; 75+ malicious.",
+      "match": {
+        "threat_intel_score": {
+          "regex": "^(?:8[5-9]|9[0-9]|100)$"
+        },
+        "threat_intel_ioc_types": {
+          "regex": "(?i)(^|,)sha256(,|$)"
+        },
+        "threat_intel_ioc_count": {
+          "regex": "^(?:[2-9]|[1-9][0-9]+)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-440",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1071.001",
+        "T1071.004",
+        "T1583.001"
+      ],
+      "mitre_tactic": [
+        "Command and Control",
+        "Resource Development"
+      ],
+      "comments": "Threat-intel network indicator hit (C2 infrastructure). Single-category network or certificate match against the armed feed: ipv4/ipv6 (65), a malicious domain (60), or a certificate fingerprint (80). One category is enough because the feed itself is curated.",
+      "match": {
+        "threat_intel_score": {
+          "regex": "^(?:6[0-9]|7[0-9]|8[0-9]|9[0-9]|100)$"
+        },
+        "threat_intel_ioc_types": {
+          "regex": "(?i)(^|,)(domain|ipv4|ipv6|cert_sha256)(,|$)"
+        }
+      }
+    },
+    {
+      "id": "EDR-441",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1021"
+      ],
+      "mitre_tactic": [
+        "Lateral Movement"
+      ],
+      "comments": "Lateral movement chain correlation across four or more distinct vectors. Reports the breadth bonus (20) plus the accumulated vector weights, so any four-vector actor clears the malicious band regardless of which vectors fired. Catches a single operator using remote service install, remote logon, admin-share staging and remote execution together - each surface individually may stay under its own detector's floor.",
+      "match": {
+        "lateral_chain_score": {
+          "regex": "^(?:7[5-9]|[89][0-9]|100)$"
+        },
+        "lateral_chain_vector_count": {
+          "regex": "^(?:[4-9]|[1-9][0-9]+)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-442",
+      "severity": "medium",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [
+        "T1021"
+      ],
+      "mitre_tactic": [
+        "Lateral Movement"
+      ],
+      "comments": "Lateral movement chain correlation at the three-vector floor (remote service + remote logon + admin share, or any equivalent triple). Emitted as a suspicious-tier log so the chain is visible before it escalates; promotes to EDR-441 once breadth reaches four vectors.",
+      "match": {
+        "lateral_chain_score": {
+          "regex": "^(?:5[5-9]|6[0-9]|7[0-4])$"
+        },
+        "lateral_chain_vector_count": {
+          "regex": "^3$"
+        }
+      }
+    },
+    {
+      "id": "EDR-443",
+      "severity": "critical",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1078",
+        "T1021"
+      ],
+      "mitre_tactic": [
+        "Lateral Movement",
+        "Execution"
+      ],
+      "comments": "Multi-stage incident correlation: a single host and subject accumulated alerts spanning four or more distinct ATT&CK tactics (typically Initial Access to Execution to Credential Access to Lateral Movement) inside the correlation window. This rule is emitted by the correlation engine, not a detector - it folds the kill chain into one incident so the analyst sees campaign shape instead of isolated alerts. Correlation never triggers response actions on its own.",
+      "match": {
+        "correlated_stage_count": {
+          "regex": "^(?:[4-9]|[1-9][0-9]+)$"
+        },
+        "correlated_score": {
+          "regex": "^(?:8[5-9]|9[0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-444",
+      "severity": "high",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [
+        "T1583.001"
+      ],
+      "mitre_tactic": [
+        "Resource Development"
+      ],
+      "comments": "Threat-intel feed hygiene observability: logs when the armed feed name is attached to a scored subject at the suspicious floor without a hard hash hit, keeping low-confidence feed overlap visible for tuning. Confidence ordering (sha256 85 > cert 80 > ipv4/ipv6 65 > domain 60) means this rule mainly surfaces domain-only overlap.",
+      "match": {
+        "threat_intel_score": {
+          "regex": "^(?:5[5-9])$"
+        },
+        "threat_intel_feed": {
+          "regex": ".+"
+        }
+      }
+    },
+    {
+      "id": "EDR-445",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1007",
+        "T1012",
+        "T1016",
+        "T1082"
+      ],
+      "mitre_tactic": [
+        "Discovery"
+      ],
+      "comments": "Host profiling breadth enrichment (HostProfileDetector, opt-in via host_profile.enable): one actor (image basename + user) asked at least 4 distinct host-profile questions (processes/services/registry/netconfig/systeminfo/groups/accounts) inside the window. Score 79+ (4 categories). Single profile commands stay silent; this fires on the multi-dimensional enumeration an intruder performs before pivoting.",
+      "match": {
+        "host_profile_score": {
+          "regex": "^(?:7[9]|[89][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-446",
+      "severity": "medium",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [
+        "T1007",
+        "T1012",
+        "T1016",
+        "T1069",
+        "T1082",
+        "T1087"
+      ],
+      "mitre_tactic": [
+        "Discovery"
+      ],
+      "comments": "Host profiling baseline observability (HostProfileDetector, opt-in via host_profile.enable): logs the 3-category host-profile band (score 67) so administrators can tune min_categories and whitelist the actors that legitimately profile hosts (inventory agents, patch scanners, monitoring probes) before EDR-445 fires.",
+      "match": {
+        "host_profile_score": {
+          "regex": "^(?:6[7-9]|7[0-8])$"
+        }
+      }
+    },
+    {
+      "id": "EDR-447",
+      "severity": "critical",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1068",
+        "T1007",
+        "T1012",
+        "T1016",
+        "T1082"
+      ],
+      "mitre_tactic": [
+        "Discovery",
+        "Privilege Escalation"
+      ],
+      "comments": "Privileged host profiling (HostProfileDetector, opt-in via host_profile.enable): the profiling actor also used a privilege-elevation execution path (runas /user:, Start-Process -Verb RunAs, psexec, /RL highest, schtasks /create) inside the same window. Score 77+ with host_profile_privileged=true. Maps the T1068 exploitation-for-privilege-escalation gap left by the static EDR-042/EDR-234 driver rules.",
+      "match": {
+        "host_profile_privileged": {
+          "regex": "^true$"
+        },
+        "host_profile_score": {
+          "regex": "^(?:7[7-9]|[89][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-448",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1069",
+        "T1069.002",
+        "T1087",
+        "T1087.002"
+      ],
+      "mitre_tactic": [
+        "Discovery"
+      ],
+      "comments": "Domain group/account enumeration inside a host-profiling burst (HostProfileDetector, opt-in via host_profile.enable): the profiling actor asked the groups or accounts profile question (net group / net group /domain / dsquery group / get-adgroupmember -> domain groups; net user /domain / dsquery user -> domain accounts) as part of a >=4-category sweep. Fires at score 79+ only, so a lone \"net group\" by an admin stays silent. Closes the T1069.002 (Domain Groups) and T1087.002 (Domain Account) coverage gap: those sub-techniques previously had no rule at all.",
+      "match": {
+        "host_profile_score": {
+          "regex": "^(?:7[9]|[89][0-9]|100)$"
+        },
+        "host_profile_categories": {
+          "regex": "(?:^|,)(?:groups|accounts)(?:,|$)"
+        }
+      }
+    },
+    {
+      "id": "EDR-449",
+      "severity": "medium",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [
+        "T1069",
+        "T1069.002",
+        "T1087",
+        "T1087.002"
+      ],
+      "mitre_tactic": [
+        "Discovery"
+      ],
+      "comments": "Observability counterpart to EDR-448: the 3-category baseline band (score 67) where the actor already asked the groups or accounts question alongside one other profile dimension. Log-only so administrators can tune host_profile.min_categories for environments whose inventory tooling legitimately enumerates directory objects, before EDR-448 alerts.",
+      "match": {
+        "host_profile_score": {
+          "regex": "^(?:6[7-9]|7[0-8])$"
+        },
+        "host_profile_categories": {
+          "regex": "(?:^|,)(?:groups|accounts)(?:,|$)"
+        }
+      }
+    },
+    {
+      "id": "EDR-450",
+      "severity": "low",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [
+        "T1007",
+        "T1012",
+        "T1016",
+        "T1069",
+        "T1082",
+        "T1087"
+      ],
+      "mitre_tactic": [
+        "Discovery"
+      ],
+      "comments": "Low-band host profiling observability (HostProfileDetector, opt-in via host_profile.enable): covers the score-55 and score-65 values the detector can emit, which no other rule matches. Score 55 = two profile categories by an unprivileged actor; score 65 = the same two categories by an actor that also ran a privilege-elevation path. Both are reachable whenever an operator lowers host_profile.min_categories to 2 (the config parser accepts 2..7), so without this rule those two values were a dead letter: HostProfileDetector stamped host_profile_verdict and no rule consumed it. Log-only by design - two dimensions is thin evidence, and this exists to keep the band audible for tuning rather than to raise an alert.",
+      "match": {
+        "host_profile_score": {
+          "regex": "^(?:55|65)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-451",
+      "severity": "critical",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1546.008"
+      ],
+      "mitre_tactic": [
+        "Privilege Escalation",
+        "Persistence"
+      ],
+      "comments": "Accessibility-feature hijack (T1546.008): AccessibilityHijackDetector (accessibility_hijack.enable, off by default) fires on IFEO or SilentProcessExit debugger redirection of sethc/Utilman/osk/Magnifier or on replacement of the protected binary itself. 90 = protected accessibility binary replaced, 85 = IFEO/SilentProcessExit redirect, 80 = accessibility name executed from a user-writable path, 70 = executed outside System32 elsewhere. Critical: the classic sticky-keys-to-SYSTEM backdoor. 55+ alerted; 70+ here.",
+      "match": {
+        "accessibility_hijack_score": {
+          "regex": "^(?:7[0-9]|[89][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-452",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1222.001",
+        "T1484.001"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion",
+        "Privilege Escalation"
+      ],
+      "comments": "ACL abuse / permission tampering: AclAbuseDetector (acl_abuse.enable, off by default) flags icacls/grant/Set-Acl operations that widen access on a sensitive target (SYSTEM32, Program Files, AD objects) or grant FullControl/Everyone/users-write outside a user-writable path. 85 = sensitive target, 75 = broad grant. 55+ alerted.",
+      "match": {
+        "acl_abuse_score": {
+          "regex": "^(?:7[5-9]|[89][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-453",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1562.001"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "comments": "AMSI bypass: AmsiBypassDetector (amsi_bypass.enable, off by default) detects AmsiInitFailed/amsiContext patching, AMSI export stub rewrites, AmsiUtils reflection, and known bypass helper invocations in process command lines and PowerShell scripts. 90 = AmsiInitFailed flag patched, 85 = AMSI buffer stub patched, 80 = bypass helper invoked, 75 = AmsiUtils type reflection, 60 = AMSI API referenced. 55+ alerted; the 75+ band is the real bypass.",
+      "match": {
+        "amsi_bypass_score": {
+          "regex": "^(?:7[5-9]|[89][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-454",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1546.010"
+      ],
+      "mitre_tactic": [
+        "Persistence",
+        "Privilege Escalation"
+      ],
+      "comments": "AppInit_DLLs / AppCertDlls persistence: AppinitDllDetector (appinit_dll.enable, off by default) catches LoadAppInit_DLLs enabled with a planted DLL and AppCertDlls registered. 90 = AppInit_DLLs or AppCertDlls planted, 80 = LoadAppInit_DLLs enabled, 70 = RequireSignedAppInit_DLLs disabled. 55+ alerted; 80+ here.",
+      "match": {
+        "appinit_dll_score": {
+          "regex": "^(?:8[0-9]|9[0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-455",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1547.003",
+        "T1547.012"
+      ],
+      "mitre_tactic": [
+        "Persistence",
+        "Defense Evasion"
+      ],
+      "comments": "Boot/print-provider persistence: BootProviderPersistDetector (boot_provider_persist.enable, off by default) flags W32Time provider and print-processor DLL registration, which load into spooler or time service and survive reboot. 90 = W32Time provider or print processor DLL registered, 80 = print processor via API, 75 = w32tm provider registration, 70 = boot provider subkey created. 55+ alerted; 75+ here.",
+      "match": {
+        "boot_provider_score": {
+          "regex": "^(?:7[5-9]|[89][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-456",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1553.004",
+        "T1649"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "comments": "Certificate abuse: CertAbuseDetector (cert_abuse.enable, off by default) detects root-store trust injection, private-key PFX export, and self-signed certificate minting, all paths to signed malware or credential theft. 90 = root trust store install, 70 = private-key PFX export, 60 = self-signed certificate created. 55+ alerted; 70+ here.",
+      "match": {
+        "cert_abuse_score": {
+          "regex": "^(?:7[0-9]|[89][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-457",
+      "severity": "critical",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1574.012"
+      ],
+      "mitre_tactic": [
+        "Persistence",
+        "Defense Evasion",
+        "Privilege Escalation"
+      ],
+      "comments": "COR_PROFILER hijack (T1574.012): CorProfilerHijackDetector (cor_profiler_hijack.enable, off by default) catches COR_ENABLE_PROFILING plus COR_PROFILER/CLSID environment writes and registry keys that force the CLR to load an attacker DLL into any managed process, including SYSTEM services. 95 = profiler armed and named, 90 = profiler env var written / CLSID injected / reg-add armed, 85 = env var set or path pointed at a DLL, 80 = loading armed. All reachable values are >=80, so every stamp alerts.",
+      "match": {
+        "cor_profiler_hijack_score": {
+          "regex": "^(?:8[0-9]|9[0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-458",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1552.001"
+      ],
+      "mitre_tactic": [
+        "Credential Access"
+      ],
+      "comments": "Credential-file hunting: CredentialFileHuntDetector (cred_file_hunt.enable, off by default) flags findstr/grep/select-string/ripgrep sweeps for password material plus direct reference to credential-bearing files (unattend.xml, sysprep.inf, web.config, .kdbx, .netrc, WinSCP.ini, SSH private keys). 75 = recursive or read/copy verb present, 70 = credential file or store referenced, 65 = findstr or bare keepass/net-use hint. 55+ alerted; 70+ here.",
+      "match": {
+        "cred_file_hunt_score": {
+          "regex": "^(?:7[0-9]|[89][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-459",
+      "severity": "critical",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1003.006"
+      ],
+      "mitre_tactic": [
+        "Credential Access"
+      ],
+      "comments": "DCSync (T1003.006): DcsyncDetector (dcsync.enable, off by default) matches lsadump::dcsync, secretsdump -just-dc, Invoke-DCSync and standalone dcsync tools. Replicating the directory from a non-DC principal yields every domain hash, so every reachable score (80-90) is critical. Complements credential_dumping and reg_cred_hunt which read the local hive instead.",
+      "match": {
+        "dcsync_score": {
+          "regex": "^(?:8[0-9]|9[0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-460",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1127.001",
+        "T1218"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion",
+        "Execution"
+      ],
+      "comments": "Developer-utility proxy execution: DevUtilProxyDetector (dev_util_proxy.enable, off by default) covers MSBuild inline tasks, csc/vbc/jsc/ilasm compilation from user-writable paths, InstallUtil and Workflow.Compiler proxy execution. 90 = MSBuild inline task, 85 = csc / InstallUtil from writable path, 80 = jsc / ilasm / Workflow.Compiler, 75 = MSBuild user-writable project or vbc. Complements EDR-350 (cmstp), indirect_exec and dotnet_proxy_exec. 55+ alerted; all reachable values are >=75.",
+      "match": {
+        "dev_util_proxy_score": {
+          "regex": "^(?:7[5-9]|[89][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-461",
+      "severity": "critical",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1561.002",
+        "T1485"
+      ],
+      "mitre_tactic": [
+        "Impact"
+      ],
+      "comments": "Disk/volume destruction: DiskWipeDetector (disk_wipe.enable, off by default) matches diskpart clean/clean all, format /q and full format on a drive letter, cipher /w free-space wipe and Clear-Disk/Format-Volume. 90 = diskpart clean all, 85 = diskpart clean or full format, 75 = quick format, 70 = PowerShell volume wipe, 60 = cipher free-space wipe. Complements ransom_burst and shadow_copy (recovery inhibition). 55+ alerted; 75+ here.",
+      "match": {
+        "disk_wipe_score": {
+          "regex": "^(?:7[5-9]|[89][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-462",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1110",
+        "T1110.001"
+      ],
+      "mitre_tactic": [
+        "Credential Access"
+      ],
+      "comments": "Sustained password guessing against one account: LogonBruteForceDetector (logon_brute_force.enable, off by default) accumulates Security 4625 failures per (src_ip, target_user) inside window_seconds and stamps logon_brute_score = min(100, failures). 25 or more failures against a single account is no longer a mistyped password but a deliberate guessing campaign. EDR-220 fires on any batch; this rule separates the sustained case. Requires enable_security_log=true.",
+      "match": {
+        "logon_brute_score": {
+          "regex": "^(?:2[5-9]|[3-9][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-463",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1110",
+        "T1110.001",
+        "T1110.003"
+      ],
+      "mitre_tactic": [
+        "Credential Access"
+      ],
+      "comments": "Heavy password guessing: 50 or more failed logons for the same (src_ip, target_user) pair within one window, i.e. the failure counter saturated and the source kept going across at least one cooldown cycle. At this volume the account may already be compromised and the password spray boundary (T1110.003) is worth ruling out via EDR-252. Same detector and prerequisites as EDR-462.",
+      "match": {
+        "logon_brute_score": {
+          "regex": "^(?:[5-9][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-464",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": ["T1562.002"],
+      "mitre_tactic": ["Defense Evasion"],
+      "comments": "wevtutil sl <channel> /e:false or /e:0 disables a Windows event channel. Requires the real wevtutil executable and PROCESS_START; a status query or /e:true or /e:1 does not match.",
+      "match": {
+        "type": {"eq": "PROCESS_START"},
+        "image": {"regex": "(?i)(^|[\\\\/])wevtutil\\.exe$"},
+        "command_line": {"regex": "(?i)(^|[ \\t])sl[ \\t]+[^ \\t]+[ \\t]+/e:(?:false|0)([ \\t]|$)"}
+      }
+    },
+    {
+      "id": "EDR-465",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": ["T1070.001"],
+      "mitre_tactic": ["Defense Evasion"],
+      "comments": "PowerShell Clear-EventLog on a named channel. Complements wevtutil cl and avoids matching Get-EventLog queries.",
+      "match": {
+        "type": {"eq": "PROCESS_START"},
+        "image": {"regex": "(?i)(^|[\\\\/])(powershell|pwsh)\\.exe$"},
+        "command_line": {"regex": "(?i)(^|[ \\t;])Clear-EventLog[ \\t]+(?:-LogName[ \\t]+)?(?:Security|System|Application)([ \\t;]|$)"}
+      }
+    },
+    {
+      "id": "EDR-466",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": ["T1070.001","T1562.002"],
+      "mitre_tactic": ["Defense Evasion"],
+      "comments": "Event log tampering: EventlogTamperDetector (eventlog_tamper.enable, off by default) scores wevtutil cl / Clear-EventLog / Remove-EventLog / auditpol /clear and channel disable via wevtutil sl /e:false. 90 = Security log clear, 85 = channel disabled, 80 = audit policy cleared, 75 = generic log clear, 55 = log enumeration. This rule covers SUSPICIOUS >=55. See EDR-467 for MALICIOUS >=75.",
+      "match": {
+        "eventlog_tamper_score": {"regex": "^(?:5[5-9]|[6-9][0-9]|100)$"}
+      }
+    },
+    {
+      "id": "EDR-467",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": ["T1070.001","T1562.002"],
+      "mitre_tactic": ["Defense Evasion"],
+      "comments": "Event log tampering (MALICIOUS): same detector as EDR-466 but high confidence >=75 (generic clear or worse). Security log clear (90) and channel disable (85) land here.",
+      "match": {
+        "eventlog_tamper_score": {"regex": "^(?:7[5-9]|[89][0-9]|100)$"}
+      }
+    },
+    {
+      "id": "EDR-468",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": ["T1021.004"],
+      "mitre_tactic": ["Lateral Movement"],
+      "comments": "SSH abuse: SshAbuseDetector (ssh_abuse.enable, off by default) scores ssh.exe/plink.exe with suspicious options: StrictHostKeyChecking=no (+ null known hosts) 90/85, -i identity file 80, BatchMode/ -f -N 75, -p port 60, plain remote 55. This rule covers SUSPICIOUS >=55. See EDR-469 for MALICIOUS >=75.",
+      "match": {
+        "ssh_abuse_score": {"regex": "^(?:5[5-9]|[6-9][0-9]|100)$"}
+      }
+    },
+    {
+      "id": "EDR-469",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": ["T1021.004"],
+      "mitre_tactic": ["Lateral Movement"],
+      "comments": "SSH abuse (MALICIOUS): same detector as EDR-468 but high confidence >=75 (host key disabled, identity file, batch mode).",
+      "match": {
+        "ssh_abuse_score": {"regex": "^(?:7[5-9]|[89][0-9]|100)$"}
+      }
+    },
+    {
+      "id": "EDR-470",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": ["T1562.002"],
+      "mitre_tactic": ["Defense Evasion"],
+      "comments": "reg.exe add writes Enabled=0 as REG_DWORD under a WINEVT Channels subkey to disable event collection. Matches the actual command when registry data is unavailable to REG_WRITE rules; does not match Enabled=1, another value name or a different registry branch.",
+      "match": {
+        "type": {"eq": "PROCESS_START"},
+        "image": {"regex": "(?i)(^|[\\\\/])reg\\.exe$"},
+        "command_line": {"regex": "(?i)(^|[ \\t])add[ \\t]+[\\\"]?(?:HKLM|HKEY_LOCAL_MACHINE)\\\\SOFTWARE\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\WINEVT\\\\Channels\\\\[^ \\t\\\"]+[\\\"]?[ \\t]+/v[ \\t]+Enabled[ \\t]+/t[ \\t]+REG_DWORD[ \\t]+/d[ \\t]+(?:0|0x0)(?:[ \\t]|$)"}
+      }
+    },
+    {
+      "id": "EDR-471",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": ["T1490"],
+      "mitre_tactic": ["Impact"],
+      "comments": "bcdedit /set <store> bootstatuspolicy ignoreallfailures suppresses the recovery UI after boot failures and is a recovery-inhibition precursor. Match only the real bcdedit executable and the mutating /set form with a complete ignoreallfailures token; read-only enum/query commands and other boot policy values remain outside this rule.",
+      "match": {
+        "type": {"eq": "PROCESS_START"},
+        "image": {"regex": "(?i)(^|[\\\\/])bcdedit\\.exe$"},
+        "command_line": {"regex": "(?i)(^|[ \\t])/set[ \\t]+[^ \\t]+[ \\t]+bootstatuspolicy[ \\t]+ignoreallfailures([ \\t]|$)"}
+      }
+    },
+    {
+      "id": "EDR-472",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": ["T1562.002"],
+      "mitre_tactic": ["Defense Evasion"],
+      "comments": "Attempt to disable Windows Event Log service startup through sc.exe config EventLog start= disabled. Require PROCESS_START and the real sc.exe image; query and automatic startup changes stay silent.",
+      "match": {
+        "type": {"eq": "PROCESS_START"},
+        "image": {"regex": "(?i)(^|[\\\\/])sc\\.exe$"},
+        "command_line": {"regex": "(?i)(^|[ \\t])config[ \\t]+EventLog[ \\t]+start=[ \\t]*disabled([ \\t]|$)"}
+      }
+    },
+    {
+      "id": "EDR-473",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": ["T1562.002"],
+      "mitre_tactic": ["Defense Evasion"],
+      "comments": "Attempt to disable Windows Event Log service startup using PowerShell Set-Service -Name EventLog -StartupType Disabled. Read-only Get-Service and other service names remain silent.",
+      "match": {
+        "type": {"eq": "PROCESS_START"},
+        "image": {"regex": "(?i)(^|[\\\\/])(powershell|pwsh)\\.exe$"},
+        "command_line": {"regex": "(?i)(^|[ \\t;\"])Set-Service[ \\t]+-Name[ \\t]+EventLog[ \\t]+-StartupType[ \\t]+Disabled([ \\t;\"]|$)"}
+      }
+    },
+    {
+      "id": "EDR-474",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1057"
+      ],
+      "mitre_tactic": [
+        "Discovery"
+      ],
+      "comments": "Process-discovery mapping correction: HostProfileDetector (host_profile.enable, opt-in) attributes its process-enumeration category (tasklist / Get-Process / Get-CimInstance Win32_Process / wmic process / pslist / driverquery / fltmc) to T1057 Process Discovery. The earlier rules mapped this category to T1007 System Service Discovery. Only fires on the multi-category breadth band, so single admin tasklist runs stay silent.",
+      "match": {
+        "host_profile_categories": {
+          "regex": "(?i)(^|,)processes(,|$)"
+        },
+        "host_profile_score": {
+          "regex": "^(?:6[7-9]|7[0-8])$"
+        }
+      }
+    },
+    {
+      "id": "EDR-475",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1539",
+        "T1555.003"
+      ],
+      "mitre_tactic": [
+        "Credential Access"
+      ],
+      "comments": "Browser cookie-store theft mapping: BrowserTheftDetector (browser_theft.enable, opt-in) stamps browser_theft_data_types when a non-browser process reads Chromium Cookies/cookies.sqlite or Firefox cookie stores. Reading the cookie jar steals the live web session (T1539 Steal Web Session Cookie); the same detector's login-data shape is T1555.003 Credentials from Web Browsers. The existing EDR-321 band already fires on the score; this rule records the correct sub-technique alongside T1555.003. Mapping correction 2026-10-03: the previous T1552.003 tag was wrong (T1552.003 is Unsecured Credentials: Bash History, a Linux shell-history technique with no relation to browser cookies).",
+      "match": {
+        "browser_theft_data_types": {
+          "regex": "(?i)(^|,)cookies(,|$)"
+        },
+        "browser_theft_score": {
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-476",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1562.005",
+        "T1562.001"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "comments": "Security-tool modification mapping: AvTamperDetector (av_tamper.enable, opt-in) covers Defender-specific disablement (Set-MpPreference DisableRealtimeMonitoring family, exclusions, MpCmdRun -RemoveDefinitions, protected-service stop, tamper policy values). This is T1562.005 Disable or Modify Tools, recorded alongside T1562.001. The signal itself is unchanged; this rule carries the sub-technique mapping.",
+      "match": {
+        "av_tamper_signals": {
+          "regex": "(?i)(disabled|exclusion|removal|uninstall|policy)"
+        },
+        "av_tamper_score": {
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-477",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1518.001",
+        "T1518"
+      ],
+      "mitre_tactic": [
+        "Discovery"
+      ],
+      "comments": "Software discovery detector (software_discovery.enable, off by default). A full three-facet software census scores 75 (malicious); two facets score 60. Enumerating security products (SecurityCenter2 / Get-MpComputerStatus / sc query WinDefend / AV vendor strings) floors the score at 70, or 90 when the actor is privileged. A lone `wmic product get` is routine administration and stays silent. Complements host_profile (EDR-474), which has no software-inventory or AV-product category. 55+ alerted; 75+ malicious.",
+      "match": {
+        "software_discovery_score": {
+          "regex": "^(?:7[5-9]|[89][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-478",
+      "severity": "medium",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [
+        "T1518",
+        "T1518.001"
+      ],
+      "mitre_tactic": [
+        "Discovery"
+      ],
+      "comments": "Software discovery baseline observability (software_discovery.enable, off by default): logs the two-facet software census band (score 60-74) so operators can tune min_categories and whitelist inventory agents, software portals and patch scanners before EDR-477 fires.",
+      "match": {
+        "software_discovery_score": {
+          "regex": "^(?:6[0-9]|7[0-4])$"
+        }
+      }
+    },
+    {
+      "id": "EDR-479",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1135"
+      ],
+      "mitre_tactic": [
+        "Discovery",
+        "Lateral Movement"
+      ],
+      "comments": "Network share discovery burst (net_share_discovery.enable, off by default). Six or more distinct share-discovery commands score 85, five score 75, four score 70 and three (the default min_commands) score 60. Adding both a local enumeration form (net view / wmic share get / Get-SmbShare) and a remote UNC form (dir \\\\host\\share / Get-ChildItem \\\\host) adds 10 for the enumerate-then-pivot shape, and a privileged actor adds 10; capped at 100. A single share probe is routine and stays silent. Complements net_discovery (T1018/T1049) and share_change (T1021.002/T1070.005). 55+ alerted; 75+ malicious.",
+      "match": {
+        "net_share_discovery_score": {
+          "regex": "^(?:7[5-9]|[89][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-480",
+      "severity": "medium",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [
+        "T1135"
+      ],
+      "mitre_tactic": [
+        "Discovery"
+      ],
+      "comments": "Network share discovery baseline observability (net_share_discovery.enable, off by default): logs the burst band below the malicious floor (score 60-74, three or four distinct share commands) so administrators can raise min_commands or whitelist software-deployment agents that enumerate shares before EDR-479 fires.",
+      "match": {
+        "net_share_discovery_score": {
+          "regex": "^(?:6[0-9]|7[0-4])$"
+        }
+      }
+    },
+    {
+      "id": "EDR-481",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1095",
+        "T1571"
+      ],
+      "mitre_tactic": [
+        "Command and Control"
+      ],
+      "comments": "Non-standard port egress shape (nonstandard_port_egress.enable, off by default). Scores from outbound connection shape over NET_CONNECT: unusual destination port 25, five or more distinct destination hosts 25, four or more distinct ports 20, raw protocol or classic raw port (1337/4444/5555/6666/31337) 25, twelve or more connections in the window 15. many_hosts plus many_ports alone floors at 55; volume alone never reaches the floor. Twenty-four well-known ports (including 443, 8080 and 8443) are silent by themselves. Complements tunnel_tool (T1572/T1090, known tools) and doh_abuse (T1071.004). 55+ alerted; 75+ malicious.",
+      "match": {
+        "nonstandard_port_score": {
+          "regex": "^(?:7[5-9]|[89][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-482",
+      "severity": "medium",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [
+        "T1095",
+        "T1571"
+      ],
+      "mitre_tactic": [
+        "Command and Control"
+      ],
+      "comments": "Non-standard port egress baseline observability (nonstandard_port_egress.enable, off by default): logs the fan-out band at the suspicious floor (score 55-74) where a single process reached many hosts and many ports but no unusual or raw port, so operators can tune thresholds before EDR-481 fires.",
+      "match": {
+        "nonstandard_port_score": {
+          "regex": "^(?:5[5-9]|6[0-9]|7[0-4])$"
+        }
+      }
+    },
+    {
+      "id": "EDR-483",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1518.001",
+        "T1562.005"
+      ],
+      "mitre_tactic": [
+        "Discovery",
+        "Defense Evasion"
+      ],
+      "comments": "Privileged software census (software_discovery.enable, off by default): a privileged actor that reaches both the breadth floor and the security-product floor scores 90 malicious. Security-product enumeration by an elevated actor is the strong T1518.001 case where the attacker is mapping which security tooling is installed before disabling it (see EDR-476 / T1562.005 for the tamper side).",
+      "match": {
+        "software_discovery_score": {
+          "regex": "^(?:9[0-9]|100)$"
+        },
+        "software_discovery_signals": {
+          "regex": "(?i)privileged"
+        }
+      }
+    },
+    {
+      "id": "EDR-484",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1114.003"
+      ],
+      "mitre_tactic": [
+        "Collection"
+      ],
+      "comments": "Mailbox rule exfiltration, forward tiers (mailbox_rule.enable, off by default): MailboxRuleDetector forward tiers - 90 = inbox rule forwarding (forwarding targets captured for review; the detector does not classify internal vs external addresses), 85 = mailbox-level SMTP forwarding. Every arriving message is relayed to whatever target the rule names and the rule survives the compromise, so the high band alerts immediately. Deliberately excludes the 50-54 dead band; 55+ alerted, 75+ here (see EDR-485 for the 55-74 log band).",
+      "match": {
+        "mailbox_rule_score": {
+          "regex": "^(?:7[5-9]|[89][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-485",
+      "severity": "medium",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [
+        "T1114.003"
+      ],
+      "mitre_tactic": [
+        "Collection"
+      ],
+      "comments": "Mailbox rule setup, command-line tier (mailbox_rule.enable, off by default): MailboxRuleDetector 60 = inbox-rule cmdlet (New-InboxRule / Set-InboxRule) observed on the command line without confirmed external forwarding. Logged at the suspicious floor (55-74) so operators can tune before EDR-484 fires.",
+      "match": {
+        "mailbox_rule_score": {
+          "regex": "^(?:5[5-9]|6[0-9]|7[0-4])$"
+        }
+      }
+    },
+    {
+      "id": "EDR-486",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1557.001"
+      ],
+      "mitre_tactic": [
+        "Credential Access"
+      ],
+      "comments": "LLMNR/NBT-NS poisoning, tool tier (llmnr_poison.enable, off by default): LlmnrPoisonDetector 75 = known poison tooling (Inveigh, Responder, NBNS spoof shapes) answering name-resolution requests. Captured NTLMv2 hashes crack offline into domain credentials. Deliberately excludes the 50-54 dead band; 55+ alerted, 75+ here (see EDR-487 for the 55-74 log band).",
+      "match": {
+        "llmnr_poison_score": {
+          "regex": "^(?:7[5-9]|[89][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-487",
+      "severity": "medium",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [
+        "T1557.001"
+      ],
+      "mitre_tactic": [
+        "Credential Access"
+      ],
+      "comments": "LLMNR/NBT-NS poisoning, adjacent-activity band (llmnr_poison.enable, off by default): LlmnrPoisonDetector 55-74 = poisoning-adjacent signals below the tool tier. Logged at the suspicious floor so operators can tune thresholds before EDR-486 fires.",
+      "match": {
+        "llmnr_poison_score": {
+          "regex": "^(?:5[5-9]|6[0-9]|7[0-4])$"
+        }
+      }
+    },
+    {
+      "id": "EDR-488",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1556.008"
+      ],
+      "mitre_tactic": [
+        "Credential Access"
+      ],
+      "comments": "Network provider DLL persistence (netprovider_persist.enable, off by default): NetProviderPersistDetector 90 = ProviderPath pointing outside the Windows system directories, 85 = NetworkProvider\\Order key reorder or ProviderPath value write without verifiable system-directory data. A malicious provider DLL loads into every logon session that touches the network and captures credentials at logon (T1556.008). Tuning: every non-system-directory ProviderPath scores 90, including legitimate third-party VPN or network providers, so adjust thresholds or allowlists per environment. Deliberately excludes the 50-54 dead band; 55+ alerted, 75+ here.",
+      "match": {
+        "netprovider_persist_score": {
+          "regex": "^(?:7[5-9]|[89][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-489",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1555.005"
+      ],
+      "mitre_tactic": [
+        "Credential Access"
+      ],
+      "comments": "Password vault theft, extraction tiers (password_vault.enable, off by default): PasswordVaultDetector 90 = keepass2john hash extraction, 85 = Bitwarden CLI export, 80 = vault database staged with an export/copy/archive verb. These convert the whole credential store into a crackable artifact (T1555.005). Deliberately excludes the 50-54 dead band; 55+ alerted, 75+ here (see EDR-490 for the 55-74 log band).",
+      "match": {
+        "password_vault_score": {
+          "regex": "^(?:7[5-9]|[89][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-490",
+      "severity": "medium",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [
+        "T1555.005"
+      ],
+      "mitre_tactic": [
+        "Credential Access"
+      ],
+      "comments": "Password vault theft, CLI-use tier (password_vault.enable, off by default): PasswordVaultDetector 70 = keepassxc-cli export subcommand, 60 = non-interactive keepassxc-cli use or 1Password CLI bulk reads (op item list / op read). Logged at the suspicious floor (55-74) so operators can tune thresholds before EDR-489 fires.",
+      "match": {
+        "password_vault_score": {
+          "regex": "^(?:5[5-9]|6[0-9]|7[0-4])$"
+        }
+      }
+    },
+    {
+      "id": "EDR-491",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [ "T1098.002" ],
+      "mitre_tactic": [ "Persistence", "Privilege Escalation" ],
+      "comments": "Mailbox delegate permission grants, full-access/send-as tiers (mailbox_delegate.enable, off by default): MailboxDelegateDetector 85 = Add-MailboxPermission / Add-ADPermission granting FullAccess, 80 = Add-RecipientPermission SendAs / Set-Mailbox -GrantSendOnBehalfTo / Add-ADPermission extended 'Send As'. Delegating a victim's mailbox to an attacker-controlled account is the core BEC persistence move: the attacker reads the victim's mail and speaks as the victim without touching a password (T1098.002). Deliberately excludes the 50-54 dead band; 55+ alerted, 75+ here (see EDR-492 for the 55-74 log band).",
+      "match": {
+        "mailbox_delegate_score": {
+          "regex": "^(?:7[5-9]|[89][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-492",
+      "severity": "medium",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [ "T1098.002" ],
+      "mitre_tactic": [ "Persistence", "Privilege Escalation" ],
+      "comments": "Mailbox delegate permission grants, folder-permission tier (mailbox_delegate.enable, off by default): MailboxDelegateDetector 65 = Add-MailboxFolderPermission granting a second account read over the victim's folders. Logged at the suspicious floor (55-74) so operators can tune thresholds before EDR-491 fires. Deliberately excludes the 50-54 dead band.",
+      "match": {
+        "mailbox_delegate_score": {
+          "regex": "^(?:5[5-9]|6[0-9]|7[0-4])$"
+        }
+      }
+    },
+    {
+      "id": "EDR-493",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1557.002"
+      ],
+      "mitre_tactic": [
+        "Credential Access",
+        "Collection"
+      ],
+      "comments": "ARP cache poisoning, poisoner tooling (arp_poison.enable, off by default): ArpPoisonDetector 80 = ettercap / bettercap / arpspoof invoked on the command or PowerShell script plane (word-start bounded, so 'xettercap' / 'myarpspoof' / vendor 'dnscap' stay silent and the 'ettercap' stem inside 'bettercap' keeps tool attribution correct). Corrupting the IPv4 neighbor cache redirects a victim's traffic through the attacker, giving a MITM position for relay or capture (T1557.002). Complements EDR-378 (T1040 packet capture) - arpspoof and static table loads fire here only. Deliberately excludes the 50-54 dead band; 55+ alerted, 75+ here (see EDR-494 for the 55-74 log band).",
+      "match": {
+        "arp_poison_score": {
+          "regex": "^(?:7[5-9]|[89][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-494",
+      "severity": "medium",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [
+        "T1557.002"
+      ],
+      "mitre_tactic": [
+        "Credential Access",
+        "Collection"
+      ],
+      "comments": "ARP cache poisoning, adjacent-activity band (arp_poison.enable, off by default). Placeholder: the detector's current reachable floor is 75 (tool and static-table signals all land in EDR-493's >=75 band), so no current signal produces 55-74 - kept as the already-routed band for future lower-tier signals. Deliberately excludes the 50-54 dead band.",
+      "match": {
+        "arp_poison_score": {
+          "regex": "^(?:5[5-9]|6[0-9]|7[0-4])$"
+        }
+      }
+    },
+    {
+      "id": "EDR-495",
+      "severity": "medium",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [
+        "T1531"
+      ],
+      "mitre_tactic": [
+        "Impact"
+      ],
+      "comments": "Account access removal (AccountOpDetector, always on): `net user <name> /delete` (70) and `net user <name> /active:no` (60) sit in the 55-74 band that EDR-326 (>=75) never sees, so before this rule the detector stamped account_delete / account_disable with no consumer. Deleting or disabling local accounts is a ransomware / destructive-attack precursor that removes the operator's own recovery path (T1531). The second match field keeps the other 55-74 signals (account_create, domain_account_create, local_group_add) out of this rule; the whole-token alternation keeps 'account_deleted' and 'domain_account_create' from matching.",
+      "match": {
+        "account_op_score": {
+          "regex": "^(?:5[5-9]|6[0-9]|7[0-4])$"
+        },
+        "account_op_signals": {
+          "regex": "(?:^|,)(?:account_delete|account_disable)(?:,|$)"
+        }
+      }
+    },
+    {
+      "id": "EDR-496",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1552.005"
+      ],
+      "mitre_tactic": [
+        "Credential Access"
+      ],
+      "comments": "Cloud instance metadata credential theft, endpoint tier (cloud_metadata.enable, off by default): CloudMetadataDetector 85 = the link-local IMDS endpoints (169.254.169.254 octet-bounded, fd00:ec2::254) or the GCP metadata DNS hosts (metadata.google.internal / metadata.goog); 80 = other providers' metadata hosts (metadata.tencentyun.com / metadata.azure.com / metadata.oraclecloud.com) and the Alibaba IMDS address 100.100.100.200. One unauthenticated GET to any of these returns the instance role's credentials or a bearer token (T1552.005). Deliberately excludes the 50-54 dead band; 55+ alerted, 75+ here (see EDR-497 for the 55-74 log band).",
+      "match": {
+        "cloud_metadata_score": {
+          "regex": "^(?:7[5-9]|[89][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-497",
+      "severity": "medium",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [
+        "T1552.005"
+      ],
+      "mitre_tactic": [
+        "Credential Access"
+      ],
+      "comments": "Cloud instance metadata credential theft, token-shape tier (cloud_metadata.enable, off by default): CloudMetadataDetector 70 = the metadata token-pull request shapes that survive host elision from the command text (x-aws-ec2-metadata-token, metadata-flavor, /metadata/identity/oauth2/token, /metadata/instance?api-version). Logged at the suspicious floor (55-74) so operators can tune thresholds before EDR-496 fires.",
+      "match": {
+        "cloud_metadata_score": {
+          "regex": "^(?:5[5-9]|6[0-9]|7[0-4])$"
+        }
+      }
+    },
+    {
+      "id": "EDR-498",
+      "severity": "medium",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [ "T1561.001", "T1561.002" ],
+      "mitre_tactic": [ "Impact" ],
+      "comments": "Disk content wipe, lower tiers (disk_wipe.enable, off by default): disk_wipe_score 55-74 = cipher /w free-space wipe (60) and PowerShell volume wipe (70). Fixes a dead band: these were the only reachable disk_wipe scores no rule consumed (cipher /w is MITRE's T1561.001 example). Deliberately excludes the 50-54 dead band; 75+ alerted by EDR-461.",
+      "match": { "disk_wipe_score": { "regex": "^(?:5[5-9]|6[0-9]|7[0-4])$" } }
+    },
+    {
+      "id": "EDR-499",
+      "severity": "medium",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [ "T1547.003", "T1547.012" ],
+      "mitre_tactic": [ "Persistence", "Defense Evasion" ],
+      "comments": "Boot provider persistence, subkey tier (boot_provider_persist.enable, off by default): boot_provider_score 70 = a new subkey created under a boot provider registration path without a DLL value yet. Fixes a dead band: 70 was reachable but no rule consumed it (EDR-455 alerts 75+). Deliberately excludes the 50-54 dead band.",
+      "match": { "boot_provider_score": { "regex": "^(?:5[5-9]|6[0-9]|7[0-4])$" } }
+    },
+    {
+      "id": "EDR-500",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1552.006"
+      ],
+      "mitre_tactic": [
+        "Credential Access"
+      ],
+      "comments": "Group Policy Preferences credential theft, extraction tier (gpp_password.enable, off by default): GppPasswordDetector 90 = Get-GPPPassword / Get-GPPAutologon / Get-GPPDomainPassword / Get-CachedGPPPassword (one cmdlet enumerates SYSVOL and prints the decrypted passwords), 85 = standalone GPP decryptors (gpp-decrypt / gpprefdecrypt), 80 = a word-start-bounded `cpassword` token combined with a search verb (findstr / Select-String / grep / find / type), 75 = a SYSVOL path plus a GPP XML name (Groups.xml / Services.xml / ScheduledTasks.xml / Printers.xml / Drives.xml / DataSources.xml / Registry.xml). Microsoft published the GPP AES key, so cpassword is trivially decryptable (T1552.006). Complements GpoAbuseDetector (T1484.001), which owns the policy *write* face and leaves read-only gpresult / Get-GPO silent. Deliberately excludes the 50-54 dead band; 55+ alerted, 75+ here (see EDR-501 for the 55-74 log band).",
+      "match": {
+        "gpp_password_score": {
+          "regex": "^(?:7[5-9]|[89][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-501",
+      "severity": "medium",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [
+        "T1552.006"
+      ],
+      "mitre_tactic": [
+        "Credential Access"
+      ],
+      "comments": "Group Policy Preferences credential theft, parser tier (gpp_password.enable, off by default): GppPasswordDetector 65 = a bare word-start-bounded `cpassword` token on the command or script plane (a GPP parser that never names a known tool). Logged at the suspicious floor (55-74) so operators can tune thresholds before EDR-500 fires.",
+      "match": {
+        "gpp_password_score": {
+          "regex": "^(?:5[5-9]|6[0-9]|7[0-4])$"
+        }
+      }
+    },
+    {
+      "id": "EDR-502",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1218.002"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "comments": "Control Panel proxy execution (control_panel_proxy.enable, off by default): ControlPanelProxyDetector 85 = control.exe driving a `.inf` argument (the INF Install section runs - signed-binary code execution and a documented MOTW / AppLocker bypass), 80 = control.exe loading a `.cpl` that resolves into a user-writable or remote location (UNC `\\\\`, \\AppData\\ / \\Temp\\ / \\Users\\Public\\ / \\ProgramData\\ / \\Downloads\\ / \\Desktop\\) - a dropped DLL payload, not a system applet. Every needle is word-start bounded, so a vendor binary such as connectwisecontrol.exe never matches; `control.exe main.cpl`, a System32 CPL path, `control.exe /name Microsoft.X` and bare `control.exe` are normal administration and stay silent. Deliberately excludes the 50-54 dead band; 55+ alerted, 75+ here (see EDR-503 for the 55-74 log band).",
+      "match": {
+        "control_panel_score": {
+          "regex": "^(?:7[5-9]|[89][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-503",
+      "severity": "medium",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [
+        "T1218.002"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "comments": "Control Panel proxy execution, Control_RunDLL tier (control_panel_proxy.enable, off by default): ControlPanelProxyDetector 70 = the `rundll32.exe shell32.dll,Control_RunDLL <file>.cpl` shape when control.exe itself is not named and the CPL resolves into a user-writable or remote location - the same CPL/DLL execution primitive reached through rundll32 (T1218.002). `Control_RunDLL main.cpl` (System32 applet) stays silent. Logged at the suspicious floor (55-74) so operators can tune thresholds before EDR-502 fires.",
+      "match": {
+        "control_panel_score": {
+          "regex": "^(?:5[5-9]|6[0-9]|7[0-4])$"
+        }
+      }
+    },
+    {
+      "id": "EDR-504",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1564.002"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "comments": "Hidden local account (hidden_user_account.enable, off by default): HiddenUserAccountDetector 85 = a Winlogon\\SpecialAccounts\\UserList value written with data 0 (the account authenticates normally but never appears on the logon screen or Start menu), or a command-plane write whose text states an explicit zero-data shape (/d 0, dword:0, -Value 0, = 0), 75 = a UserList write whose data is unreadable (driver-shape REG_WRITE carries only the value name). Concealing an account is the standard step after adding a backdoor local administrator (T1564.002). Complements account_op (T1136.001 account creation) and local_account: those own the account lifecycle, this owns the concealment write. Deliberately excludes the 50-54 dead band; 55+ alerted, 75+ here (see EDR-505 for the 55-74 log band).",
+      "match": {
+        "hidden_user_score": {
+          "regex": "^(?:7[5-9]|[89][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-505",
+      "severity": "medium",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [
+        "T1564.002"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "comments": "Hidden local account, lower tiers (hidden_user_account.enable, off by default): HiddenUserAccountDetector 70 = a UserList value written with non-zero data (an account being un-hidden, or a benign UserList edit), 65 = a command-plane WRITE to the SpecialAccounts\\UserList path (reg add / New-ItemProperty / Set-ItemProperty / Add-ItemProperty) without a recognizable zero-data shape - bare reg query never scores. Logged at the suspicious floor (55-74) so operators can tune thresholds before EDR-504 fires.",
+      "match": {
+        "hidden_user_score": {
+          "regex": "^(?:5[5-9]|6[0-9]|7[0-4])$"
+        }
+      }
+    },
+    {
+      "id": "EDR-506",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1201"
+      ],
+      "mitre_tactic": [
+        "Discovery"
+      ],
+      "comments": "Password policy discovery (password_policy_discovery.enable, off by default): PasswordPolicyDiscoveryDetector 75 = the AD policy cmdlets that exist only to read the policy (Get-ADDefaultDomainPasswordPolicy / Get-ADFineGrainedPasswordPolicy / Get-ADUserResultantPasswordPolicy / Get-DomainPolicy). Reading the lockout threshold and minimum length is the sizing step before password spray or offline cracking (T1201). Complements password_spray / password_cracking, which own the attack that follows. Deliberately excludes the 50-54 dead band; 55+ alerted, 75+ here (see EDR-507 for the 55-74 log band).",
+      "match": {
+        "password_policy_score": {
+          "regex": "^(?:7[5-9]|[89][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-507",
+      "severity": "medium",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [
+        "T1201"
+      ],
+      "mitre_tactic": [
+        "Discovery"
+      ],
+      "comments": "Password policy discovery, built-in read tiers (password_policy_discovery.enable, off by default): PasswordPolicyDiscoveryDetector 70 = `net accounts /domain` (domain policy read), 65 = bare `net accounts` (local policy read) and `secedit /export` (local security policy dump). The detector deliberately ignores any `net accounts` carrying a setter flag (/minpwlen, /maxpwage, /minpwage, /uniquepw, /lockoutthreshold, /lockoutduration, /lockoutwindow, /forcelogoff) - that is a policy MODIFICATION owned by account_op, not a discovery. Logged at the suspicious floor (55-74) so operators can tune thresholds before EDR-506 fires.",
+      "match": {
+        "password_policy_score": {
+          "regex": "^(?:5[5-9]|6[0-9]|7[0-4])$"
+        }
+      }
+    },
+    {
+      "id": "EDR-508",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1546.016"
+      ],
+      "mitre_tactic": [
+        "Persistence",
+        "Privilege Escalation"
+      ],
+      "comments": "MSI package install abuse, remote package tier (msi_package_install.enable, off by default): MsiPackageInstallDetector 85 = msiexec invoked with an install verb (/i, /package, /a) and a package that comes from a URL (http / https / ftp) or a UNC share. msiexec is Microsoft-signed and trusted, so fetching the package straight from attacker infrastructure turns it into proxy execution whose custom actions run with msiexec's privileges (T1546.016). Complements lolbin_parent_child / lolbin_chain, which own the generic \"known LOLBin spawned / chained\" faces and do not key on the package source. Deliberately excludes the 50-54 dead band; 55+ alerted, 75+ here (see EDR-509 for the 55-74 log band).",
+      "match": {
+        "msi_package_score": {
+          "regex": "^(?:7[5-9]|[89][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-509",
+      "severity": "medium",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [
+        "T1546.016"
+      ],
+      "mitre_tactic": [
+        "Persistence",
+        "Privilege Escalation"
+      ],
+      "comments": "MSI package install abuse, staged package tier (msi_package_install.enable, off by default): MsiPackageInstallDetector 70 = msiexec invoked with an install verb and a package resolving into a user-writable location (\\AppData\\, \\Temp\\, \\Users\\Public\\, \\ProgramData\\, \\Downloads\\, \\Desktop\\) - a dropped file rather than a deployed product. A package under Program Files or any other non-user-writable path is a normal deployment and stays silent, as do msiexec invocations without an install verb (/x uninstall, /p patch, /unreg). Logged at the suspicious floor (55-74) so operators can tune thresholds before EDR-508 fires.",
+      "match": {
+        "msi_package_score": {
+          "regex": "^(?:5[5-9]|6[0-9]|7[0-4])$"
+        }
+      }
+    },
+    {
+      "id": "EDR-510",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1654"
+      ],
+      "mitre_tactic": [
+        "Discovery"
+      ],
+      "comments": "Event log enumeration targeting the defensive channels (log_enumeration.enable, off by default): LogEnumerationDetector 75 = an inventory enumeration or per-log configuration query that names a security-relevant channel (Security, Sysmon, Defender, Microsoft-Windows-PowerShell, WinRM, Terminal Services, AppLocker, CodeIntegrity, SMBClient, WDAC). Asking specifically which defensive channels exist and how they are configured is the sizing step before clearing or disabling them (T1654). Complements eventlog_tamper (T1070.001 / T1562.002) and defense_evasion (audit_log_tamper), which own the tamper action itself; this rule owns the reconnaissance that precedes it. Deliberately excludes the 50-54 dead band; 55+ alerted, 75+ here (see EDR-511 for the 55-74 log band).",
+      "match": {
+        "log_enumeration_score": {
+          "regex": "^(?:7[5-9]|[89][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-511",
+      "severity": "medium",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [
+        "T1654"
+      ],
+      "mitre_tactic": [
+        "Discovery"
+      ],
+      "comments": "Event log enumeration, inventory tiers (log_enumeration.enable, off by default): LogEnumerationDetector 65 = bulk enumeration of the log inventory (`wevtutil el`, `Get-WinEvent -ListLog ...`, `Get-EventLog -List`), 60 = per-log configuration read that does not name a defensive channel (`wevtutil gl`, `Get-WinEvent -ListProvider`). `wevtutil clear-log` / `cl` / `sl` and `wevtutil qe` deliberately do not match - clearing and disabling are tamper (eventlog_tamper / defense_evasion) and query-events is content reading, not inventory. Logged at the suspicious floor (55-74) so operators can tune thresholds before EDR-510 fires.",
+      "match": {
+        "log_enumeration_score": {
+          "regex": "^(?:5[5-9]|6[0-9]|7[0-4])$"
+        }
+      }
+    },
+    {
+      "id": "EDR-512",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1547.010"
+      ],
+      "mitre_tactic": [
+        "Persistence"
+      ],
+      "comments": "REG_WRITE registering a print/port monitor via the driver/imonitor event shape, where reg_key ends at the monitor key and reg_value carries the value name: writing the Driver value under Control\\Print\\Monitors\\<name> registers a monitor DLL that loads at boot. Mirrors EDR-148, which only matches the snapshot shape (reg_key ending in \\Driver with the DLL path as reg_value); this rule makes the kernel/imonitor surface reachable. Legitimate printer-monitor installs (e.g. LANMANPRINT) share this signature, so tune per environment. Deliberately excludes the 50-54 dead band.",
+      "match": {
+        "type": {
+          "eq": "REG_WRITE"
+        },
+        "reg_key": {
+          "regex": "(?i)\\\\Control\\\\Print\\\\Monitors\\\\[^\\\\]+$"
+        },
+        "reg_value": {
+          "regex": "(?i)^driver$"
+        }
+      }
+    },
+    {
+      "id": "EDR-513",
+      "severity": "low",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [
+        "T1027"
+      ],
+      "mitre_tactic": [
+        "Defense Evasion"
+      ],
+      "comments": "Soft obfuscation evidence only: statistical entropy/base64/symbol signals without structural evidence. Log for investigation, never a standalone malicious verdict or response instruction.",
+      "match": {
+        "type": {
+          "regex": "^(?:PROCESS_START|POWERSHELL_SCRIPT)$"
+        },
+        "obfuscation_score": {
+          "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
+        },
+        "obfuscation_hard_signal": {
+          "eq": "false"
+        }
+      }
+    },
+    {
+      "id": "EDR-514",
+      "severity": "low",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [
+        "T1568.002"
+      ],
+      "mitre_tactic": [
+        "Command and Control"
+      ],
+      "comments": "Soft lexical DGA evidence (dns_beacon.enable, off by default). Score 60+ combines label entropy, vowel ratio, consonant runs, digit/letter alternation and length. No process attribution is needed; alone it does not prove C2 or request response.",
+      "match": {
+        "type": {
+          "eq": "DNS_QUERY"
+        },
+        "dns_dga_score": {
+          "regex": "^(?:[6-9][0-9]|100)$"
         }
       }
     }

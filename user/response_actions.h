@@ -42,6 +42,9 @@ struct ResponseActionRequest {
     /* Optional pre-snapshot callback for tree termination. The executor
      * invokes it after identity validation but before process operations. */
     std::function<void(const std::string&, uint32_t)> preSnapshotCallback;
+    /* Evidence writer invoked only after policy and durable attempt. False
+     * (or an exception) prevents termination; output is copied to outcome. */
+    std::function<bool(std::string& evidencePath)> captureSnapshot;
 };
 
 struct ResponseActionResult {
@@ -90,10 +93,23 @@ struct DeleteFileResult {
     std::string path;
 };
 
+/* Pure path policy seam; invalid paths or roots are treated as protected. */
+bool IsProtectedResponsePathForRoots(
+    const std::wstring& path, const std::vector<std::wstring>& roots);
+
 struct ResponseFileIdentity {
     uint64_t volumeSerial = 0;
     unsigned char fileId[16] = {};
     bool operator==(const ResponseFileIdentity& other) const;
+};
+
+/* Stable user-mode snapshot of a process and the instance that parented it.
+ * PIDs are reusable, so creation time is mandatory on every planned target. */
+struct ResponseProcessIdentity {
+    uint32_t pid = 0;
+    uint64_t createTime100ns = 0;
+    uint32_t parentPid = 0;
+    uint64_t parentCreateTime100ns = 0;
 };
 
 class IResponseActionPlatform {
@@ -105,6 +121,12 @@ public:
                        DWORD& error) = 0;
     virtual bool FileIdentity(const std::wstring& path,
                               ResponseFileIdentity& identity, DWORD& error) = 0;
+    /* Open the path for disposition, then return the identity read from that
+     * handle. The returned handle must name that object until Close(). */
+    virtual bool OpenFileForDelete(const std::wstring& path, HANDLE& file,
+                                   ResponseFileIdentity& identity,
+                                   DWORD& error) = 0;
+    virtual bool DeleteFileHandle(HANDLE file, DWORD& error) = 0;
     virtual bool Critical(HANDLE process, bool& critical, DWORD& error) = 0;
     virtual bool Protected(HANDLE process, bool& protectedProcess,
                            DWORD& error) = 0;
@@ -117,8 +139,13 @@ public:
     virtual bool EnumerateChildren(uint32_t parentPid,
                                    std::vector<uint32_t>& children,
                                    DWORD& error) = 0;
-    virtual bool Suspend(uint32_t pid, DWORD& error) = 0;
-    virtual bool Resume(uint32_t pid, DWORD& error) = 0;
+    virtual bool EnumerateChildren(
+        const ResponseProcessIdentity& parent,
+        std::vector<ResponseProcessIdentity>& children, DWORD& error) = 0;
+    virtual bool Suspend(HANDLE process, uint64_t expectedCreateTime100ns,
+                         DWORD& error) = 0;
+    virtual bool Resume(HANDLE process, uint64_t expectedCreateTime100ns,
+                        DWORD& error) = 0;
     virtual bool IsAlive(uint32_t pid, DWORD& error) = 0;
 };
 
@@ -169,6 +196,10 @@ public:
                DWORD& error) override;
     bool FileIdentity(const std::wstring& path, ResponseFileIdentity& identity,
                       DWORD& error) override;
+    bool OpenFileForDelete(const std::wstring& path, HANDLE& file,
+                           ResponseFileIdentity& identity,
+                           DWORD& error) override;
+    bool DeleteFileHandle(HANDLE file, DWORD& error) override;
     bool Critical(HANDLE process, bool& critical, DWORD& error) override;
     bool Protected(HANDLE process, bool& protectedProcess,
                    DWORD& error) override;
@@ -179,8 +210,13 @@ public:
     DWORD Wait(HANDLE process, DWORD timeoutMs, DWORD& error) override;
     bool EnumerateChildren(uint32_t parentPid, std::vector<uint32_t>& children,
                            DWORD& error) override;
-    bool Suspend(uint32_t pid, DWORD& error) override;
-    bool Resume(uint32_t pid, DWORD& error) override;
+    bool EnumerateChildren(const ResponseProcessIdentity& parent,
+                           std::vector<ResponseProcessIdentity>& children,
+                           DWORD& error) override;
+    bool Suspend(HANDLE process, uint64_t expectedCreateTime100ns,
+                 DWORD& error) override;
+    bool Resume(HANDLE process, uint64_t expectedCreateTime100ns,
+                DWORD& error) override;
     bool IsAlive(uint32_t pid, DWORD& error) override;
 };
 

@@ -186,9 +186,14 @@ void AutoResponder::ProcessAlert(const Alert& alert) {
         request.path = std::move(path);
         auto hashIt = event.fields.find(field::kSha256);
         if (hashIt != event.fields.end()) request.sha256Hex = hashIt->second;
+        if (request.sha256Hex.empty()) {
+            EmitFollowUp(alert, "hash_unavailable", "");
+            return;
+        }
         try {
             DeleteFileResult result = m_deleteFileFn(request);
-            EmitFollowUp(alert, result.status, request.requestId);
+            EmitFollowUp(alert, result.status, request.requestId, {}, result.status,
+                         result.auditWritten ? "true" : "false");
         } catch (const std::exception&) {
             EmitFollowUp(alert, "executor_exception", request.requestId);
         } catch (...) {
@@ -215,21 +220,18 @@ void AutoResponder::ProcessAlert(const Alert& alert) {
     request.parentImageWhitelist = m_parentImageWhitelist;
     if (m_snapshotWriterFn) {
         request.snapshotRequested = true;
-        if (!m_snapshotWriterFn(alert, request.requestId, request.evidencePath)) {
-            request.snapshotRequested = false;
-            request.evidencePath.clear();
-        }
+        request.captureSnapshot = [this, &alert, id = request.requestId](
+                std::string& evidencePath) {
+            return m_snapshotWriterFn(alert, id, evidencePath);
+        };
     }
     if (m_isolateBeforeTerminate && m_isolateFn) {
         request.preIsolationCallback = m_isolateFn;
     }
     try {
         ResponseActionResult result = m_executeFn(request);
-        result.snapshotAttempted = request.snapshotRequested;
-        result.snapshotCaptured = request.snapshotRequested && !request.evidencePath.empty();
-        result.evidencePath = request.evidencePath;
-        result.isolationRequested = request.isolateBeforeTerminate;
-        EmitFollowUp(alert, result.status, request.requestId, result.evidencePath);
+        EmitFollowUp(alert, result.status, request.requestId, result.evidencePath,
+                     result.status, result.auditWritten ? "true" : "false");
     } catch (const std::exception&) {
         EmitFollowUp(alert, "executor_exception", request.requestId);
     } catch (...) {
@@ -239,13 +241,22 @@ void AutoResponder::ProcessAlert(const Alert& alert) {
 
 void AutoResponder::EmitFollowUp(const Alert& alert, const std::string& status,
                                  const std::string& requestId,
-                                 const std::string& evidencePath) {
+                                 const std::string& evidencePath,
+                                 const std::string& actionStatus,
+                                 const std::string& auditWritten) {
     if (m_alerter == nullptr) {
         return;
     }
     Alert followUp = alert; /* same ruleId/severity/action/mitre arrays */
     Event eventCopy = *alert.event;
-    eventCopy.fields[field::kAutoResponseStatus] = status;
+    eventCopy.fields[field::kAutoResponseStatus] = auditWritten == "false"
+        ? "audit_failed" : status;
+    if (!actionStatus.empty()) {
+        eventCopy.fields[field::kAutoResponseActionStatus] = actionStatus;
+    }
+    if (!auditWritten.empty()) {
+        eventCopy.fields[field::kAutoResponseAuditWritten] = auditWritten;
+    }
     if (!requestId.empty()) {
         eventCopy.fields[field::kAutoResponseRequestId] = requestId;
     }

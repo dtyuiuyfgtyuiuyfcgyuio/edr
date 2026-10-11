@@ -10,8 +10,12 @@
  *   - high entropy token shannon > 4.5                          -> 75
  *   - special character ratio > 30%                             -> 60
  *
- * Highest triggered signal determines the score; threshold
- * SUSPICIOUS >=55 / MALICIOUS >=75; below 55 no verdict is written.
+ * Also detects repeated [char] casts, repeated PowerShell backtick escapes,
+ * and combinations of join/replace/ScriptBlock/reflection/reverse constructs.
+ * Highest triggered signal determines the score. Statistical signals alone
+ * are suspicious even at 75+; malicious requires structural evidence at 75+.
+ * obfuscation_hard_signal distinguishes these heuristic evidence classes.
+ * Below 55 no verdict is written. Hard does not mean confirmed compromise.
  * PS_SCRIPT bodies are taken from kScriptBlockText, never kCommandLine.
  *
  * Alerts are deduplicated per normalized text prefix inside the
@@ -48,6 +52,7 @@ private:
     struct Finding {
         uint32_t score = 0;
         std::string signals;
+        bool hardSignal = false;
     };
 
     bool Analyze(const std::string& text, const std::string& lower, Finding* out) const;

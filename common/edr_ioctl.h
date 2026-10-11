@@ -62,6 +62,27 @@ extern "C" {
 #define IOCTL_EDR_KILL_PROCESS \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 
+/* PID is fixed width on the wire; HANDLE is only an internal kernel type. */
+#define EDR_KILL_PROCESS_REQUEST_SIZE 4u
+typedef struct _EDR_KILL_PROCESS_REQUEST {
+    UINT32 pid;
+} EDR_KILL_PROCESS_REQUEST;
+
+static __inline int EdrDecodeKillProcessRequest(const void* input,
+                                               ULONG length, UINT32* pid)
+{
+    const unsigned char* bytes;
+    UINT32 value;
+    if (input == NULL || pid == NULL ||
+        length != EDR_KILL_PROCESS_REQUEST_SIZE) return 0;
+    bytes = (const unsigned char*)input;
+    value = (UINT32)bytes[0] | ((UINT32)bytes[1] << 8) |
+            ((UINT32)bytes[2] << 16) | ((UINT32)bytes[3] << 24);
+    if (value == 0) return 0;
+    *pid = value;
+    return 1;
+}
+
 #define EDR_POLICY_VERSION     1u
 #define EDR_MAX_FILE_RULES     32u
 #define EDR_MAX_NET_RULES      64u

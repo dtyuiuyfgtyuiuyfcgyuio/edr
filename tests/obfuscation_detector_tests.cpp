@@ -89,7 +89,7 @@ void RunObfuscationDetectorTests() {
         detector.Enrich(ev);
         OBF_CHECK(HasScore(ev));
         OBF_CHECK(ev.fields.at(edr::field::kObfuscationScore) == "80");
-        OBF_CHECK(ev.fields.at(edr::field::kObfuscationVerdict) == "malicious");
+        OBF_CHECK(ev.fields.at(edr::field::kObfuscationVerdict) == "suspicious");
         std::string shortTok = std::string(79, 'A');
         edr::Event ev2 = ProcEvent(2000 * kSecond, "powershell.exe", shortTok.c_str());
         detector.Enrich(ev2);
@@ -177,7 +177,7 @@ void RunObfuscationDetectorTests() {
         detector.Enrich(ev);
         OBF_CHECK(HasScore(ev));
         OBF_CHECK(ev.fields.at(edr::field::kObfuscationScore) == "75");
-        OBF_CHECK(ev.fields.at(edr::field::kObfuscationVerdict) == "malicious");
+        OBF_CHECK(ev.fields.at(edr::field::kObfuscationVerdict) == "suspicious");
 
         edr::Event low = ProcEvent(2000 * kSecond, "powershell.exe", "powershell -c aaaaaaaaaaaaaaaaaaaa");
         detector.Enrich(low);
@@ -207,7 +207,7 @@ void RunObfuscationDetectorTests() {
         std::string high = "powershell -c \"aB3dE5gH7jK9mN1pQ2rS4tU6vW8xY0zAaBbCcDd\"";
         edr::Event ev2 = ProcEvent(2000 * kSecond, "powershell.exe", high.c_str());
         detector.Enrich(ev2);
-        OBF_CHECK(ev2.fields.at(edr::field::kObfuscationVerdict) == "malicious");
+        OBF_CHECK(ev2.fields.at(edr::field::kObfuscationVerdict) == "suspicious");
 
         edr::ObfuscationDetector highThresh(true, 90, 300, 1024);
         edr::Event ev3 = ProcEvent(3000 * kSecond, "cmd.exe", spec.c_str());

@@ -148,16 +148,54 @@ bool HasEncSignal(const std::string& lower) {
     if (ContainsStr(lower, fromB64)) return true;
     std::string enc;
     enc.push_back('-'); enc.push_back('e'); enc.push_back('n'); enc.push_back('c');
-    if (ContainsStr(lower, enc)) return true;
+    // Switches are whole argument tokens: -encode-file and --encryption-key
+    // must not be confused with -enc. A slash prefix is accepted as well.
     std::string encCmd;
     encCmd.push_back('-'); encCmd.push_back('e'); encCmd.push_back('n'); encCmd.push_back('c');
     encCmd.push_back('o'); encCmd.push_back('d'); encCmd.push_back('e'); encCmd.push_back('d');
     encCmd.push_back('c'); encCmd.push_back('o'); encCmd.push_back('m'); encCmd.push_back('m');
     encCmd.push_back('a'); encCmd.push_back('n'); encCmd.push_back('d');
-    if (ContainsStr(lower, encCmd)) return true;
     std::string encc;
     encc.push_back('-'); encc.push_back('e'); encc.push_back('n'); encc.push_back('c'); encc.push_back('c');
-    if (ContainsStr(lower, encc)) return true;
+    size_t start = 0;
+    while (start < lower.size()) {
+        while (start < lower.size() &&
+               std::isspace(static_cast<unsigned char>(lower[start]))) ++start;
+        size_t end = start;
+        while (end < lower.size() &&
+               !std::isspace(static_cast<unsigned char>(lower[end]))) ++end;
+        std::string token = lower.substr(start, end - start);
+        if (token.size() >= 2 && token.front() == '"' && token.back() == '"')
+            token = token.substr(1, token.size() - 2);
+        if (!token.empty() && token.front() == '/') token.front() = '-';
+        if (token == enc || token == encCmd || token == encc) return true;
+        start = end;
+    }
+    return false;
+}
+
+size_t CountToken(const std::string& text, const char* token) {
+    const size_t length = std::char_traits<char>::length(token);
+    size_t count = 0, pos = 0;
+    while ((pos = text.find(token, pos)) != std::string::npos) {
+        ++count;
+        pos += length;
+    }
+    return count;
+}
+
+bool HasConstruct(const std::string& text, const char* token) {
+    if (token[0] != '-') return Contains(text, token);
+    const size_t length = std::char_traits<char>::length(token);
+    size_t pos = 0;
+    while ((pos = text.find(token, pos)) != std::string::npos) {
+        const size_t end = pos + length;
+        if ((pos == 0 || text[pos - 1] != '-') &&
+            (end == text.size() ||
+             (!std::isalnum(static_cast<unsigned char>(text[end])) && text[end] != '_')))
+            return true;
+        pos = end;
+    }
     return false;
 }
 
@@ -183,21 +221,35 @@ bool ObfuscationDetector::Analyze(const std::string& text,
     uint32_t bestScore = 0;
     std::string signals;
 
-    auto Consider = [&](uint32_t score, const char* name) {
+    auto Consider = [&](uint32_t score, const char* name, bool structural = false) {
         if (score > bestScore) bestScore = score;
         if (!signals.empty()) signals += ",";
         signals += name;
+        out->hardSignal = out->hardSignal || structural;
     };
 
     if (HasEncSignal(lower)) {
-        Consider(90, "enc_frombase64");
+        Consider(90, "enc_frombase64", true);
     }
     if (HasCaretObfuscation(text, lower)) {
-        Consider(85, "caret_quote_concat");
+        Consider(85, "caret_quote_concat", true);
     }
     if (HasEnvSubstring(lower)) {
-        Consider(80, "env_substring");
+        Consider(80, "env_substring", true);
     }
+    if (CountToken(lower, "[char]") >= 2) {
+        Consider(80, "repeated_char_cast", true);
+    }
+    if (std::count(text.begin(), text.end(), '`') >= 3) {
+        Consider(85, "backtick_escape", true);
+    }
+    const char* constructs[] = {"-join", "[string]::join", "-replace",
+        "[scriptblock]", "[reflection.assembly]", "[array]::reverse", ".invoke("};
+    size_t constructsFound = 0;
+    for (const char* construct : constructs) {
+        if (HasConstruct(lower, construct)) ++constructsFound;
+    }
+    if (constructsFound >= 2) Consider(85, "structural_combination", true);
     if (HasLongBase64Token(text, 80)) {
         Consider(80, "base64_long_token");
     }
@@ -219,7 +271,9 @@ void ObfuscationDetector::Stamp(Event& event, const Finding& finding,
     event.fields[field::kObfuscationScore] = std::to_string(finding.score);
     if (finding.score >= 55) {
         event.fields[field::kObfuscationVerdict] =
-            finding.score >= 75 ? "malicious" : "suspicious";
+            finding.hardSignal && finding.score >= 75 ? "malicious" : "suspicious";
+        event.fields[field::kObfuscationHardSignal] =
+            finding.hardSignal ? "true" : "false";
         event.fields[field::kObfuscationSignals] = finding.signals;
         event.fields[field::kObfuscationText] = key;
     }
@@ -250,7 +304,10 @@ void ObfuscationDetector::Enrich(Event& event) {
     if (finding.score < m_minScore) return;
     if (finding.score < 55) return;
 
-    std::string key = lower.substr(0, 160);
+    const std::string evidence = lower.substr(0, 160);
+    // Soft evidence must never suppress a later structural finding sharing
+    // the same prefix. Preserve the displayed text independently of this key.
+    std::string key = (finding.hardSignal ? "hard:" : "soft:") + evidence;
 
     const uint64_t now = event.ts100ns;
     auto it = m_lastAlert.find(key);
@@ -269,7 +326,7 @@ void ObfuscationDetector::Enrich(Event& event) {
         m_lastAlert.emplace(key, now);
     }
 
-    Stamp(event, finding, key);
+    Stamp(event, finding, evidence);
 }
 
 } // namespace edr

@@ -3,6 +3,7 @@
 
 #include <windows.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -28,6 +29,28 @@ struct QuarantineResult {
     bool rolledBack = false;
     std::string quarantinePath;
     std::string sha256Hex;
+    std::string sidecarSha256Hex;
+};
+
+struct QuarantineRestoreRequest {
+    std::string requestId;
+    std::string timestamp;
+    std::string reason;
+    std::string sourceRequestId;
+};
+
+struct QuarantineRestoreResult {
+    std::string effectiveMode = "real";
+    std::string status = "rejected";
+    std::string requestId;
+    std::string sourceRequestId;
+    DWORD win32Error = ERROR_SUCCESS;
+    bool auditWritten = false;
+    bool partialRestore = false;
+    std::string originalPath;
+    std::string quarantinePath;
+    std::string sha256Hex;
+    std::string sidecarSha256Hex;
 };
 
 struct QuarantineFileInfo {
@@ -61,6 +84,34 @@ public:
                         DWORD& error) = 0;
     virtual bool WriteFileAtomic(const std::string& path,
                                  const std::string& bytes, DWORD& error) = 0;
+    /* New restore-sidecar APIs default to fail closed so older platform
+     * adapters cannot accidentally enable a partial restore implementation. */
+    virtual bool ReadFileBounded(const std::string&, size_t, std::string&,
+                                 DWORD& error) {
+        error = ERROR_NOT_SUPPORTED; return false;
+    }
+    virtual bool ProtectMetadata(const std::string&, std::string&,
+                                 DWORD& error) {
+        error = ERROR_NOT_SUPPORTED; return false;
+    }
+    virtual bool UnprotectMetadata(const std::string&, std::string&,
+                                   DWORD& error) {
+        error = ERROR_NOT_SUPPORTED; return false;
+    }
+    virtual bool ValidateOriginalDacl(const std::vector<unsigned char>&, bool,
+                                      DWORD& error) {
+        error = ERROR_NOT_SUPPORTED; return false;
+    }
+    virtual bool OpenDirectoryNoFollow(const std::string&, HANDLE& directory,
+                                       QuarantineFileInfo&, std::string&,
+                                       DWORD& error) {
+        directory = INVALID_HANDLE_VALUE;
+        error = ERROR_NOT_SUPPORTED; return false;
+    }
+    virtual bool RenameNoReplaceInDirectory(HANDLE, HANDLE, const std::string&,
+                                            DWORD& error) {
+        error = ERROR_NOT_SUPPORTED; return false;
+    }
 };
 
 class IQuarantineAudit {
@@ -72,6 +123,17 @@ public:
     virtual bool OutcomeQuarantine(const QuarantineRequest& request,
                                    const QuarantineResult& result,
                                    std::string& error) = 0;
+    virtual bool AttemptRestore(const QuarantineRestoreRequest&,
+                                const std::string&, const std::string&,
+                                const std::string&, const std::string&,
+                                std::string& error) {
+        error = "quarantine restore audit is unavailable"; return false;
+    }
+    virtual bool OutcomeRestore(const QuarantineRestoreRequest&,
+                                const QuarantineRestoreResult&,
+                                std::string& error) {
+        error = "quarantine restore audit is unavailable"; return false;
+    }
 };
 
 class NativeQuarantinePlatform final : public IQuarantinePlatform {
@@ -92,6 +154,20 @@ public:
                 DWORD& error) override;
     bool WriteFileAtomic(const std::string& path, const std::string& bytes,
                          DWORD& error) override;
+    bool ReadFileBounded(const std::string& path, size_t maximumBytes,
+                         std::string& bytes, DWORD& error) override;
+    bool ProtectMetadata(const std::string& clearText,
+                         std::string& protectedText, DWORD& error) override;
+    bool UnprotectMetadata(const std::string& protectedText,
+                           std::string& clearText, DWORD& error) override;
+    bool ValidateOriginalDacl(const std::vector<unsigned char>& descriptor,
+                              bool originalProtected, DWORD& error) override;
+    bool OpenDirectoryNoFollow(const std::string& path, HANDLE& directory,
+                               QuarantineFileInfo& info,
+                               std::string& finalPath, DWORD& error) override;
+    bool RenameNoReplaceInDirectory(HANDLE file, HANDLE directory,
+                                    const std::string& leaf,
+                                    DWORD& error) override;
 };
 
 class QuarantineExecutor {
@@ -101,6 +177,7 @@ public:
                        const std::string& quarantineDir,
                        uint64_t maxFileBytes);
     QuarantineResult Execute(const QuarantineRequest& request);
+    QuarantineRestoreResult Restore(const QuarantineRestoreRequest& request);
 
 private:
     IQuarantinePlatform& platform_;

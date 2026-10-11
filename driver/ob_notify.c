@@ -17,7 +17,7 @@
  */
 #include "edrdrv.h"
 
-/* Forward declarations of the ntoskrnl exports we resolve at runtime. */
+/* Object type pointers imported through the WDK declarations. */
 static POBJECT_TYPE* g_PsProcessType = NULL;
 static POBJECT_TYPE* g_PsThreadType = NULL;
 
@@ -82,15 +82,8 @@ EdrObPreHandleCreate(_In_ PVOID RegistrationContext,
     }
 
     /* Extract the desired access mask from the handle create parameters. */
-    {
-        POB_PRE_CREATE_HANDLE_INFORMATION createInfo =
-            OperationInfo->Parameters.CreateHandleInformation;
-        if (createInfo != NULL) {
-            accessMask = createInfo->DesiredAccess;
-        } else {
-            return OB_PREOP_SUCCESS;
-        }
-    }
+    if (OperationInfo->Parameters == NULL) return OB_PREOP_SUCCESS;
+    accessMask = OperationInfo->Parameters->CreateHandleInformation.DesiredAccess;
 
     /* Build the event: header + TLV payload. */
     memset(&hdr, 0, sizeof(hdr));
@@ -137,21 +130,12 @@ NTSTATUS EdrObNotifyRegister(_In_ EDR_QUEUE* Q)
 
     g_ObQueue = Q;
 
-    /* Resolve PsProcessType and PsThreadType from ntoskrnl exports. */
-    {
-        UNICODE_STRING name;
-        RtlInitUnicodeString(&name, L"PsProcessType");
-        g_PsProcessType = (POBJECT_TYPE*)MmGetSystemRoutineAddress(&name);
-        if (g_PsProcessType == NULL) {
-            g_ObQueue = NULL;
-            return STATUS_NOT_SUPPORTED;
-        }
-        RtlInitUnicodeString(&name, L"PsThreadType");
-        g_PsThreadType = (POBJECT_TYPE*)MmGetSystemRoutineAddress(&name);
-        if (g_PsThreadType == NULL) {
-            g_ObQueue = NULL;
-            return STATUS_NOT_SUPPORTED;
-        }
+    g_PsProcessType = PsProcessType;
+    g_PsThreadType = PsThreadType;
+    if (g_PsProcessType == NULL || g_PsThreadType == NULL ||
+        *g_PsProcessType == NULL || *g_PsThreadType == NULL) {
+        g_ObQueue = NULL;
+        return STATUS_NOT_SUPPORTED;
     }
 
     /* Single ObRegisterCallbacks call with two operation entries. */
@@ -164,13 +148,13 @@ NTSTATUS EdrObNotifyRegister(_In_ EDR_QUEUE* Q)
     obReg.OperationRegistration = opRegs;
 
     /* Process handle create. */
-    opRegs[0].ObjectType = *g_PsProcessType;
+    opRegs[0].ObjectType = g_PsProcessType;
     opRegs[0].Operations = OB_OPERATION_HANDLE_CREATE;
     opRegs[0].PreOperation = EdrObPreHandleCreate;
     opRegs[0].PostOperation = NULL;
 
     /* Thread handle create (reports the owning process PID). */
-    opRegs[1].ObjectType = *g_PsThreadType;
+    opRegs[1].ObjectType = g_PsThreadType;
     opRegs[1].Operations = OB_OPERATION_HANDLE_CREATE;
     opRegs[1].PreOperation = EdrObPreHandleCreate;
     opRegs[1].PostOperation = NULL;

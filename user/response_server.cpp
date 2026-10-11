@@ -9,7 +9,6 @@
 #include <cmath>
 #include <fstream>
 #include <limits>
-#include <sstream>
 #include <stdexcept>
 #include <thread>
 
@@ -21,7 +20,9 @@ namespace {
 
 constexpr DWORD kIoTimeoutMs = 5000;
 constexpr size_t kReplayLimit = 50000;
-constexpr DWORD kReplayReadLimit = 8 * 1024 * 1024;
+constexpr size_t kReplayRecordLimit = 8 * 1024 * 1024;
+constexpr DWORD kReplayReadChunkSize = 64 * 1024;
+constexpr double kMaxSafeChainSequence = 9007199254740991.0;
 
 std::string WinError(const char* operation) {
     return std::string(operation) + " failed: " + std::to_string(GetLastError());
@@ -110,6 +111,49 @@ bool ConstantTimeEqual(const unsigned char* a, const unsigned char* b,
     unsigned char difference = 0;
     for (size_t i = 0; i < size; ++i) difference |= a[i] ^ b[i];
     return difference == 0;
+}
+
+static std::string Sha256HexLedger(const std::string& text) {
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_HASH_HANDLE h = nullptr;
+    DWORD objLen = 0, ret = 0;
+    std::vector<unsigned char> obj;
+    unsigned char digest[32] = {};
+    NTSTATUS st = BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0);
+    if (st >= 0) st = BCryptGetProperty(alg, BCRYPT_OBJECT_LENGTH, (PUCHAR)&objLen, sizeof(objLen), &ret, 0);
+    if (st >= 0) { obj.resize(objLen); st = BCryptCreateHash(alg, &h, obj.data(), objLen, nullptr, 0, 0); }
+    if (st >= 0) st = BCryptHashData(h, (PUCHAR)text.data(), (ULONG)text.size(), 0);
+    if (st >= 0) st = BCryptFinishHash(h, digest, sizeof(digest), 0);
+    if (h) BCryptDestroyHash(h);
+    if (alg) BCryptCloseAlgorithmProvider(alg, 0);
+    if (st < 0) return std::string(64, '0');
+    static const char hex[] = "0123456789abcdef";
+    std::string out; out.resize(64);
+    for (size_t i = 0; i < 32; ++i) { out[i*2]=hex[digest[i]>>4]; out[i*2+1]=hex[digest[i]&15]; }
+    return out;
+}
+static std::string ChainHashForLedger(uint64_t seq, const std::string& prev, const std::string& payloadHash) {
+    return Sha256HexLedger(std::to_string(seq) + "|" + prev + "|" + payloadHash);
+}
+static std::string StableJsonLedger(const jsonlite::Value& v) {
+    switch(v.type){
+        case jsonlite::Type::Null: return "null";
+        case jsonlite::Type::Bool: return v.boolean?"true":"false";
+        case jsonlite::Type::Number: { double n=v.number; if(std::floor(n)==n) return std::to_string((long long)n); char buf[64]; std::snprintf(buf,sizeof(buf),"%.15g",n); return std::string(buf); }
+        case jsonlite::Type::String: return "\""+jsonlite::escape(v.str)+"\"";
+        case jsonlite::Type::Array: { std::string s="["; for(size_t i=0;i<v.array.size();++i){ if(i) s+=","; s+=StableJsonLedger(v.array[i]); } s+="]"; return s; }
+        case jsonlite::Type::Object: { std::string s="{"; bool first=true; for(auto &kv: v.object){ if(!first) s+=","; first=false; s+="\""+jsonlite::escape(kv.first)+"\""+":"+StableJsonLedger(kv.second); } s+="}"; return s; }
+    }
+    return "null";
+}
+static bool IsHexDigestLedger(const std::string& value) {
+    if (value.size() != 64) return false;
+    for (unsigned char ch : value) {
+        if (!((ch >= '0' && ch <= '9') ||
+              (ch >= 'a' && ch <= 'f') ||
+              (ch >= 'A' && ch <= 'F'))) return false;
+    }
+    return true;
 }
 
 bool Decimal(const std::string& value, uint64_t& result, bool nonzero) {
@@ -302,7 +346,35 @@ std::string JsonQuarantineResponse(const QuarantineResult& result) {
             jsonlite::escape(result.quarantinePath) + "\"") +
         (result.sha256Hex.empty() ? "" : ",\"sha256\":\"" +
             jsonlite::escape(result.sha256Hex) + "\"") +
+        (result.sidecarSha256Hex.empty() ? "" : ",\"sidecar_sha256\":\"" +
+            jsonlite::escape(result.sidecarSha256Hex) + "\"") +
         ",\"rolled_back\":" + (result.rolledBack ? "true" : "false") +
+        ",\"win32_error\":" + std::to_string(result.win32Error) + "}";
+}
+
+std::string JsonRestoreQuarantineResponse(
+        const QuarantineRestoreResult& result) {
+    const bool restored = result.status == "restored";
+    const bool dryRunAccepted = result.effectiveMode == "dry_run" &&
+        result.status == "accepted";
+    const bool ok = result.auditWritten && (restored || dryRunAccepted);
+    return std::string("{\"version\":1,\"ok\":") + (ok ? "true" : "false") +
+        ",\"effective_mode\":\"" + jsonlite::escape(result.effectiveMode) +
+        "\",\"status\":\"" + jsonlite::escape(result.status) +
+        "\",\"requestId\":\"" + jsonlite::escape(result.requestId) +
+        "\",\"source_request_id\":\"" +
+        jsonlite::escape(result.sourceRequestId) + "\"" +
+        (result.originalPath.empty() ? "" : ",\"original_path\":\"" +
+            jsonlite::escape(result.originalPath) + "\"") +
+        (result.quarantinePath.empty() ? "" : ",\"quarantine_path\":\"" +
+            jsonlite::escape(result.quarantinePath) + "\"") +
+        (result.sha256Hex.empty() ? "" : ",\"sha256\":\"" +
+            jsonlite::escape(result.sha256Hex) + "\"") +
+        (result.sidecarSha256Hex.empty() ? "" : ",\"sidecar_sha256\":\"" +
+            jsonlite::escape(result.sidecarSha256Hex) + "\"") +
+        ",\"restored\":" + (restored ? "true" : "false") +
+        ",\"partial_restore\":" + (result.partialRestore ? "true" : "false") +
+        ",\"audit_written\":" + (result.auditWritten ? "true" : "false") +
         ",\"win32_error\":" + std::to_string(result.win32Error) + "}";
 }
 
@@ -341,6 +413,17 @@ std::string JsonIsolationStatusResponse(const HostIsolationStatus& status,
     return std::string("{\"version\":1,\"ok\":true,\"status\":\"ready\",") +
         "\"requestId\":\"" + jsonlite::escape(requestId) + "\"," +
         "\"isolated\":" + (status.isolated ? "true" : "false") + fields + "}";
+}
+
+std::string JsonSuspendResponse(const ResponseActionResult& result) {
+    bool ok = result.auditWritten && (result.status == "suspended" ||
+        result.status == "resumed" ||
+        (result.effectiveMode == "dry_run" && result.status == "accepted"));
+    return std::string("{\"version\":1,\"ok\":") + (ok ? "true" : "false") +
+        ",\"effective_mode\":\"" + jsonlite::escape(result.effectiveMode) +
+        "\",\"status\":\"" + jsonlite::escape(result.status) +
+        "\",\"requestId\":\"" + jsonlite::escape(result.requestId) + "\"" +
+        ",\"win32_error\":" + std::to_string(result.win32Error) + "}";
 }
 
 bool LoadResponseCommandKey(const std::string& path,
@@ -571,6 +654,21 @@ bool ParseResponseRequest(const std::string& payload, uint64_t nowFileTime,
             candidate.reason = reason->str;
             candidate.path = path->str;
             candidate.sha256Hex = sha256->str;
+        } else if (action->str == "restore_quarantine") {
+            if (!ExactKeys(root, {"version", "requestId", "timestamp", "action",
+                                  "reason", "sourceRequestId"}, error)) return false;
+            const auto* reason = Required(root, "reason", jsonlite::Type::String, error);
+            const auto* sourceRequestId = Required(root, "sourceRequestId",
+                                                    jsonlite::Type::String, error);
+            if (!reason || !sourceRequestId || !ValidReason(reason->str) ||
+                !ValidRequestId(sourceRequestId->str) ||
+                sourceRequestId->str == candidate.requestId) {
+                if (error.empty()) error = "restore source requestId is invalid";
+                return false;
+            }
+            candidate.kind = ResponseRequest::Kind::RestoreQuarantine;
+            candidate.reason = reason->str;
+            candidate.sourceRequestId = sourceRequestId->str;
         } else if (action->str == "isolate") {
             if (!ExactKeys(root, {"version", "requestId", "timestamp", "action",
                                   "reason", "enable", "managementIp", "allowedPorts"},
@@ -615,6 +713,58 @@ bool ParseResponseRequest(const std::string& payload, uint64_t nowFileTime,
             candidate.reason = reason->str;
             candidate.path = path->str;
             candidate.sha256Hex = sha256->str;
+        } else if (action->str == "suspend") {
+            if (!ExactKeys(root, {"version", "requestId", "timestamp", "action", "reason", "target"}, error)) return false;
+            const auto* reason = Required(root, "reason", jsonlite::Type::String, error);
+            const auto* target = Required(root, "target", jsonlite::Type::Object, error);
+            if (!reason || !target || !ValidReason(reason->str) ||
+                !ExactKeys(*target, {"pid", "createTime100ns"}, error)) {
+                if (error.empty()) error = "reason is invalid";
+                return false;
+            }
+            const auto* pid = Required(*target, "pid", jsonlite::Type::Number, error);
+            const auto* createTime = Required(*target, "createTime100ns", jsonlite::Type::String, error);
+            if (!pid || !createTime || pid->number < 0 || pid->number > UINT32_MAX ||
+                pid->number != static_cast<uint32_t>(pid->number)) {
+                error = "target.pid must be a uint32"; return false;
+            }
+            uint64_t ignored = 0;
+            candidate.pid = static_cast<uint32_t>(pid->number);
+            if (!Decimal(createTime->str, ignored, true)) {
+                error = "target.createTime100ns must be a nonzero decimal uint64 string"; return false;
+            }
+            if (candidate.pid == 0 || candidate.pid == 4 || candidate.pid == currentPid) {
+                error = "target.pid is protected"; return false;
+            }
+            candidate.kind = ResponseRequest::Kind::Suspend;
+            candidate.reason = reason->str;
+            candidate.createTime100ns = createTime->str;
+        } else if (action->str == "resume") {
+            if (!ExactKeys(root, {"version", "requestId", "timestamp", "action", "reason", "target"}, error)) return false;
+            const auto* reason = Required(root, "reason", jsonlite::Type::String, error);
+            const auto* target = Required(root, "target", jsonlite::Type::Object, error);
+            if (!reason || !target || !ValidReason(reason->str) ||
+                !ExactKeys(*target, {"pid", "createTime100ns"}, error)) {
+                if (error.empty()) error = "reason is invalid";
+                return false;
+            }
+            const auto* pid = Required(*target, "pid", jsonlite::Type::Number, error);
+            const auto* createTime = Required(*target, "createTime100ns", jsonlite::Type::String, error);
+            if (!pid || !createTime || pid->number < 0 || pid->number > UINT32_MAX ||
+                pid->number != static_cast<uint32_t>(pid->number)) {
+                error = "target.pid must be a uint32"; return false;
+            }
+            uint64_t ignored = 0;
+            candidate.pid = static_cast<uint32_t>(pid->number);
+            if (!Decimal(createTime->str, ignored, true)) {
+                error = "target.createTime100ns must be a nonzero decimal uint64 string"; return false;
+            }
+            if (candidate.pid == 0 || candidate.pid == 4 || candidate.pid == currentPid) {
+                error = "target.pid is protected"; return false;
+            }
+            candidate.kind = ResponseRequest::Kind::Resume;
+            candidate.reason = reason->str;
+            candidate.createTime100ns = createTime->str;
         } else { error = "unsupported action"; return false; }
         request = std::move(candidate);
         return true;
@@ -623,11 +773,32 @@ bool ParseResponseRequest(const std::string& payload, uint64_t nowFileTime,
     }
 }
 
-ResponseAuditLedger::ResponseAuditLedger() : file_(INVALID_HANDLE_VALUE) {}
+ResponseAuditLedger::ResponseAuditLedger(WriteFn writeFn)
+    : file_(INVALID_HANDLE_VALUE), writeFn_(writeFn) {}
 ResponseAuditLedger::~ResponseAuditLedger() { Close(); }
 
+bool ResponseAuditLedger::AppendLine(const std::string& line) {
+    if (writeFn_) {
+        try {
+            if (writeFn_(file_, line)) return true;
+        } catch (...) {
+        }
+        SetLastError(ERROR_WRITE_FAULT);
+        return false;
+    }
+    DWORD written = 0;
+    if (!WriteFile(file_, line.data(), static_cast<DWORD>(line.size()),
+                   &written, nullptr)) return false;
+    if (written != line.size()) {
+        SetLastError(ERROR_WRITE_FAULT);
+        return false;
+    }
+    return FlushFileBuffers(file_) != FALSE;
+}
+
 bool ResponseAuditLedger::Open(const std::string& path, std::string& error) {
-    Close();
+    std::lock_guard<std::mutex> lock(mutex_);
+    CloseLocked();
     if (path.empty()) { error = "response audit path is empty"; return false; }
     std::wstring wide = Utf8ToWide(path);
     DWORD existing = GetFileAttributesW(wide.c_str());
@@ -643,69 +814,189 @@ bool ResponseAuditLedger::Open(const std::string& path, std::string& error) {
     BY_HANDLE_FILE_INFORMATION info = {};
     if (!GetFileInformationByHandle(file_, &info) ||
         (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
-        error = "response audit must be a regular local file"; Close(); return false;
+        error = "response audit must be a regular local file"; CloseLocked(); return false;
     }
-    if (!ProtectLocalFile(wide, true, error)) { Close(); return false; }
+    if (!ProtectLocalFile(wide, true, error)) { CloseLocked(); return false; }
     LARGE_INTEGER size = {};
-    if (!GetFileSizeEx(file_, &size)) { error = WinError("size response audit"); Close(); return false; }
-    if (size.QuadPart > kReplayReadLimit) {
-        error = "response audit exceeds the safe replay reconstruction limit";
-        Close();
+    if (!GetFileSizeEx(file_, &size)) { error = WinError("size response audit"); CloseLocked(); return false; }
+    if (size.QuadPart < 0) {
+        error = "response audit has an invalid file size";
+        CloseLocked();
         return false;
     }
-    DWORD readSize = static_cast<DWORD>(size.QuadPart);
     LARGE_INTEGER offset = {};
-    offset.QuadPart = size.QuadPart - readSize;
-    if (!SetFilePointerEx(file_, offset, nullptr, FILE_BEGIN)) { error = WinError("seek response audit"); Close(); return false; }
-    std::string contents(readSize, '\0');
-    DWORD read = 0;
-    if (readSize && (!ReadFile(file_, contents.data(), readSize, &read, nullptr) || read != readSize)) {
-        error = WinError("read response audit"); Close(); return false;
-    }
-    std::istringstream lines(contents);
+    if (!SetFilePointerEx(file_, offset, nullptr, FILE_BEGIN)) { error = WinError("seek response audit"); CloseLocked(); return false; }
     std::string line;
-    std::vector<std::string> loaded;
+    std::deque<std::string> replayRecentIds;
+    std::unordered_set<std::string> replayIdSet;
     bool pendingAttempt = false;
-    while (std::getline(lines, line)) {
-        if (line.empty()) continue;
-        try {
-            auto value = jsonlite::parse(line);
-            if (value.type != jsonlite::Type::Object) throw std::runtime_error("object");
-            const auto* type = value.find("record_type");
-            if (!type) {
-                const auto* id = value.find("requestId");
-                if (pendingAttempt || !id || id->type != jsonlite::Type::String ||
-                    !ValidRequestId(id->str)) throw std::runtime_error("legacy");
-                if (std::find(loaded.begin(), loaded.end(), id->str) != loaded.end())
-                    throw std::runtime_error("duplicate");
-                loaded.push_back(id->str);
-            } else if (type->type != jsonlite::Type::String) {
-                throw std::runtime_error("type");
-            } else if (type->str == "attempt") {
-                const auto* id = value.find("requestId");
-                if (pendingAttempt || !id || id->type != jsonlite::Type::String ||
-                    !ValidRequestId(id->str)) throw std::runtime_error("attempt");
-                if (std::find(loaded.begin(), loaded.end(), id->str) != loaded.end())
-                    throw std::runtime_error("duplicate");
-                loaded.push_back(id->str);
-                pendingAttempt = true;
-            } else if (type->str == "outcome") {
-                if (!pendingAttempt || value.find("requestId"))
-                    throw std::runtime_error("outcome");
-                pendingAttempt = false;
-            } else {
-                throw std::runtime_error("type");
+    std::string pendingRequestId;
+    std::string pendingAction;
+    uint64_t expectedChainSeq = 1;
+    std::string expectedChainPrev(64, '0');
+    bool chainedHistory = false;
+    auto rememberRequestId = [&](const std::string& requestId) {
+        if (!replayIdSet.insert(requestId).second) return false;
+        replayRecentIds.push_back(requestId);
+        if (replayRecentIds.size() > kReplayLimit) {
+            replayIdSet.erase(replayRecentIds.front());
+            replayRecentIds.pop_front();
+        }
+        return true;
+    };
+    auto processLine = [&](std::string& record) {
+        if (!record.empty() && record.back() == '\r') record.pop_back();
+        if (record.empty()) throw std::runtime_error("empty record");
+        if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                record.data(), static_cast<int>(record.size()), nullptr, 0) == 0)
+            throw std::runtime_error("invalid UTF-8");
+        auto value = jsonlite::parse(record);
+        if (value.type != jsonlite::Type::Object) throw std::runtime_error("object");
+        const auto* chainSeq = value.find("chain_seq");
+        const auto* chainPrev = value.find("chain_prev");
+        const auto* chainHash = value.find("chain_hash");
+        const bool hasChain = chainSeq || chainPrev || chainHash;
+        if (!hasChain) {
+            if (chainedHistory) throw std::runtime_error("mixed chain history");
+        } else {
+            if (!chainSeq || !chainPrev || !chainHash ||
+                chainSeq->type != jsonlite::Type::Number ||
+                chainPrev->type != jsonlite::Type::String ||
+                chainHash->type != jsonlite::Type::String ||
+                !std::isfinite(chainSeq->number) ||
+                std::floor(chainSeq->number) != chainSeq->number ||
+                chainSeq->number < 1.0 ||
+                chainSeq->number > kMaxSafeChainSequence ||
+                chainPrev->str != expectedChainPrev ||
+                !IsHexDigestLedger(chainPrev->str) ||
+                !IsHexDigestLedger(chainHash->str)) {
+                throw std::runtime_error("chain");
             }
-        } catch (...) {
-            error = "response audit contains malformed ordering or JSONL";
-            Close();
+            const uint64_t sequence = static_cast<uint64_t>(chainSeq->number);
+            if (sequence != expectedChainSeq) throw std::runtime_error("chain order");
+            const std::string chainHashValue = chainHash->str;
+            value.object.erase("chain_seq");
+            value.object.erase("chain_prev");
+            value.object.erase("chain_hash");
+            std::string payloadHash = Sha256HexLedger(StableJsonLedger(value));
+            if (ChainHashForLedger(sequence, expectedChainPrev, payloadHash) != chainHashValue) {
+                /* Releases before outcome.requestId was persisted can be
+                 * replayed safely: the pending attempt supplies the only
+                 * unambiguous identity, and restoring it also lets the
+                 * historical payload hash verify. */
+                const auto* type = value.find("record_type");
+                if (!value.find("requestId") && pendingAttempt &&
+                    type && type->type == jsonlite::Type::String &&
+                    type->str == "outcome" && !pendingRequestId.empty()) {
+                    value.object.emplace("requestId",
+                                          jsonlite::Value::makeString(pendingRequestId));
+                    payloadHash = Sha256HexLedger(StableJsonLedger(value));
+                }
+                if (ChainHashForLedger(sequence, expectedChainPrev, payloadHash) != chainHashValue)
+                    throw std::runtime_error("chain hash");
+            }
+            chainedHistory = true;
+            expectedChainPrev = chainHashValue;
+            if (expectedChainSeq == std::numeric_limits<uint64_t>::max())
+                throw std::runtime_error("chain overflow");
+            ++expectedChainSeq;
+        }
+        const auto* type = value.find("record_type");
+        if (!type) {
+            const auto* id = value.find("requestId");
+            if (pendingAttempt || !id || id->type != jsonlite::Type::String ||
+                !ValidRequestId(id->str)) throw std::runtime_error("legacy");
+            if (!rememberRequestId(id->str)) throw std::runtime_error("duplicate");
+        } else if (type->type != jsonlite::Type::String) {
+            throw std::runtime_error("type");
+        } else if (type->str == "attempt") {
+            const auto* id = value.find("requestId");
+            const auto* action = value.find("action");
+            if (pendingAttempt || !id || id->type != jsonlite::Type::String ||
+                !ValidRequestId(id->str) || !action ||
+                action->type != jsonlite::Type::String || action->str.empty())
+                throw std::runtime_error("attempt");
+            if (!rememberRequestId(id->str)) throw std::runtime_error("duplicate");
+            pendingAttempt = true;
+            pendingRequestId = id->str;
+            pendingAction = action->str;
+        } else if (type->str == "outcome") {
+            const auto* id = value.find("requestId");
+            const auto* action = value.find("action");
+            if (!pendingAttempt || (id && (id->type != jsonlite::Type::String ||
+                id->str != pendingRequestId)) || !action ||
+                action->type != jsonlite::Type::String ||
+                action->str != pendingAction)
+                throw std::runtime_error("outcome");
+            pendingAttempt = false;
+            pendingRequestId.clear();
+            pendingAction.clear();
+        } else {
+            throw std::runtime_error("type");
+        }
+    };
+    /* Preserve read compatibility with pre-chain records as a contiguous
+     * prefix; after the first chained line, all later records are verified. */
+    std::array<char, kReplayReadChunkSize> readBuffer = {};
+    LONGLONG remaining = size.QuadPart;
+    while (remaining > 0) {
+        const DWORD requestSize = static_cast<DWORD>(
+            (std::min<LONGLONG>)(remaining,
+                                  static_cast<LONGLONG>(readBuffer.size())));
+        DWORD read = 0;
+        if (!ReadFile(file_, readBuffer.data(), requestSize, &read, nullptr)) {
+            error = WinError("read response audit");
+            CloseLocked();
             return false;
         }
+        if (read == 0) {
+            error = "response audit changed or ended before its replay snapshot";
+            CloseLocked();
+            return false;
+        }
+        remaining -= read;
+        for (DWORD index = 0; index < read; ++index) {
+            const char ch = readBuffer[index];
+            if (ch == '\n') {
+                try {
+                    processLine(line);
+                } catch (...) {
+                    error = "response audit contains malformed ordering or JSONL";
+                    CloseLocked();
+                    return false;
+                }
+                line.clear();
+            } else {
+                if (line.size() >= kReplayRecordLimit) {
+                    error = "response audit record exceeds the safe replay limit";
+                    CloseLocked();
+                    return false;
+                }
+                line.push_back(ch);
+            }
+        }
     }
-    size_t begin = loaded.size() > kReplayLimit ? loaded.size() - kReplayLimit : 0;
-    ids_.insert(loaded.begin() + begin, loaded.end());
-    recentIds_.insert(recentIds_.end(), loaded.begin() + begin, loaded.end());
+    if (!line.empty()) {
+        error = "response audit ends with an incomplete JSONL record";
+        CloseLocked();
+        return false;
+    }
+    LARGE_INTEGER finalSize = {};
+    if (!GetFileSizeEx(file_, &finalSize) || finalSize.QuadPart != size.QuadPart) {
+        error = "response audit changed while it was being replayed";
+        CloseLocked();
+        return false;
+    }
+    ids_.swap(replayIdSet);
+    recentIds_.swap(replayRecentIds);
     pendingAttempt_ = pendingAttempt;
+    pendingRequestId_ = pendingRequestId;
+    pendingAction_ = pendingAction;
+    if (chainedHistory) {
+        auditChainSeq_ = expectedChainSeq - 1;
+        auditChainPrev_ = expectedChainPrev;
+    }
+    writeFailed_ = false;
     return true;
 }
 
@@ -713,22 +1004,28 @@ bool ResponseAuditLedger::Attempt(const ResponseActionRequest& request,
                                   std::string& error) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (file_ == INVALID_HANDLE_VALUE) { error = "response audit is not open"; return false; }
+    if (writeFailed_) { error = "response audit write previously failed"; return false; }
     if (pendingAttempt_) { error = "prior attempt has no outcome"; return false; }
     if (ids_.find(request.requestId) != ids_.end()) { error = "requestId replay"; return false; }
-    std::string line = "{\"record_type\":\"attempt\",\"timestamp\":\"" +
+    std::string base = "{\"record_type\":\"attempt\",\"timestamp\":\"" +
         jsonlite::escape(request.timestamp) + "\",\"action\":\"terminate\"," +
         "\"effective_mode\":\"real\",\"requestId\":\"" +
         jsonlite::escape(request.requestId) + "\",\"target\":{\"pid\":" +
         std::to_string(request.pid) + ",\"createTime100ns\":\"" +
-        std::to_string(request.createTime100ns) + "\"}}\r\n";
-    DWORD written = 0;
-    if (!WriteFile(file_, line.data(), static_cast<DWORD>(line.size()), &written,
-                   nullptr) || written != line.size() || !FlushFileBuffers(file_)) {
+        std::to_string(request.createTime100ns) + "\"}}";
+    std::string payloadHash; try{ auto pv=jsonlite::parse(base); payloadHash=Sha256HexLedger(StableJsonLedger(pv)); }catch(...){ payloadHash=Sha256HexLedger(base); }
+    uint64_t seq=auditChainSeq_+1; std::string prev=auditChainPrev_; std::string ch=ChainHashForLedger(seq,prev,payloadHash);
+    std::string line = base.substr(0,base.size()-1)+",\"chain_seq\":"+std::to_string(seq)+",\"chain_prev\":\""+prev+"\",\"chain_hash\":\""+ch+"\"}\r\n";
+    if (!AppendLine(line)) {
+        writeFailed_ = true;
         error = WinError("append response attempt"); return false;
     }
     ids_.insert(request.requestId);
     recentIds_.push_back(request.requestId);
     pendingAttempt_ = true;
+    pendingRequestId_ = request.requestId;
+    pendingAction_ = "terminate";
+    auditChainSeq_=seq; auditChainPrev_=ch;
     if (recentIds_.size() > kReplayLimit) {
         ids_.erase(recentIds_.front());
         recentIds_.pop_front();
@@ -739,10 +1036,16 @@ bool ResponseAuditLedger::Attempt(const ResponseActionRequest& request,
 bool ResponseAuditLedger::Outcome(const ResponseActionResult& result,
                                   std::string& error) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (file_ == INVALID_HANDLE_VALUE || !pendingAttempt_) {
+    if (file_ == INVALID_HANDLE_VALUE) { error = "response audit is not open"; return false; }
+    if (writeFailed_) { error = "response audit write previously failed"; return false; }
+    if (!pendingAttempt_) {
         error = "response audit has no pending attempt"; return false;
     }
-    std::string line = "{\"record_type\":\"outcome\",\"action\":\"terminate\"," +
+    if (pendingAction_ != "terminate" || result.requestId != pendingRequestId_) {
+        error = "response audit outcome does not match pending attempt"; return false;
+    }
+    std::string base = std::string("{\"record_type\":\"outcome\",\"action\":\"terminate\",") +
+        "\"requestId\":\"" + jsonlite::escape(pendingRequestId_) + "\"," +
         std::string("\"effective_mode\":\"real\",\"status\":\"") +
         jsonlite::escape(result.status) + "\",\"termination_requested\":" +
         (result.terminationRequested ? "true" : "false") +
@@ -752,13 +1055,88 @@ bool ResponseAuditLedger::Outcome(const ResponseActionResult& result,
             ? ",\"children_terminated\":" + std::to_string(result.childrenTerminated) +
                 ",\"children_skipped\":" + std::to_string(result.childrenSkipped) +
                 ",\"children_failed\":" + std::to_string(result.childrenFailed)
-            : "") + "}\r\n";
-    DWORD written = 0;
-    if (!WriteFile(file_, line.data(), static_cast<DWORD>(line.size()), &written,
-                   nullptr) || written != line.size() || !FlushFileBuffers(file_)) {
+            : "") + "}";
+    std::string payloadHash; try{ auto pv=jsonlite::parse(base); payloadHash=Sha256HexLedger(StableJsonLedger(pv)); }catch(...){ payloadHash=Sha256HexLedger(base); }
+    uint64_t seq=auditChainSeq_+1; std::string prev=auditChainPrev_; std::string ch=ChainHashForLedger(seq,prev,payloadHash);
+    std::string line = base.substr(0,base.size()-1)+",\"chain_seq\":"+std::to_string(seq)+",\"chain_prev\":\""+prev+"\",\"chain_hash\":\""+ch+"\"}\r\n";
+    if (!AppendLine(line)) {
+        writeFailed_ = true;
         error = WinError("append response outcome"); return false;
     }
     pendingAttempt_ = false;
+    pendingRequestId_.clear();
+    pendingAction_.clear();
+    auditChainSeq_=seq; auditChainPrev_=ch;
+    return true;
+}
+
+bool ResponseAuditLedger::AttemptAction(const ResponseActionRequest& request,
+                                        const char* action,
+                                        std::string& error) {
+    std::string act = action ? action : "terminate";
+    if (act == "terminate") return Attempt(request, error);
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (file_ == INVALID_HANDLE_VALUE) { error = "response audit is not open"; return false; }
+    if (writeFailed_) { error = "response audit write previously failed"; return false; }
+    if (pendingAttempt_) { error = "prior attempt has no outcome"; return false; }
+    if (ids_.find(request.requestId) != ids_.end()) { error = "requestId replay"; return false; }
+    std::string base = "{\"record_type\":\"attempt\",\"timestamp\":\"" +
+        jsonlite::escape(request.timestamp) + "\",\"action\":\"" + jsonlite::escape(act) + "\"," +
+        "\"effective_mode\":\"real\",\"requestId\":\"" +
+        jsonlite::escape(request.requestId) + "\",\"target\":{\"pid\":" +
+        std::to_string(request.pid) + ",\"createTime100ns\":\"" +
+        std::to_string(request.createTime100ns) + "\"}}";
+    std::string payloadHash; try{ auto pv=jsonlite::parse(base); payloadHash=Sha256HexLedger(StableJsonLedger(pv)); }catch(...){ payloadHash=Sha256HexLedger(base); }
+    uint64_t seq=auditChainSeq_+1; std::string prev=auditChainPrev_; std::string ch=ChainHashForLedger(seq,prev,payloadHash);
+    std::string line = base.substr(0,base.size()-1)+",\"chain_seq\":"+std::to_string(seq)+",\"chain_prev\":\""+prev+"\",\"chain_hash\":\""+ch+"\"}\r\n";
+    if (!AppendLine(line)) {
+        writeFailed_ = true;
+        error = WinError("append response attempt"); return false;
+    }
+    ids_.insert(request.requestId);
+    recentIds_.push_back(request.requestId);
+    pendingAttempt_ = true;
+    pendingRequestId_ = request.requestId;
+    pendingAction_ = act;
+    auditChainSeq_=seq; auditChainPrev_=ch;
+    if (recentIds_.size() > kReplayLimit) {
+        ids_.erase(recentIds_.front());
+        recentIds_.pop_front();
+    }
+    return true;
+}
+
+bool ResponseAuditLedger::OutcomeAction(const ResponseActionResult& result,
+                                        const char* action,
+                                        std::string& error) {
+    std::string act = action ? action : "terminate";
+    if (act == "terminate") return Outcome(result, error);
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (file_ == INVALID_HANDLE_VALUE) { error = "response audit is not open"; return false; }
+    if (writeFailed_) { error = "response audit write previously failed"; return false; }
+    if (!pendingAttempt_) {
+        error = "response audit has no pending attempt"; return false;
+    }
+    if (pendingAction_ != act || result.requestId != pendingRequestId_) {
+        error = "response audit outcome does not match pending attempt"; return false;
+    }
+    std::string base = std::string("{\"record_type\":\"outcome\",\"action\":\"") +
+        jsonlite::escape(act) + "\"," +
+        "\"requestId\":\"" + jsonlite::escape(pendingRequestId_) + "\"," +
+        std::string("\"effective_mode\":\"real\",\"status\":\"") +
+        jsonlite::escape(result.status) + "\",\"win32_error\":" +
+        std::to_string(result.win32Error) + "}";
+    std::string payloadHash; try{ auto pv=jsonlite::parse(base); payloadHash=Sha256HexLedger(StableJsonLedger(pv)); }catch(...){ payloadHash=Sha256HexLedger(base); }
+    uint64_t seq=auditChainSeq_+1; std::string prev=auditChainPrev_; std::string ch=ChainHashForLedger(seq,prev,payloadHash);
+    std::string line = base.substr(0,base.size()-1)+",\"chain_seq\":"+std::to_string(seq)+",\"chain_prev\":\""+prev+"\",\"chain_hash\":\""+ch+"\"}\r\n";
+    if (!AppendLine(line)) {
+        writeFailed_ = true;
+        error = WinError("append response outcome"); return false;
+    }
+    pendingAttempt_ = false;
+    pendingRequestId_.clear();
+    pendingAction_.clear();
+    auditChainSeq_=seq; auditChainPrev_=ch;
     return true;
 }
 
@@ -766,47 +1144,185 @@ bool ResponseAuditLedger::AttemptQuarantine(const QuarantineRequest& request,
         const std::string& sha256, std::string& error) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (file_ == INVALID_HANDLE_VALUE) { error = "response audit is not open"; return false; }
+    if (writeFailed_) { error = "response audit write previously failed"; return false; }
     if (pendingAttempt_) { error = "prior attempt has no outcome"; return false; }
     if (ids_.find(request.requestId) != ids_.end()) { error = "requestId replay"; return false; }
-    std::string line = "{\"record_type\":\"attempt\",\"timestamp\":\"" +
+    std::string base = "{\"record_type\":\"attempt\",\"timestamp\":\"" +
         jsonlite::escape(request.timestamp) + "\",\"action\":\"quarantine\"," +
         "\"effective_mode\":\"real\",\"requestId\":\"" +
         jsonlite::escape(request.requestId) + "\",\"target\":{\"path\":\"" +
         jsonlite::escape(request.path) + "\",\"sha256\":\"" +
-        jsonlite::escape(sha256) + "\"}}\r\n";
-    DWORD written = 0;
-    if (!WriteFile(file_, line.data(), static_cast<DWORD>(line.size()), &written,
-                   nullptr) || written != line.size() || !FlushFileBuffers(file_)) {
+        jsonlite::escape(sha256) + "\"}}";
+    std::string payloadHash; try{ auto pv=jsonlite::parse(base); payloadHash=Sha256HexLedger(StableJsonLedger(pv)); }catch(...){ payloadHash=Sha256HexLedger(base); }
+    uint64_t seq=auditChainSeq_+1; std::string prev=auditChainPrev_; std::string ch=ChainHashForLedger(seq,prev,payloadHash);
+    std::string line = base.substr(0,base.size()-1)+",\"chain_seq\":"+std::to_string(seq)+",\"chain_prev\":\""+prev+"\",\"chain_hash\":\""+ch+"\"}\r\n";
+    if (!AppendLine(line)) {
+        writeFailed_ = true;
         error = WinError("append quarantine attempt"); return false;
     }
     ids_.insert(request.requestId);
     recentIds_.push_back(request.requestId);
     pendingAttempt_ = true;
+    pendingRequestId_ = request.requestId;
+    pendingAction_ = "quarantine";
+    auditChainSeq_=seq; auditChainPrev_=ch;
     if (recentIds_.size() > kReplayLimit) {
         ids_.erase(recentIds_.front()); recentIds_.pop_front();
     }
     return true;
 }
 
-bool ResponseAuditLedger::OutcomeQuarantine(const QuarantineRequest&,
+bool ResponseAuditLedger::OutcomeQuarantine(const QuarantineRequest& request,
         const QuarantineResult& result, std::string& error) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (file_ == INVALID_HANDLE_VALUE || !pendingAttempt_) {
+    if (file_ == INVALID_HANDLE_VALUE) { error = "response audit is not open"; return false; }
+    if (writeFailed_) { error = "response audit write previously failed"; return false; }
+    if (!pendingAttempt_) {
         error = "response audit has no pending attempt"; return false;
     }
-    std::string line = "{\"record_type\":\"outcome\",\"action\":\"quarantine\"," +
+    if (pendingAction_ != "quarantine" || request.requestId != pendingRequestId_ ||
+        result.requestId != pendingRequestId_) {
+        error = "response audit outcome does not match pending attempt"; return false;
+    }
+    std::string base = std::string("{\"record_type\":\"outcome\",\"action\":\"quarantine\",") +
+        "\"requestId\":\"" + jsonlite::escape(pendingRequestId_) + "\"," +
         std::string("\"effective_mode\":\"real\",\"status\":\"") +
         jsonlite::escape(result.status) + "\",\"quarantine_path\":\"" +
         jsonlite::escape(result.quarantinePath) + "\",\"sha256\":\"" +
-        jsonlite::escape(result.sha256Hex) + "\",\"rolled_back\":" +
+        jsonlite::escape(result.sha256Hex) + "\",\"sidecar_sha256\":\"" +
+        jsonlite::escape(result.sidecarSha256Hex) + "\",\"rolled_back\":" +
         (result.rolledBack ? "true" : "false") + ",\"win32_error\":" +
-        std::to_string(result.win32Error) + "}\r\n";
-    DWORD written = 0;
-    if (!WriteFile(file_, line.data(), static_cast<DWORD>(line.size()), &written,
-                   nullptr) || written != line.size() || !FlushFileBuffers(file_)) {
+        std::to_string(result.win32Error) + "}";
+    std::string payloadHash; try{ auto pv=jsonlite::parse(base); payloadHash=Sha256HexLedger(StableJsonLedger(pv)); }catch(...){ payloadHash=Sha256HexLedger(base); }
+    uint64_t seq=auditChainSeq_+1; std::string prev=auditChainPrev_; std::string ch=ChainHashForLedger(seq,prev,payloadHash);
+    std::string line = base.substr(0,base.size()-1)+",\"chain_seq\":"+std::to_string(seq)+",\"chain_prev\":\""+prev+"\",\"chain_hash\":\""+ch+"\"}\r\n";
+    if (!AppendLine(line)) {
+        writeFailed_ = true;
         error = WinError("append quarantine outcome"); return false;
     }
     pendingAttempt_ = false;
+    pendingRequestId_.clear();
+    pendingAction_.clear();
+    auditChainSeq_=seq; auditChainPrev_=ch;
+    return true;
+}
+
+bool ResponseAuditLedger::AttemptRestore(const QuarantineRestoreRequest& request,
+        const std::string& originalPath, const std::string& quarantinePath,
+        const std::string& sha256, const std::string& sidecarSha256,
+        std::string& error) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (file_ == INVALID_HANDLE_VALUE) {
+        error = "response audit is not open"; return false;
+    }
+    if (writeFailed_) {
+        error = "response audit write previously failed"; return false;
+    }
+    if (pendingAttempt_) {
+        error = "prior attempt has no outcome"; return false;
+    }
+    if (ids_.find(request.requestId) != ids_.end()) {
+        error = "requestId replay"; return false;
+    }
+    std::string base = "{\"record_type\":\"attempt\",\"timestamp\":\"" +
+        jsonlite::escape(request.timestamp) + "\",\"action\":\"restore_quarantine\"," +
+        "\"effective_mode\":\"real\",\"requestId\":\"" +
+        jsonlite::escape(request.requestId) + "\",\"target\":{\"source_request_id\":\"" +
+        jsonlite::escape(request.sourceRequestId) + "\",\"original_path\":\"" +
+        jsonlite::escape(originalPath) + "\",\"quarantine_path\":\"" +
+        jsonlite::escape(quarantinePath) + "\",\"sha256\":\"" +
+        jsonlite::escape(sha256) + "\",\"sidecar_sha256\":\"" +
+        jsonlite::escape(sidecarSha256) + "\"}}";
+    std::string payloadHash;
+    try {
+        auto value = jsonlite::parse(base);
+        payloadHash = Sha256HexLedger(StableJsonLedger(value));
+    } catch (...) {
+        payloadHash = Sha256HexLedger(base);
+    }
+    const uint64_t sequence = auditChainSeq_ + 1;
+    const std::string previous = auditChainPrev_;
+    const std::string chainHash =
+        ChainHashForLedger(sequence, previous, payloadHash);
+    const std::string line = base.substr(0, base.size() - 1) +
+        ",\"chain_seq\":" + std::to_string(sequence) +
+        ",\"chain_prev\":\"" + previous + "\",\"chain_hash\":\"" +
+        chainHash + "\"}\r\n";
+    if (!AppendLine(line)) {
+        writeFailed_ = true;
+        error = WinError("append quarantine restore attempt");
+        return false;
+    }
+    ids_.insert(request.requestId);
+    recentIds_.push_back(request.requestId);
+    pendingAttempt_ = true;
+    pendingRequestId_ = request.requestId;
+    pendingAction_ = "restore_quarantine";
+    auditChainSeq_ = sequence;
+    auditChainPrev_ = chainHash;
+    if (recentIds_.size() > kReplayLimit) {
+        ids_.erase(recentIds_.front());
+        recentIds_.pop_front();
+    }
+    return true;
+}
+
+bool ResponseAuditLedger::OutcomeRestore(const QuarantineRestoreRequest& request,
+        const QuarantineRestoreResult& result, std::string& error) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (file_ == INVALID_HANDLE_VALUE) {
+        error = "response audit is not open"; return false;
+    }
+    if (writeFailed_) {
+        error = "response audit write previously failed"; return false;
+    }
+    if (!pendingAttempt_ || pendingAction_ != "restore_quarantine" ||
+        request.requestId != pendingRequestId_ ||
+        result.requestId != pendingRequestId_ ||
+        result.sourceRequestId != request.sourceRequestId) {
+        error = "response audit outcome does not match pending restore";
+        return false;
+    }
+    std::string base = "{\"record_type\":\"outcome\",\"action\":\"restore_quarantine\"," +
+        std::string("\"requestId\":\"") +
+        jsonlite::escape(pendingRequestId_) + "\",\"source_request_id\":\"" +
+        jsonlite::escape(result.sourceRequestId) + "\",\"effective_mode\":\"real\"," +
+        "\"status\":\"" + jsonlite::escape(result.status) +
+        "\",\"restored\":" +
+        (result.status == "restored" ? "true" : "false") +
+        ",\"partial_restore\":" +
+        (result.partialRestore ? "true" : "false") +
+        ",\"original_path\":\"" + jsonlite::escape(result.originalPath) +
+        "\",\"quarantine_path\":\"" +
+        jsonlite::escape(result.quarantinePath) + "\",\"sha256\":\"" +
+        jsonlite::escape(result.sha256Hex) + "\",\"sidecar_sha256\":\"" +
+        jsonlite::escape(result.sidecarSha256Hex) + "\",\"win32_error\":" +
+        std::to_string(result.win32Error) + "}";
+    std::string payloadHash;
+    try {
+        auto value = jsonlite::parse(base);
+        payloadHash = Sha256HexLedger(StableJsonLedger(value));
+    } catch (...) {
+        payloadHash = Sha256HexLedger(base);
+    }
+    const uint64_t sequence = auditChainSeq_ + 1;
+    const std::string previous = auditChainPrev_;
+    const std::string chainHash =
+        ChainHashForLedger(sequence, previous, payloadHash);
+    const std::string line = base.substr(0, base.size() - 1) +
+        ",\"chain_seq\":" + std::to_string(sequence) +
+        ",\"chain_prev\":\"" + previous + "\",\"chain_hash\":\"" +
+        chainHash + "\"}\r\n";
+    if (!AppendLine(line)) {
+        writeFailed_ = true;
+        error = WinError("append quarantine restore outcome");
+        return false;
+    }
+    pendingAttempt_ = false;
+    pendingRequestId_.clear();
+    pendingAction_.clear();
+    auditChainSeq_ = sequence;
+    auditChainPrev_ = chainHash;
     return true;
 }
 
@@ -814,23 +1330,29 @@ bool ResponseAuditLedger::AttemptIsolation(const ResponseRequest& request,
         std::string& error) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (file_ == INVALID_HANDLE_VALUE) { error = "response audit is not open"; return false; }
+    if (writeFailed_) { error = "response audit write previously failed"; return false; }
     if (pendingAttempt_) { error = "prior attempt has no outcome"; return false; }
     if (ids_.find(request.requestId) != ids_.end()) { error = "requestId replay"; return false; }
-    std::string line = "{\"record_type\":\"attempt\",\"timestamp\":\"" +
+    std::string base = "{\"record_type\":\"attempt\",\"timestamp\":\"" +
         jsonlite::escape(request.timestamp) + "\",\"action\":\"isolate\"," +
         "\"effective_mode\":\"real\",\"requestId\":\"" +
         jsonlite::escape(request.requestId) + "\",\"enable\":" +
         (request.isolateEnable ? "true" : "false") +
         ",\"managementIp\":\"" + jsonlite::escape(request.managementIp) +
-        "\",\"allowedPorts\":\"" + jsonlite::escape(request.allowedPorts) + "\"}\r\n";
-    DWORD written = 0;
-    if (!WriteFile(file_, line.data(), static_cast<DWORD>(line.size()), &written,
-                   nullptr) || written != line.size() || !FlushFileBuffers(file_)) {
+        "\",\"allowedPorts\":\"" + jsonlite::escape(request.allowedPorts) + "\"}";
+    std::string payloadHash; try{ auto pv=jsonlite::parse(base); payloadHash=Sha256HexLedger(StableJsonLedger(pv)); }catch(...){ payloadHash=Sha256HexLedger(base); }
+    uint64_t seq=auditChainSeq_+1; std::string prev=auditChainPrev_; std::string ch=ChainHashForLedger(seq,prev,payloadHash);
+    std::string line = base.substr(0,base.size()-1)+",\"chain_seq\":"+std::to_string(seq)+",\"chain_prev\":\""+prev+"\",\"chain_hash\":\""+ch+"\"}\r\n";
+    if (!AppendLine(line)) {
+        writeFailed_ = true;
         error = WinError("append isolation attempt"); return false;
     }
     ids_.insert(request.requestId);
     recentIds_.push_back(request.requestId);
     pendingAttempt_ = true;
+    pendingRequestId_ = request.requestId;
+    pendingAction_ = "isolate";
+    auditChainSeq_=seq; auditChainPrev_=ch;
     if (recentIds_.size() > kReplayLimit) {
         ids_.erase(recentIds_.front()); recentIds_.pop_front();
     }
@@ -840,23 +1362,34 @@ bool ResponseAuditLedger::AttemptIsolation(const ResponseRequest& request,
 bool ResponseAuditLedger::OutcomeIsolation(const ResponseRequest& request,
         const ResponseIsolationResult& result, std::string& error) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (file_ == INVALID_HANDLE_VALUE || !pendingAttempt_) {
+    if (file_ == INVALID_HANDLE_VALUE) { error = "response audit is not open"; return false; }
+    if (writeFailed_) { error = "response audit write previously failed"; return false; }
+    if (!pendingAttempt_) {
         error = "response audit has no pending attempt"; return false;
     }
-    std::string line = "{\"record_type\":\"outcome\",\"action\":\"isolate\"," +
+    if (pendingAction_ != "isolate" || request.requestId != pendingRequestId_ ||
+        (!result.requestId.empty() && result.requestId != pendingRequestId_)) {
+        error = "response audit outcome does not match pending attempt"; return false;
+    }
+    std::string base = "{\"record_type\":\"outcome\",\"action\":\"isolate\"," +
         std::string("\"effective_mode\":\"real\",\"requestId\":\"") +
-        jsonlite::escape(request.requestId) + "\",\"enable\":" +
+        jsonlite::escape(pendingRequestId_) + "\",\"enable\":" +
         (request.isolateEnable ? "true" : "false") + ",\"status\":\"" +
         jsonlite::escape(result.status) + "\",\"success\":" +
         (result.success ? "true" : "false") +
         (result.error.empty() ? "" : ",\"error\":\"" +
-            jsonlite::escape(result.error) + "\"") + "}\r\n";
-    DWORD written = 0;
-    if (!WriteFile(file_, line.data(), static_cast<DWORD>(line.size()), &written,
-                   nullptr) || written != line.size() || !FlushFileBuffers(file_)) {
+            jsonlite::escape(result.error) + "\"") + "}";
+    std::string payloadHash; try{ auto pv=jsonlite::parse(base); payloadHash=Sha256HexLedger(StableJsonLedger(pv)); }catch(...){ payloadHash=Sha256HexLedger(base); }
+    uint64_t seq=auditChainSeq_+1; std::string prev=auditChainPrev_; std::string ch=ChainHashForLedger(seq,prev,payloadHash);
+    std::string line = base.substr(0,base.size()-1)+",\"chain_seq\":"+std::to_string(seq)+",\"chain_prev\":\""+prev+"\",\"chain_hash\":\""+ch+"\"}\r\n";
+    if (!AppendLine(line)) {
+        writeFailed_ = true;
         error = WinError("append isolation outcome"); return false;
     }
     pendingAttempt_ = false;
+    pendingRequestId_.clear();
+    pendingAction_.clear();
+    auditChainSeq_=seq; auditChainPrev_=ch;
     return true;
 }
 
@@ -864,22 +1397,28 @@ bool ResponseAuditLedger::AttemptDeleteFile(const DeleteFileRequest& request,
         std::string& error) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (file_ == INVALID_HANDLE_VALUE) { error = "response audit is not open"; return false; }
+    if (writeFailed_) { error = "response audit write previously failed"; return false; }
     if (pendingAttempt_) { error = "prior attempt has no outcome"; return false; }
     if (ids_.find(request.requestId) != ids_.end()) { error = "requestId replay"; return false; }
-    std::string line = "{\"record_type\":\"attempt\",\"timestamp\":\"" +
+    std::string base = "{\"record_type\":\"attempt\",\"timestamp\":\"" +
         jsonlite::escape(request.timestamp) + "\",\"action\":\"delete_file\"," +
         "\"effective_mode\":\"real\",\"requestId\":\"" +
         jsonlite::escape(request.requestId) + "\",\"target\":{\"path\":\"" +
         jsonlite::escape(request.path) + "\",\"sha256\":\"" +
-        jsonlite::escape(request.sha256Hex) + "\"}}\r\n";
-    DWORD written = 0;
-    if (!WriteFile(file_, line.data(), static_cast<DWORD>(line.size()), &written,
-                   nullptr) || written != line.size() || !FlushFileBuffers(file_)) {
+        jsonlite::escape(request.sha256Hex) + "\"}}";
+    std::string payloadHash; try{ auto pv=jsonlite::parse(base); payloadHash=Sha256HexLedger(StableJsonLedger(pv)); }catch(...){ payloadHash=Sha256HexLedger(base); }
+    uint64_t seq=auditChainSeq_+1; std::string prev=auditChainPrev_; std::string ch=ChainHashForLedger(seq,prev,payloadHash);
+    std::string line = base.substr(0,base.size()-1)+",\"chain_seq\":"+std::to_string(seq)+",\"chain_prev\":\""+prev+"\",\"chain_hash\":\""+ch+"\"}\r\n";
+    if (!AppendLine(line)) {
+        writeFailed_ = true;
         error = WinError("append delete_file attempt"); return false;
     }
     ids_.insert(request.requestId);
     recentIds_.push_back(request.requestId);
     pendingAttempt_ = true;
+    pendingRequestId_ = request.requestId;
+    pendingAction_ = "delete_file";
+    auditChainSeq_=seq; auditChainPrev_=ch;
     if (recentIds_.size() > kReplayLimit) {
         ids_.erase(recentIds_.front()); recentIds_.pop_front();
     }
@@ -889,21 +1428,32 @@ bool ResponseAuditLedger::AttemptDeleteFile(const DeleteFileRequest& request,
 bool ResponseAuditLedger::OutcomeDeleteFile(const DeleteFileResult& result,
         std::string& error) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (file_ == INVALID_HANDLE_VALUE || !pendingAttempt_) {
+    if (file_ == INVALID_HANDLE_VALUE) { error = "response audit is not open"; return false; }
+    if (writeFailed_) { error = "response audit write previously failed"; return false; }
+    if (!pendingAttempt_) {
         error = "response audit has no pending attempt"; return false;
     }
-    std::string line = "{\"record_type\":\"outcome\",\"action\":\"delete_file\"," +
+    if (pendingAction_ != "delete_file" || result.requestId != pendingRequestId_) {
+        error = "response audit outcome does not match pending attempt"; return false;
+    }
+    std::string base = std::string("{\"record_type\":\"outcome\",\"action\":\"delete_file\",") +
+        "\"requestId\":\"" + jsonlite::escape(pendingRequestId_) + "\"," +
         std::string("\"effective_mode\":\"real\",\"status\":\"") +
         jsonlite::escape(result.status) + "\",\"path\":\"" +
         jsonlite::escape(result.path) + "\",\"deleted\":" +
         (result.deleted ? "true" : "false") + ",\"win32_error\":" +
-        std::to_string(result.win32Error) + "}\r\n";
-    DWORD written = 0;
-    if (!WriteFile(file_, line.data(), static_cast<DWORD>(line.size()), &written,
-                   nullptr) || written != line.size() || !FlushFileBuffers(file_)) {
+        std::to_string(result.win32Error) + "}";
+    std::string payloadHash; try{ auto pv=jsonlite::parse(base); payloadHash=Sha256HexLedger(StableJsonLedger(pv)); }catch(...){ payloadHash=Sha256HexLedger(base); }
+    uint64_t seq=auditChainSeq_+1; std::string prev=auditChainPrev_; std::string ch=ChainHashForLedger(seq,prev,payloadHash);
+    std::string line = base.substr(0,base.size()-1)+",\"chain_seq\":"+std::to_string(seq)+",\"chain_prev\":\""+prev+"\",\"chain_hash\":\""+ch+"\"}\r\n";
+    if (!AppendLine(line)) {
+        writeFailed_ = true;
         error = WinError("append delete_file outcome"); return false;
     }
     pendingAttempt_ = false;
+    pendingRequestId_.clear();
+    pendingAction_.clear();
+    auditChainSeq_=seq; auditChainPrev_=ch;
     return true;
 }
 
@@ -912,25 +1462,32 @@ bool ResponseAuditLedger::AcceptDryRun(const ResponseRequest& request,
                                        std::string& error) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (file_ == INVALID_HANDLE_VALUE) { error = "response audit is not open"; return false; }
+    if (writeFailed_) { error = "response audit write previously failed"; return false; }
     if (pendingAttempt_) { error = "prior attempt has no outcome"; return false; }
     if (ids_.find(request.requestId) != ids_.end()) { error = "requestId replay"; return false; }
-    std::string target = action == "quarantine"
+    std::string target = action == "restore_quarantine"
+        ? "{\"source_request_id\":\"" +
+            jsonlite::escape(request.sourceRequestId) + "\"}"
+        : (action == "quarantine" || action == "delete_file")
         ? "{\"path\":\"" + jsonlite::escape(request.path) +
             "\",\"sha256\":\"" + jsonlite::escape(request.sha256Hex) + "\"}"
         : "{\"pid\":" + std::to_string(request.pid) +
             ",\"createTime100ns\":\"" + jsonlite::escape(request.createTime100ns) + "\"}";
-    std::string line = "{\"timestamp\":\"" + jsonlite::escape(request.timestamp) +
+    std::string base = "{\"timestamp\":\"" + jsonlite::escape(request.timestamp) +
         "\",\"action\":\"" + jsonlite::escape(action) +
         "\",\"effective_mode\":\"dry_run\","
         "\"status\":\"accepted\",\"requestId\":\"" +
-        jsonlite::escape(request.requestId) + "\",\"target\":" + target + "}\r\n";
-    DWORD written = 0;
-    if (!WriteFile(file_, line.data(), static_cast<DWORD>(line.size()), &written,
-                   nullptr) || written != line.size() || !FlushFileBuffers(file_)) {
+        jsonlite::escape(request.requestId) + "\",\"target\":" + target + "}";
+    std::string payloadHash; try{ auto pv=jsonlite::parse(base); payloadHash=Sha256HexLedger(StableJsonLedger(pv)); }catch(...){ payloadHash=Sha256HexLedger(base); }
+    uint64_t seq=auditChainSeq_+1; std::string prev=auditChainPrev_; std::string ch=ChainHashForLedger(seq,prev,payloadHash);
+    std::string line = base.substr(0,base.size()-1)+",\"chain_seq\":"+std::to_string(seq)+",\"chain_prev\":\""+prev+"\",\"chain_hash\":\""+ch+"\"}\r\n";
+    if (!AppendLine(line)) {
+        writeFailed_ = true;
         error = WinError("append response audit"); return false;
     }
     ids_.insert(request.requestId);
     recentIds_.push_back(request.requestId);
+    auditChainSeq_=seq; auditChainPrev_=ch;
     if (recentIds_.size() > kReplayLimit) {
         ids_.erase(recentIds_.front());
         recentIds_.pop_front();
@@ -943,13 +1500,29 @@ bool ResponseAuditLedger::Contains(const std::string& requestId) const {
     return ids_.find(requestId) != ids_.end();
 }
 
+ResponseAuditState ResponseAuditLedger::State() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ResponseAuditState state;
+    state.available = file_ != INVALID_HANDLE_VALUE && !writeFailed_;
+    state.pending = pendingAttempt_;
+    state.writable = state.available && !state.pending;
+    return state;
+}
+
 void ResponseAuditLedger::Close() {
     std::lock_guard<std::mutex> lock(mutex_);
+    CloseLocked();
+}
+
+void ResponseAuditLedger::CloseLocked() {
     if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
     file_ = INVALID_HANDLE_VALUE;
     ids_.clear();
     recentIds_.clear();
     pendingAttempt_ = false;
+    pendingRequestId_.clear();
+    pendingAction_.clear();
+    auditChainSeq_=0; auditChainPrev_=std::string(64,'0');
 }
 
 struct ResponseServer::Impl {
@@ -968,6 +1541,8 @@ struct ResponseServer::Impl {
     bool realTermination = false;
     bool realQuarantine = false;
     bool realDeleteFile = false;
+    bool realSuspend = false;
+    bool realResume = false;
     ResponseFileIdentity selfIdentity;
     std::wstring selfBase;
     IsolationHandler isolationHandler;
@@ -1016,11 +1591,26 @@ struct ResponseServer::Impl {
             response += realTermination ? "real" : "dry_run";
             response += "\",\"quarantine\":\"";
             response += realQuarantine ? "real" : "dry_run";
+            response += "\",\"quarantine_restore\":\"";
+            response += realQuarantine ? "real" : "dry_run";
+            response += "\",\"delete_file\":\"";
+            response += realDeleteFile ? "real" : "dry_run";
+            response += "\",\"suspend\":\"";
+            response += realSuspend ? "real" : "dry_run";
+            response += "\",\"resume\":\"";
+            response += realResume ? "real" : "dry_run";
             response += "\",\"host_isolation\":\"";
             response += readyIsolationHandler ? "real" : "unavailable";
             response += "\",\"isolation_status\":\"";
             response += readyStatusHandler ? "real" : "unavailable";
-            response += "\"}}";
+            const ResponseAuditState audit = ledger.State();
+            response += "\"},\"audit\":{\"available\":";
+            response += audit.available ? "true" : "false";
+            response += ",\"pending\":";
+            response += audit.pending ? "true" : "false";
+            response += ",\"writable\":";
+            response += audit.writable ? "true" : "false";
+            response += "}}";
             Send(pipe, response); return;
         }
         if (request.kind == ResponseRequest::Kind::Quarantine) {
@@ -1050,6 +1640,47 @@ struct ResponseServer::Impl {
                 result = quarantineExecutor->Execute(action);
             }
             Send(pipe, JsonQuarantineResponse(result));
+            return;
+        }
+        if (request.kind == ResponseRequest::Kind::RestoreQuarantine) {
+            if (!realQuarantine) {
+                if (!ledger.AcceptDryRun(request, "restore_quarantine", error)) {
+                    QuarantineRestoreResult result;
+                    result.effectiveMode = "dry_run";
+                    result.requestId = request.requestId;
+                    result.sourceRequestId = request.sourceRequestId;
+                    result.status = error == "requestId replay" ? "replay" :
+                        "audit_failed";
+                    result.win32Error = ERROR_WRITE_FAULT;
+                    Send(pipe, JsonRestoreQuarantineResponse(result));
+                    return;
+                }
+                QuarantineRestoreResult result;
+                result.effectiveMode = "dry_run";
+                result.requestId = request.requestId;
+                result.sourceRequestId = request.sourceRequestId;
+                result.status = "accepted";
+                result.auditWritten = true;
+                Send(pipe, JsonRestoreQuarantineResponse(result));
+                return;
+            }
+            if (!quarantineExecutor) {
+                QuarantineRestoreResult result;
+                result.requestId = request.requestId;
+                result.sourceRequestId = request.sourceRequestId;
+                result.status = "unavailable";
+                result.win32Error = ERROR_NOT_READY;
+                Send(pipe, JsonRestoreQuarantineResponse(result));
+                return;
+            }
+            QuarantineRestoreRequest action{request.requestId,
+                request.timestamp, request.reason, request.sourceRequestId};
+            QuarantineRestoreResult result;
+            {
+                std::lock_guard<std::mutex> lock(executeMutex);
+                result = quarantineExecutor->Restore(action);
+            }
+            Send(pipe, JsonRestoreQuarantineResponse(result));
             return;
         }
         if (request.kind == ResponseRequest::Kind::IsolationStatus) {
@@ -1101,6 +1732,72 @@ struct ResponseServer::Impl {
                 }
             }
             Send(pipe, JsonIsolationResponse(result));
+            return;
+        }
+        if (request.kind == ResponseRequest::Kind::Suspend) {
+            if (!realSuspend) {
+                if (!ledger.AcceptDryRun(request, "suspend", error)) {
+                    ResponseActionResult result;
+                    result.effectiveMode = "dry_run";
+                    result.requestId = request.requestId;
+                    result.status = error == "requestId replay" ? "replay" : "audit_failed";
+                    result.win32Error = ERROR_WRITE_FAULT;
+                    Send(pipe, JsonSuspendResponse(result));
+                    return;
+                }
+                ResponseActionResult result;
+                result.effectiveMode = "dry_run";
+                result.status = "accepted";
+                result.requestId = request.requestId;
+                result.auditWritten = true;
+                Send(pipe, JsonSuspendResponse(result));
+                return;
+            }
+            uint64_t createTime = 0;
+            if (!Decimal(request.createTime100ns, createTime, true)) {
+                ResponseActionResult r; r.requestId=request.requestId; r.status="rejected"; r.effectiveMode="real"; r.win32Error=ERROR_INVALID_PARAMETER;
+                Send(pipe, JsonSuspendResponse(r)); return;
+            }
+            ResponseActionRequest action{request.requestId, request.timestamp, request.reason, request.pid, createTime};
+            ResponseActionResult result;
+            {
+                std::lock_guard<std::mutex> lock(executeMutex);
+                result = executor->ExecuteSuspend(action);
+            }
+            Send(pipe, JsonSuspendResponse(result));
+            return;
+        }
+        if (request.kind == ResponseRequest::Kind::Resume) {
+            if (!realResume) {
+                if (!ledger.AcceptDryRun(request, "resume", error)) {
+                    ResponseActionResult result;
+                    result.effectiveMode = "dry_run";
+                    result.requestId = request.requestId;
+                    result.status = error == "requestId replay" ? "replay" : "audit_failed";
+                    result.win32Error = ERROR_WRITE_FAULT;
+                    Send(pipe, JsonSuspendResponse(result));
+                    return;
+                }
+                ResponseActionResult result;
+                result.effectiveMode = "dry_run";
+                result.status = "accepted";
+                result.requestId = request.requestId;
+                result.auditWritten = true;
+                Send(pipe, JsonSuspendResponse(result));
+                return;
+            }
+            uint64_t createTime = 0;
+            if (!Decimal(request.createTime100ns, createTime, true)) {
+                ResponseActionResult r; r.requestId=request.requestId; r.status="rejected"; r.effectiveMode="real"; r.win32Error=ERROR_INVALID_PARAMETER;
+                Send(pipe, JsonSuspendResponse(r)); return;
+            }
+            ResponseActionRequest action{request.requestId, request.timestamp, request.reason, request.pid, createTime};
+            ResponseActionResult result;
+            {
+                std::lock_guard<std::mutex> lock(executeMutex);
+                result = executor->ExecuteResume(action);
+            }
+            Send(pipe, JsonSuspendResponse(result));
             return;
         }
         if (request.kind == ResponseRequest::Kind::DeleteFile) {
@@ -1217,6 +1914,22 @@ bool ResponseServer::ExecuteDeleteFile(const DeleteFileRequest& request,
     return true;
 }
 
+bool ResponseServer::ExecuteSuspend(const ResponseActionRequest& request,
+                                    ResponseActionResult& result) {
+    std::lock_guard<std::mutex> lock(impl_->executeMutex);
+    if (!impl_->executor || !impl_->realSuspend) return false;
+    result = impl_->executor->ExecuteSuspend(request);
+    return true;
+}
+
+bool ResponseServer::ExecuteResume(const ResponseActionRequest& request,
+                                   ResponseActionResult& result) {
+    std::lock_guard<std::mutex> lock(impl_->executeMutex);
+    if (!impl_->executor || !impl_->realResume) return false;
+    result = impl_->executor->ExecuteResume(request);
+    return true;
+}
+
 void ResponseServer::SetIsolationHandler(IsolationHandler handler) {
     std::lock_guard<std::mutex> lock(impl_->executeMutex);
     impl_->isolationHandler = std::move(handler);
@@ -1235,14 +1948,16 @@ bool ResponseServer::Start(const std::string& pipeName,
                            const std::string& quarantineDir,
                            uint64_t quarantineMaxFileBytes,
                            uint32_t maxTreeSize,
-                           bool enableDeleteFile) {
+                           bool enableDeleteFile,
+                           bool enableProcessSuspend,
+                           bool enableProcessResume) {
     Stop();
     if (pipeName.rfind(R"(\\.\pipe\)", 0) != 0 || pipeName.size() > 240) {
         error = "response pipe name must be a bounded local pipe path"; return false;
     }
     if (!LoadResponseCommandKey(keyFile, impl_->key, error) ||
         !impl_->ledger.Open(auditPath, error)) return false;
-    if (enableProcessTermination || enableDeleteFile) {
+    if (enableProcessTermination || enableDeleteFile || enableProcessSuspend || enableProcessResume) {
         std::wstring selfPath;
         DWORD identityError = ERROR_SUCCESS;
         if (!impl_->platform.Image(GetCurrentProcess(), selfPath, impl_->selfBase,
@@ -1257,7 +1972,7 @@ bool ResponseServer::Start(const std::string& pipeName,
     }
     auto executor = std::make_unique<ResponseActionExecutor>(
         impl_->platform, impl_->ledger, impl_->emergency, 5000,
-        (enableProcessTermination || enableDeleteFile) ? &impl_->selfIdentity
+        (enableProcessTermination || enableDeleteFile || enableProcessSuspend || enableProcessResume) ? &impl_->selfIdentity
                                                         : nullptr,
         impl_->selfBase, maxTreeSize);
     std::unique_ptr<QuarantineExecutor> quarantineExecutor;
@@ -1302,6 +2017,8 @@ bool ResponseServer::Start(const std::string& pipeName,
         impl_->realTermination = enableProcessTermination;
         impl_->realQuarantine = enableQuarantine;
         impl_->realDeleteFile = enableDeleteFile;
+        impl_->realSuspend = enableProcessSuspend;
+        impl_->realResume = enableProcessResume;
         impl_->executor = std::move(executor);
         impl_->quarantineExecutor = std::move(quarantineExecutor);
     }
@@ -1325,6 +2042,8 @@ void ResponseServer::Stop() {
         impl_->realTermination = false;
         impl_->realQuarantine = false;
         impl_->realDeleteFile = false;
+        impl_->realSuspend = false;
+        impl_->realResume = false;
         impl_->executor.reset();
         impl_->quarantineExecutor.reset();
         impl_->isolationHandler = nullptr;

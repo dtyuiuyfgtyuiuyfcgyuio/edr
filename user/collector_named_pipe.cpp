@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "collector.h"
+#include "etw_health.h"
 #include "config.h"
 #include "edr_event.h"
 #include "event_bus.h"
@@ -85,7 +86,9 @@ std::string ParsePipeName(const uint8_t* payload, uint32_t byteCount) {
 
 class NamedPipeCollector : public ICollector {
 public:
-    NamedPipeCollector() = default;
+    NamedPipeCollector()
+        : m_sessionName(L"EDR-PipeTrace-" +
+                        std::to_wstring(GetCurrentProcessId())) {}
     ~NamedPipeCollector() override { Stop(); }
 
     bool Start(EventBus* bus) override {
@@ -122,6 +125,10 @@ public:
         }
     }
 
+    CollectorHealthSnapshot GetHealthSnapshot() const override {
+        return SampleEtwSessionHealth(m_sessionName, m_workerActive.load());
+    }
+
 private:
     void StopEtwSession() {
         if (!m_sessionHandle) return;
@@ -152,9 +159,6 @@ private:
     }
 
     bool StartEtwSession() {
-        m_sessionName = L"EDR-PipeTrace-" +
-            std::to_wstring(GetCurrentProcessId());
-
         ULONG bufSize = static_cast<ULONG>(sizeof(EVENT_TRACE_PROPERTIES) +
             (m_sessionName.size() + 1) * sizeof(wchar_t));
         std::vector<uint8_t> buf(bufSize);
@@ -212,7 +216,9 @@ private:
     }
 
     void Run() {
+        m_workerActive.store(true);
         ProcessTrace(&m_traceHandle, 1, nullptr, nullptr);
+        m_workerActive.store(false);
     }
 
     void OnEventRecord(EVENT_RECORD* rec) {
@@ -253,6 +259,7 @@ private:
     EventBus* m_bus = nullptr;
     std::thread m_thread;
     std::atomic<bool> m_stop{false};
+    std::atomic<bool> m_workerActive{false};
     TRACEHANDLE m_sessionHandle = 0;
     TRACEHANDLE m_traceHandle = 0;
     std::wstring m_sessionName;

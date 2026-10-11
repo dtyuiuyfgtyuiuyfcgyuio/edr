@@ -85,6 +85,9 @@ extern "C" {
                                     session stop / ntdll EtwEventWrite patch) */
 #define EDR_EVT_RAT_ANALYZER 56u   /* polled remote-access-trojan behavior scan (user mode) */
 #define EDR_EVT_RDP_SESSION 57u    /* Terminal Services / RDP session logon/off/reconnect */
+#define EDR_EVT_INCIDENT_CORRELATED 58u /* user-mode synthetic: kill-chain roll-up
+                                           published by the correlation layer, never
+                                           collected from an OS telemetry source */
 
 /* flags bits */
 #define EDR_FLAG_TRUNCATED            0x1u /* some field was cut to fit limits */

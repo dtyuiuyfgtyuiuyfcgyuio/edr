@@ -4,7 +4,9 @@
 #include "pe_anomaly_scan.h"
 
 #include <cmath>
+#include <cctype>
 #include <cstring>
+#include <string>
 
 namespace edr {
 namespace {
@@ -15,13 +17,16 @@ constexpr uint32_t kImageScnMemExecute = 0x20000000u;
 constexpr uint32_t kImageScnCntUninitializedData = 0x00000080u;
 
 bool PackerSectionName(const std::string& name) {
+    std::string normalized = name;
+    for (char& c : normalized)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     static const char* kNames[] = {
         "upx0", "upx1", "upx2", "upx3", ".aspack", ".adata", ".themida",
         ".vmp0", ".vmp1", ".petite", ".nsp0", ".nsp1", ".mpress1",
         ".mpress2", ".packed", ".enigma1", ".enigma2", ".y0da", ".boom",
     };
     for (const char* known : kNames)
-        if (name == known) return true;
+        if (normalized == known) return true;
     return false;
 }
 

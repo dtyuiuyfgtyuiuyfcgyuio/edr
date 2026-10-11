@@ -20,7 +20,12 @@
  *
  * IRQL: runs at PASSIVE_LEVEL inside the dispatch path.
  */
+#include <ntifs.h>
 #include "edrdrv.h"
+#include "response_policy.h"
+
+/* Process-specific terminate right; kernel headers omit winnt.h's name. */
+#define EDR_PROCESS_TERMINATE ((ACCESS_MASK)0x0001u)
 
 NTKERNELAPI
 NTSTATUS
@@ -34,31 +39,6 @@ UCHAR*
 PsGetProcessImageFileName(
     _In_ PEPROCESS Process
     );
-
-NTKERNELAPI
-VOID
-ObDereferenceObject(
-    _In PVOID Object
-    );
-
-__declspec(dllimport)
-NTSTATUS
-ZwTerminateProcess(
-    _In_opt_ HANDLE ProcessHandle,
-    _In_ NTSTATUS ExitStatus
-    );
-
-/*
- * Critical-system image names that must never be terminated through this
- * path. Compared against the 15-char EPROCESS ImageFileName field.
- */
-static const CHAR* const g_KillDenylist[] = {
-    "System",
-    "smss.exe",
-    "csrss.exe",
-    "wininit.exe",
-    "winlogon.exe",
-};
 
 NTSTATUS EdrKillProcessForResponse(_In_ HANDLE TargetPid,
                                    _In_ HANDLE CallerPid)
@@ -82,46 +62,19 @@ NTSTATUS EdrKillProcessForResponse(_In_ HANDLE TargetPid,
 
     {
         const CHAR* image = (const CHAR*)PsGetProcessImageFileName(target);
-        BOOLEAN denied = FALSE;
-        SIZE_T i;
-
-        for (i = 0; i < sizeof(g_KillDenylist) / sizeof(g_KillDenylist[0]);
-             ++i) {
-            const CHAR* deny = g_KillDenylist[i];
-            /* EPROCESS.ImageFileName is 15 bytes, not guaranteed NUL when
-             * full; compare bounded then require terminator agreement. */
-            SIZE_T j = 0;
-            while (j < 15 && image[j] != '\0' && deny[j] != '\0' &&
-                   image[j] == deny[j]) {
-                ++j;
-            }
-            if (image[j] == deny[j]) { /* both hit NUL or full match */
-                denied = TRUE;
-                break;
-            }
-        }
-        if (denied) {
+        /* ImageFileName is bounded to 15 bytes and may lack a terminator. */
+        if (EdrIsProtectedResponseImage(image, 15)) {
             ObDereferenceObject(target);
             return STATUS_ACCESS_DENIED;
         }
     }
 
-    /* Terminate via a fresh handle owned by this request. ZwTerminate-
-     * Process with the process's own handle from ObReferenceByPointer is
-     * not directly available; open through the object instead. */
+    /* Bind the handle to the checked object, even if the PID is reused. */
     {
         HANDLE targetHandle = NULL;
-        OBJECT_ATTRIBUTES attributes;
-        CLIENT_ID clientId;
-
-        InitializeObjectAttributes(&attributes, NULL,
-                                   OBJ_KERNEL_HANDLE, NULL, NULL);
-        clientId.UniqueProcess = TargetPid;
-        clientId.UniqueThread = NULL;
-
-        status = ZwOpenProcess(&targetHandle,
-                               PROCESS_TERMINATE | PROCESS_SUSPEND_RESUME,
-                               &attributes, &clientId);
+        status = ObOpenObjectByPointer(target, OBJ_KERNEL_HANDLE, NULL,
+                                       EDR_PROCESS_TERMINATE, NULL, KernelMode,
+                                       &targetHandle);
         if (!NT_SUCCESS(status)) {
             ObDereferenceObject(target);
             return status;

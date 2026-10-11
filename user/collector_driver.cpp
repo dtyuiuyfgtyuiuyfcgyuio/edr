@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "collector.h"
+#include "collector_runtime_health.h"
 #include "config.h"
 #include "driver_event_parser.h"
 #include "edr_event.h"
@@ -66,6 +67,7 @@ public:
                                    GENERIC_READ | GENERIC_WRITE, 0, nullptr,
                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (probe == INVALID_HANDLE_VALUE) {
+            m_health.RecordSourceError();
             std::fprintf(stderr, "EDR driver collector: device unavailable (%lu)\n",
                          GetLastError());
             return false;
@@ -75,11 +77,13 @@ public:
         m_stop.store(false);
         m_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (m_stopEvent == nullptr) {
+            m_health.RecordSourceError();
             return false;
         }
         try {
             m_thread = std::thread(&DriverCollector::Run, this);
         } catch (...) {
+            m_health.RecordSourceError();
             CloseHandle(m_stopEvent);
             m_stopEvent = nullptr;
             return false;
@@ -103,10 +107,16 @@ public:
 
 private:
     void Run() {
+        m_health.WorkerStarted();
+        struct ActivityGuard {
+            CollectorRuntimeHealth& health;
+            ~ActivityGuard() { health.WorkerStopped(); }
+        } activity{m_health};
         std::vector<uint8_t> buffer(EDR_FETCH_BUFFER_SIZE);
         OVERLAPPED overlapped = {};
         overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (overlapped.hEvent == nullptr) {
+            m_health.RecordSourceError();
             std::fprintf(stderr, "EDR driver collector: CreateEvent failed (%lu)\n",
                          GetLastError());
             return;
@@ -121,10 +131,12 @@ private:
                                      0, nullptr, OPEN_EXISTING,
                                      FILE_FLAG_OVERLAPPED, nullptr);
                 if (handle == INVALID_HANDLE_VALUE) {
+                    m_health.RecordSourceError();
                     handle = nullptr;
                     WaitForSingleObject(m_stopEvent, 30000);
                     continue;
                 }
+                m_health.MarkSourceAvailable();
             }
 
             if (!pending) {
@@ -136,11 +148,13 @@ private:
                                           &overlapped);
                 if (ok) {
                     if (bytes > 0) {
+                        m_health.RecordSnapshotSuccess();
                         ParseBuffer(buffer.data(), bytes);
                     }
                     continue;
                 }
                 if (GetLastError() != ERROR_IO_PENDING) {
+                    m_health.RecordSourceError();
                     HandleIoError(handle, overlapped, pending);
                     continue;
                 }
@@ -160,6 +174,7 @@ private:
                 break;
             }
             if (wait != WAIT_OBJECT_0) {
+                m_health.RecordSourceError();
                 HandleIoError(handle, overlapped, pending);
                 continue;
             }
@@ -169,10 +184,12 @@ private:
                                                   &bytes, FALSE);
             pending = false;
             if (!completed) {
+                m_health.RecordSourceError();
                 HandleIoError(handle, overlapped, pending);
                 continue;
             }
             if (bytes > 0) {
+                m_health.RecordSnapshotSuccess();
                 ParseBuffer(buffer.data(), bytes);
             }
         }
@@ -211,12 +228,15 @@ private:
                 hdr.version != EDR_EVENT_VERSION ||
                 hdr.length < sizeof(EDR_EVENT_HEADER) ||
                 off + hdr.length > len) {
+                m_health.RecordParseError();
                 break; /* malformed stream: drop the rest of the batch */
             }
             ParseEvent(hdr, data + off + sizeof(EDR_EVENT_HEADER),
                        hdr.length - (uint32_t)sizeof(EDR_EVENT_HEADER));
             off += hdr.length;
         }
+        if (off != len && off + sizeof(EDR_EVENT_HEADER) > len)
+            m_health.RecordParseError();
     }
 
     void ParseEvent(const EDR_EVENT_HEADER& hdr, const uint8_t* tlv,
@@ -225,8 +245,11 @@ private:
         bool malformed = false;
 
         if (!ParseDriverEvent(hdr, tlv, tlvLen, ev, malformed)) {
+            m_health.RecordParseError();
             return; /* malformed TLV tail: drop this event */
         }
+
+        ObserveDriverStatsHealth(m_health, hdr.type, hdr.reserved);
 
         if (hdr.type == EDR_EVT_PROCESS_START &&
             (hdr.flags & EDR_FLAG_COMMAND_LINE_ABSENT) != 0) {
@@ -234,7 +257,7 @@ private:
         }
 
         if (m_bus != nullptr) {
-            m_bus->Push(ev);
+            m_health.RecordEventSubmitted(!m_bus->Push(ev));
         }
     }
 
@@ -282,9 +305,15 @@ private:
     }
 
     EventBus* m_bus = nullptr;
+    CollectorRuntimeHealth m_health;
     std::thread m_thread;
     std::atomic<bool> m_stop{false};
     HANDLE m_stopEvent = nullptr;
+
+public:
+    CollectorHealthSnapshot GetHealthSnapshot() const override {
+        return m_health.Snapshot();
+    }
 };
 
 ICollector* CreateDriverCollector() {

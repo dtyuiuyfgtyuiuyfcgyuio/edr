@@ -1,17 +1,16 @@
 /*
  * attack_chain_detector.h - Per-process attack-chain (tactic) detector.
  *
- * Accumulates MITRE tactic bits per event.pid across the event stream and
+ * Accumulates MITRE tactic bits per strong process instance and
  * writes the running chain onto each inspected event (attack_chain_stages/
  * attack_chain_stage_count/attack_chain_tactics/attack_chain_score). State
  * is a bounded, time-expiring LRU; expired entries are swept lazily at most
  * once per window. Enrichment is best-effort and never throws.
  *
- * Attribution caveat: state is keyed by pid only. Windows recycles pids, so
- * without process create-time a short-lived process that exits may leave a
- * residue on the pid for whichever process reuses it until the window
- * expires; a wrong attribution is bounded to the leftover tactic set and
- * decays with the window.
+ * Exact PID+creation identities are provider-neutral; opaque identities are
+ * endpoint/producer-scoped. Weak identities never accumulate across events.
+ * Stops retire only the named instance; unidentified starts invalidate that
+ * endpoint's old PID context without importing its tactics.
  *
  * Thread-safety: no internal synchronization; only the single EventBus
  * consumer thread calls Enrich (see main.cpp).
@@ -53,6 +52,8 @@ private:
     };
 
     struct PidState {
+        uint32_t pid = 0;
+        std::string endpoint;
         uint8_t mask = 0;
         std::vector<uint8_t> order;
         uint64_t lastSeen100ns = 0;
@@ -65,7 +66,7 @@ private:
     size_t m_stateCapacity;
     uint64_t m_window100ns;
     uint64_t m_lastPurge100ns = 0;
-    std::unordered_map<uint32_t, PidState> m_states;
+    std::unordered_map<std::string, PidState> m_states;
 };
 
 } // namespace edr

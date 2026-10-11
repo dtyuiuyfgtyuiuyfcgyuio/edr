@@ -8,6 +8,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <fstream>
 #include <stdexcept>
 #include <string>
@@ -216,6 +217,10 @@ void TestInjectionChainCapacityEviction() {
     DT_CHECK(reFirst.fields.at(edr::field::kInjectChainStage) == "ACCESS");
 }
 
+void DispatchAttack(edr::AttackChainDetector& detector, edr::Event& event) {
+    if (detector.Inspects(event.type)) detector.Enrich(event);
+}
+
 void TestAttackChainBasic() {
     edr::AttackChainDetector detector(4096, 600);
     const uint64_t base = 300000000000ULL;
@@ -224,43 +229,50 @@ void TestAttackChainBasic() {
     persistence.type = EDR_EVT_REG_WRITE;
     persistence.ts100ns = base;
     persistence.pid = 5000;
+    persistence.processStartTime100ns = 123456;
     persistence.fields[edr::field::kType] = "REG_WRITE";
     persistence.fields[edr::field::kRegKey] =
         "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run\\Evil";
-    detector.Enrich(persistence);
-    DT_CHECK(persistence.fields.at(edr::field::kAttackChainStageCount) ==
-             "1");
-    DT_CHECK(persistence.fields.at(edr::field::kAttackChainStages) ==
-             "PERSISTENCE");
+    DispatchAttack(detector, persistence);
+    /* One tactic = 15, below the 55 SUSPICIOUS bar: no fields published. */
+    DT_CHECK(persistence.fields.find(edr::field::kAttackChainScore) ==
+             persistence.fields.end());
+    DT_CHECK(persistence.fields.find(edr::field::kAttackChainStages) ==
+             persistence.fields.end());
 
     edr::Event network;
     network.type = EDR_EVT_NET_CONNECT;
     network.ts100ns = base + 10000000;
     network.pid = 5000;
+    network.processStartTime100ns = 123456;
     network.fields[edr::field::kType] = "NET_CONNECT";
     network.fields[edr::field::kDstIp] = "8.8.8.8";
-    detector.Enrich(network);
-    DT_CHECK(network.fields.at(edr::field::kAttackChainStageCount) == "2");
-    DT_CHECK(network.fields.at(edr::field::kAttackChainStages) ==
-             "PERSISTENCE,NETWORK");
+    DispatchAttack(detector, network);
+    /* Two tactics = 30: still withheld. */
+    DT_CHECK(network.fields.find(edr::field::kAttackChainScore) ==
+             network.fields.end());
 
     edr::Event privilege;
     privilege.type = EDR_EVT_PRIVILEGE;
     privilege.ts100ns = base + 20000000;
     privilege.pid = 5000;
+    privilege.processStartTime100ns = 123456;
     privilege.fields[edr::field::kType] = "PRIVILEGE";
     privilege.fields[edr::field::kPrivilegeOperation] = "SENSITIVE_USED";
-    detector.Enrich(privilege);
-    DT_CHECK(privilege.fields.at(edr::field::kAttackChainStageCount) == "3");
+    DispatchAttack(detector, privilege);
+    /* Three tactics = 45: still withheld. */
+    DT_CHECK(privilege.fields.find(edr::field::kAttackChainScore) ==
+             privilege.fields.end());
 
     edr::Event start;
     start.type = EDR_EVT_PROCESS_START;
     start.ts100ns = base + 30000000;
     start.pid = 5000;
+    start.processStartTime100ns = 123456;
     start.fields[edr::field::kType] = "PROCESS_START";
     start.fields[edr::field::kImage] =
         "C:\\Users\\alice\\AppData\\Local\\Temp\\stage.exe";
-    detector.Enrich(start);
+    DispatchAttack(detector, start);
     DT_CHECK(start.fields.at(edr::field::kAttackChainStageCount) == "4");
     DT_CHECK(start.fields.at(edr::field::kAttackChainScore) == "70");
 }
@@ -273,29 +285,36 @@ void TestAttackChainPerPidIsolation() {
     regA.type = EDR_EVT_REG_WRITE;
     regA.ts100ns = base;
     regA.pid = 6001;
+    regA.processStartTime100ns = 123456;
     regA.fields[edr::field::kType] = "REG_WRITE";
     regA.fields[edr::field::kRegKey] = "HKLM\\Software\\CurrentVersion\\Run\\X";
-    detector.Enrich(regA);
-    DT_CHECK(regA.fields.at(edr::field::kAttackChainStageCount) == "1");
+    DispatchAttack(detector, regA);
+    /* One tactic = 15: withheld. */
+    DT_CHECK(regA.fields.find(edr::field::kAttackChainScore) ==
+             regA.fields.end());
 
     edr::Event netA;
     netA.type = EDR_EVT_NET_CONNECT;
     netA.ts100ns = base + 10000000;
     netA.pid = 6001;
+    netA.processStartTime100ns = 123456;
     netA.fields[edr::field::kType] = "NET_CONNECT";
     netA.fields[edr::field::kDstIp] = "1.1.1.1";
-    detector.Enrich(netA);
-    DT_CHECK(netA.fields.at(edr::field::kAttackChainStageCount) == "2");
+    DispatchAttack(detector, netA);
+    DT_CHECK(netA.fields.find(edr::field::kAttackChainScore) ==
+             netA.fields.end());
 
     edr::Event regB;
     regB.type = EDR_EVT_REG_WRITE;
     regB.ts100ns = base + 20000000;
     regB.pid = 6002;
+    regB.processStartTime100ns = 123456;
     regB.fields[edr::field::kType] = "REG_WRITE";
     regB.fields[edr::field::kRegKey] = "HKLM\\Software\\CurrentVersion\\Run\\Y";
-    detector.Enrich(regB);
-    DT_CHECK(regB.fields.at(edr::field::kAttackChainStageCount) == "1");
-    DT_CHECK(regB.fields.at(edr::field::kAttackChainScore) == "15");
+    DispatchAttack(detector, regB);
+    /* pid 6002 is tracked independently and also sits below the bar. */
+    DT_CHECK(regB.fields.find(edr::field::kAttackChainScore) ==
+             regB.fields.end());
     DT_CHECK(detector.StateCount() == 2);
 }
 
@@ -307,21 +326,162 @@ void TestAttackChainWindowExpiry() {
     first.type = EDR_EVT_REG_WRITE;
     first.ts100ns = base;
     first.pid = 6001;
+    first.processStartTime100ns = 123456;
     first.fields[edr::field::kType] = "REG_WRITE";
     first.fields[edr::field::kRegKey] = "HKLM\\Software\\CurrentVersion\\Run\\Z";
-    detector.Enrich(first);
-    DT_CHECK(first.fields.at(edr::field::kAttackChainStageCount) == "1");
+    DispatchAttack(detector, first);
+    DT_CHECK(first.fields.find(edr::field::kAttackChainScore) ==
+             first.fields.end());
 
     edr::Event late;
     late.type = EDR_EVT_TASK_SCHEDULER;
     late.ts100ns = base + 11000000; /* > 1s window */
     late.pid = 6001;
+    late.processStartTime100ns = 123456;
     late.fields[edr::field::kType] = "TASK_SCHEDULER";
-    detector.Enrich(late);
-    DT_CHECK(late.fields.at(edr::field::kAttackChainStageCount) == "1");
-    DT_CHECK(late.fields.at(edr::field::kAttackChainStages) ==
-             "PERSISTENCE");
-    DT_CHECK(late.fields.at(edr::field::kAttackChainScore) == "15");
+    DispatchAttack(detector, late);
+    /* The window expired, so the late event restarts the chain at one tactic
+     * (15) - below the bar, hence nothing published. This is what proves the
+     * expiry ran: without it the score would have been 30. */
+    DT_CHECK(late.fields.find(edr::field::kAttackChainScore) ==
+             late.fields.end());
+}
+
+edr::Event AttackEvent(uint16_t type, uint64_t creation, uint64_t time) {
+    edr::Event event;
+    event.type = type;
+    event.pid = 5000;
+    event.processStartTime100ns = creation;
+    event.ts100ns = time;
+    event.source = "sysmon";
+    event.fields[edr::field::kType] = type == EDR_EVT_PROCESS_START ? "PROCESS_START" : "OTHER";
+    event.fields[edr::field::kImage] = "C:\\Temp\\stage.exe";
+    event.fields[edr::field::kRegKey] = "HKLM\\Software\\CurrentVersion\\Run\\X";
+    event.fields[edr::field::kDstIp] = "8.8.8.8";
+    event.fields[edr::field::kPrivilegeOperation] = "SENSITIVE_USED";
+    return event;
+}
+
+void TestAttackChainIdentityAndRulePipeline() {
+    edr::RuleEngine engine;
+    engine.LoadFromFile(ProductionRulesPath());
+    std::vector<std::string> hits;
+    engine.SetAlertCallback([&](const edr::Alert& alert) { hits.push_back(alert.ruleId); });
+    for (int scenario = 0; scenario < 9; ++scenario) {
+        edr::AttackChainDetector detector(8, 600);
+        const bool opaque = scenario >= 2;
+        const uint64_t creation = opaque ? 0 : 100;
+        for (uint16_t type : std::array<uint16_t, 3>{EDR_EVT_REG_WRITE, EDR_EVT_NET_CONNECT, EDR_EVT_PRIVILEGE}) {
+            auto event = AttackEvent(type, creation, 1000000000 + type);
+            if (opaque) event.processIdentity = "{instance-a}";
+            if (scenario == 3) event.processIdentity.clear();
+            if (scenario == 4) event.processIdentity = "pid:5000";
+            if (scenario == 5) event.processIdentity = "wmi/5000";
+            if (scenario == 8) event.source = "untrusted-source";
+            DispatchAttack(detector, event);
+        }
+        auto start = AttackEvent(EDR_EVT_PROCESS_START, creation, 1010000000);
+        if (opaque) start.processIdentity = "{instance-a}";
+        if (scenario == 1) start.processStartTime100ns = 200;
+        if (scenario == 2) start.processIdentity = "{instance-b}";
+        if (scenario == 3) start.processIdentity.clear();
+        if (scenario == 4) start.processIdentity = "pid:5000";
+        if (scenario == 5) start.processIdentity = "wmi/5000";
+        if (scenario == 6) start.source = "etw";
+        if (scenario == 7) start.fields[edr::field::kEndpointId] = "other-endpoint";
+        if (scenario == 8) start.source = "untrusted-source";
+        DispatchAttack(detector, start);
+        hits.clear();
+        engine.OnEvent(start);
+        DT_CHECK(Has(hits, "EDR-134") == (scenario == 0));
+        DT_CHECK((start.fields.count(edr::field::kAttackChainScore) != 0) == (scenario == 0));
+    }
+}
+
+void TestAttackChainLifecycleDispatch() {
+    edr::AttackChainDetector detector(8, 600);
+    DT_CHECK(detector.Inspects(EDR_EVT_PROCESS_STOP));
+    auto oldStart = AttackEvent(EDR_EVT_PROCESS_START, 100, 1000000000);
+    auto newStart = AttackEvent(EDR_EVT_PROCESS_START, 200, 1010000000);
+    DispatchAttack(detector, oldStart);
+    DispatchAttack(detector, newStart);
+    auto stopOld = AttackEvent(EDR_EVT_PROCESS_STOP, 100, 1020000000);
+    DispatchAttack(detector, stopOld);
+    DT_CHECK(detector.StateCount() == 1);
+    auto weakStop = AttackEvent(EDR_EVT_PROCESS_STOP, 0, 1030000000);
+    DispatchAttack(detector, weakStop);
+    DT_CHECK(detector.StateCount() == 1);
+    auto reg = AttackEvent(EDR_EVT_REG_WRITE, 200, 1040000000);
+    auto net = AttackEvent(EDR_EVT_NET_CONNECT, 200, 1050000000);
+    DispatchAttack(detector, reg);
+    DispatchAttack(detector, net);
+    DT_CHECK(net.fields.at(edr::field::kAttackChainScore) == "55");
+    auto duplicate = AttackEvent(EDR_EVT_PROCESS_START, 200, 1060000000);
+    DispatchAttack(detector, duplicate);
+    DT_CHECK(duplicate.fields.at(edr::field::kAttackChainScore) == "55");
+    auto weakStart = AttackEvent(EDR_EVT_PROCESS_START, 0, 1070000000);
+    DispatchAttack(detector, weakStart);
+    DT_CHECK(detector.StateCount() == 0);
+    auto later = AttackEvent(EDR_EVT_PRIVILEGE, 200, 1080000000);
+    DispatchAttack(detector, later);
+    DT_CHECK(later.fields.count(edr::field::kAttackChainScore) == 0);
+    auto stopNew = AttackEvent(EDR_EVT_PROCESS_STOP, 200, 1090000000);
+    DispatchAttack(detector, stopNew);
+    DT_CHECK(detector.StateCount() == 0);
+}
+
+void TestAttackChainOpaqueAndExactIdentity() {
+    for (int mode = 0; mode < 3; ++mode) {
+        edr::AttackChainDetector detector(1, 600);
+        edr::Event last;
+        for (uint16_t type : std::array<uint16_t, 3>{EDR_EVT_PROCESS_START, EDR_EVT_REG_WRITE, EDR_EVT_NET_CONNECT}) {
+            last = AttackEvent(type, 0, 1000000000 + type);
+            last.processIdentity = mode == 0 ? "{instance}" : "5000@100";
+            if (mode == 2 && type != EDR_EVT_PROCESS_START) {
+                last.processStartTime100ns = 100;
+                last.processIdentity = "sequence@77";
+                last.source = "etw";
+            }
+            DispatchAttack(detector, last);
+        }
+        DT_CHECK(last.fields.at(edr::field::kAttackChainScore) == "55");
+        auto different = AttackEvent(EDR_EVT_PROCESS_START, 200, 1020000000);
+        DispatchAttack(detector, different);
+        DT_CHECK(detector.StateCount() == 1);
+        auto old = AttackEvent(EDR_EVT_REG_WRITE, 0, 1030000000);
+        old.processIdentity = mode == 0 ? "{instance}" : "5000@100";
+        DispatchAttack(detector, old);
+        DT_CHECK(old.fields.count(edr::field::kAttackChainScore) == 0);
+    }
+}
+
+void TestAttackChainExpiryBetweenSweepsAndLateEvidence() {
+    edr::AttackChainDetector detector(8, 1);
+    const uint64_t base = 1000000000;
+    auto anchor = AttackEvent(EDR_EVT_REG_WRITE, 200, base);
+    DispatchAttack(detector, anchor);
+    for (uint16_t type : std::array<uint16_t, 3>{EDR_EVT_PROCESS_START, EDR_EVT_REG_WRITE, EDR_EVT_NET_CONNECT}) {
+        auto event = AttackEvent(type, 100, base + 5000000);
+        DispatchAttack(detector, event);
+    }
+    auto sweep = AttackEvent(EDR_EVT_REG_WRITE, 200, base + 11000000);
+    DispatchAttack(detector, sweep);
+    // This instance expires between lazy global sweeps; its tactics cannot survive.
+    auto expired = AttackEvent(EDR_EVT_PRIVILEGE, 100, base + 16000000);
+    DispatchAttack(detector, expired);
+    DT_CHECK(expired.fields.count(edr::field::kAttackChainScore) == 0);
+
+    edr::AttackChainDetector lateDetector(8, 1);
+    for (uint16_t type : std::array<uint16_t, 3>{EDR_EVT_PROCESS_START, EDR_EVT_REG_WRITE, EDR_EVT_NET_CONNECT}) {
+        auto event = AttackEvent(type, 100, base);
+        DispatchAttack(lateDetector, event);
+    }
+    auto late = AttackEvent(EDR_EVT_PRIVILEGE, 100, base - 20000000);
+    DispatchAttack(lateDetector, late);
+    DT_CHECK(late.fields.count(edr::field::kAttackChainScore) == 0);
+    auto recent = AttackEvent(EDR_EVT_REG_WRITE, 100, base + 9000000);
+    DispatchAttack(lateDetector, recent);
+    DT_CHECK(recent.fields.at(edr::field::kAttackChainScore) == "55");
 }
 
 void TestDetectorConfigStrictAtomic() {
@@ -549,13 +709,41 @@ void TestRuleEdr135Pipeline() {
     start.fields[edr::field::kType] = "PROCESS_START";
     start.fields[edr::field::kImage] =
         "C:\\Users\\alice\\AppData\\Local\\Temp\\tool.exe";
+    /* A non-whitelisted parent so rare_parent_child + first_seen contribute:
+     * 25 + 10 + 15 (user-writable image) = 50 - below the 55 bar, withheld. */
     start.fields[edr::field::kParentImage] =
         "C:\\Windows\\System32\\notepad.exe";
     enricher.Enrich(start);
-    DT_CHECK(start.fields.at(edr::field::kChainScore) == "50");
+    DT_CHECK(start.fields.find(edr::field::kChainScore) ==
+             start.fields.end());
     engine.OnEvent(start);
-    DT_CHECK(Has(hits, "EDR-135"));
+    DT_CHECK(!Has(hits, "EDR-135"));
     DT_CHECK(!Has(hits, "EDR-081"));
+
+    /* A browser parent launching a PowerShell child from a user-writable path
+     * reaches 110 before the cap (60 browser_ps + 25 rare + 10 first_seen +
+     * 15 user_writable_dir) -> capped to 100, clearing both rules: EDR-135
+     * needs >=55 with user_writable_dir, EDR-081 needs >=60. This is the
+     * canonical browser->PowerShell dropper shape. */
+    edr::Event browser;
+    browser.type = EDR_EVT_PROCESS_START;
+    browser.ts100ns = 2000000;
+    browser.pid = 7002;
+    browser.ppid = 900;
+    browser.fields[edr::field::kType] = "PROCESS_START";
+    browser.fields[edr::field::kImage] =
+        "C:\\Users\\alice\\AppData\\Local\\Temp\\powershell.exe";
+    browser.fields[edr::field::kParentImage] =
+        "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe";
+    enricher.Enrich(browser);
+    DT_CHECK(browser.fields.at(edr::field::kChainScore) == "100");
+    DT_CHECK(browser.fields.at(edr::field::kChainReasons).find(
+                 "browser_ps") != std::string::npos);
+    DT_CHECK(browser.fields.at(edr::field::kChainReasons).find(
+                 "user_writable_dir") != std::string::npos);
+    engine.OnEvent(browser);
+    DT_CHECK(Has(hits, "EDR-135"));
+    DT_CHECK(Has(hits, "EDR-081"));
 }
 
 void TestInjectionChainRulesPipeline() {
@@ -720,6 +908,182 @@ void TestRuleEdr139To150() {
     DT_CHECK(!Has(hits, "EDR-150"));
 }
 
+void TestPowerShellAndEventLogRules() {
+    edr::RuleEngine engine;
+    engine.LoadFromFile(ProductionRulesPath());
+    std::vector<std::string> hits;
+    engine.SetAlertCallback(
+        [&](const edr::Alert& alert) { hits.push_back(alert.ruleId); });
+
+    auto matches = [&](const char* rule, const char* type,
+                       const char* image, const char* command) {
+        hits.clear();
+        edr::Event event;
+        event.type = EDR_EVT_PROCESS_START;
+        event.fields[edr::field::kType] = type;
+        event.fields[edr::field::kImage] = image;
+        event.fields[edr::field::kCommandLine] = command;
+        engine.OnEvent(event);
+        return Has(hits, rule);
+    };
+
+    DT_CHECK(matches("EDR-001", "PROCESS_START", "C:\\Windows\\pwsh.exe",
+                     "pwsh.exe -EncodedCommand AAAA"));
+    DT_CHECK(matches("EDR-001", "PROCESS_START", "powershell.exe",
+                     "powershell.exe -enc AAAA"));
+    DT_CHECK(!matches("EDR-001", "PROCESS_START", "fakepowershell.exe",
+                      "fakepowershell.exe -enc AAAA"));
+    DT_CHECK(!matches("EDR-001", "PROCESS_START", "powershell.exe",
+                      "powershell.exe -encrypt backup.zip"));
+    DT_CHECK(!matches("EDR-001", "FILE_CREATE", "powershell.exe",
+                      "powershell.exe -enc AAAA"));
+
+    DT_CHECK(matches("EDR-464", "PROCESS_START",
+                     "C:\\Windows\\System32\\wevtutil.exe",
+                     "wevtutil sl Security /e:false"));
+    DT_CHECK(matches("EDR-464", "PROCESS_START", "wevtutil.exe",
+                     "wevtutil sl Microsoft-Windows-PowerShell/Operational /e:0"));
+    DT_CHECK(!matches("EDR-464", "PROCESS_START", "wevtutil.exe",
+                      "wevtutil sl Security /e:true"));
+    DT_CHECK(!matches("EDR-464", "PROCESS_START", "wevtutil.exe",
+                      "wevtutil sl Security /e:1"));
+    DT_CHECK(!matches("EDR-464", "PROCESS_START", "wevtutil.exe",
+                      "wevtutil sl Security /e:01"));
+    DT_CHECK(!matches("EDR-464", "PROCESS_START", "fakewevtutil.exe",
+                      "fakewevtutil sl Security /e:false"));
+    DT_CHECK(!matches("EDR-464", "REG_WRITE", "wevtutil.exe",
+                      "wevtutil sl Security /e:false"));
+
+    DT_CHECK(matches("EDR-465", "PROCESS_START", "powershell.exe",
+                     "powershell.exe -Command Clear-EventLog -LogName Security"));
+    DT_CHECK(!matches("EDR-465", "PROCESS_START", "powershell.exe",
+                      "powershell.exe Get-EventLog -LogName Security"));
+    DT_CHECK(!matches("EDR-465", "PROCESS_START", "cmd.exe",
+                      "cmd.exe /c echo Clear-EventLog -LogName Security"));
+
+    const char* channelKey =
+        "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\"
+        "Channels\\Microsoft-Windows-PowerShell/Operational";
+    const std::string disableChannel =
+        std::string("reg add ") + channelKey +
+        " /v Enabled /t REG_DWORD /d 0 /f";
+    DT_CHECK(matches("EDR-470", "PROCESS_START", "C:\\Windows\\System32\\reg.exe",
+                     disableChannel.c_str()));
+    DT_CHECK(matches("EDR-470", "PROCESS_START", "reg.exe",
+                     (std::string("reg.exe add \"") + channelKey +
+                      "\" /v Enabled /t REG_DWORD /d 0x0 /f").c_str()));
+    DT_CHECK(!matches("EDR-470", "PROCESS_START", "reg.exe",
+                      (std::string("reg add ") + channelKey +
+                       " /v Enabled /t REG_DWORD /d 1 /f").c_str()));
+    DT_CHECK(!matches("EDR-470", "PROCESS_START", "reg.exe",
+                      (std::string("reg add ") + channelKey +
+                       " /v MaxSize /t REG_DWORD /d 0 /f").c_str()));
+    DT_CHECK(!matches("EDR-470", "PROCESS_START", "reg.exe",
+                      "reg add HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WINEVT\\Publishers\\x /v Enabled /t REG_DWORD /d 0"));
+    DT_CHECK(!matches("EDR-470", "PROCESS_START", "fake-reg.exe",
+                      disableChannel.c_str()));
+    DT_CHECK(!matches("EDR-470", "REG_WRITE", "reg.exe",
+                      disableChannel.c_str()));
+}
+
+void TestEarlyRuleSafety() {
+    edr::RuleEngine engine;
+    engine.LoadFromFile(ProductionRulesPath());
+    std::vector<edr::Alert> hits;
+    engine.SetAlertCallback([&](const edr::Alert& alert) { hits.push_back(alert); });
+    auto event = [&](const char* type, const char* image,
+                     const char* parent, const char* filePath) {
+        hits.clear();
+        edr::Event ev;
+        ev.fields[edr::field::kType] = type;
+        ev.fields[edr::field::kImage] = image;
+        ev.fields[edr::field::kParentImage] = parent;
+        ev.fields[edr::field::kFilePath] = filePath;
+        engine.OnEvent(ev);
+    };
+    auto action = [&](const char* id) {
+        for (const auto& hit : hits)
+            if (hit.ruleId == id) return hit.action;
+        return std::string();
+    };
+
+    event("PROCESS_START", "C:\\Windows\\System32\\RUNDLL32.EXE",
+          "C:\\Windows\\System32\\cmd.exe", "");
+    DT_CHECK(action("EDR-002") == "alert");
+    event("FILE_CREATE", "C:\\Windows\\System32\\rundll32.exe",
+          "C:\\Windows\\System32\\cmd.exe", "");
+    DT_CHECK(action("EDR-002").empty());
+    event("PROCESS_START", "C:\\Windows\\System32\\fakerundll32.exe",
+          "C:\\Windows\\System32\\cmd.exe", "");
+    DT_CHECK(action("EDR-002").empty());
+    event("PROCESS_START", "rundll32.exe", "C:\\Windows\\EXPLORER.EXE", "");
+    DT_CHECK(action("EDR-002").empty());
+
+    event("FILE_CREATE", "", "", "C:\\Users\\a\\AppData\\Local\\Temp\\setup.exe");
+    DT_CHECK(action("EDR-003") == "alert");
+    event("PROCESS_START", "C:\\Users\\a\\AppData\\Local\\Temp\\setup.exe", "", "");
+    DT_CHECK(action("EDR-003-KILL") == "alert");
+}
+
+void TestDuplicateRuleIdRejectedWithoutReplacingRules() {
+    const char* path = "edr-native-duplicate-rule-id.json";
+    const char* original =
+        R"({"rules":[{"id":"baseline","action":"alert","match":{"type":{"eq":"PROCESS_START"}}}]})";
+    const char* duplicate =
+        R"({"rules":[{"id":"duplicate","action":"alert","match":{"type":{"eq":"PROCESS_START"}}},{"id":"duplicate","action":"alert","match":{"type":{"eq":"PROCESS_START"}}}]})";
+    { std::ofstream out(path, std::ios::binary); out << original; }
+    edr::RuleEngine engine;
+    engine.LoadFromFile(path);
+    std::vector<std::string> hits;
+    engine.SetAlertCallback([&](const edr::Alert& alert) { hits.push_back(alert.ruleId); });
+    { std::ofstream out(path, std::ios::binary); out << duplicate; }
+    bool rejected = false;
+    try { engine.LoadFromFile(path); }
+    catch (const std::runtime_error& e) {
+        rejected = std::string(e.what()).find("duplicate") != std::string::npos;
+    }
+    DT_CHECK(rejected);
+    DT_CHECK(engine.RuleCount() == 1);
+    DT_CHECK(!engine.MaybeReload());
+    DT_CHECK(engine.ReloadCount() == 0);
+    edr::Event ev;
+    ev.fields[edr::field::kType] = "PROCESS_START";
+    engine.OnEvent(ev);
+    DT_CHECK(hits.size() == 1 && hits[0] == "baseline");
+    DeleteFileA(path);
+}
+
+void TestBcdeditRecoveryPolicyRule() {
+    edr::RuleEngine engine;
+    engine.LoadFromFile(ProductionRulesPath());
+    std::vector<std::string> hits;
+    engine.SetAlertCallback(
+        [&](const edr::Alert& alert) { hits.push_back(alert.ruleId); });
+
+    auto matches = [&](const char* image, const char* command) {
+        hits.clear();
+        edr::Event event;
+        event.type = EDR_EVT_PROCESS_START;
+        event.fields[edr::field::kType] = "PROCESS_START";
+        event.fields[edr::field::kImage] = image;
+        event.fields[edr::field::kCommandLine] = command;
+        engine.OnEvent(event);
+        return Has(hits, "EDR-471");
+    };
+
+    DT_CHECK(matches("C:\\Windows\\System32\\bcdedit.exe",
+                     "bcdedit /set {default} bootstatuspolicy ignoreallfailures"));
+    DT_CHECK(matches("bcdedit.exe",
+                     "bcdedit /set {current} bootstatuspolicy ignoreallfailures /quiet"));
+    DT_CHECK(!matches("bcdedit.exe", "bcdedit /enum {current}"));
+    DT_CHECK(!matches("bcdedit.exe",
+                      "bcdedit /enum {current} bootstatuspolicy ignoreallfailures"));
+    DT_CHECK(!matches("bcdedit.exe",
+                      "bcdedit /set {default} bootstatuspolicy displayallfailures"));
+    DT_CHECK(!matches("fake-bcdedit.exe",
+                      "bcdedit /set {default} bootstatuspolicy ignoreallfailures"));
+}
+
 } // namespace
 
 void RunInjectionChainDetectorTests() {
@@ -738,7 +1102,15 @@ void RunAttackChainDetectorTests() {
     TestAttackChainBasic();
     TestAttackChainPerPidIsolation();
     TestAttackChainWindowExpiry();
+    TestAttackChainIdentityAndRulePipeline();
+    TestAttackChainLifecycleDispatch();
+    TestAttackChainOpaqueAndExactIdentity();
+    TestAttackChainExpiryBetweenSweepsAndLateEvidence();
     TestDetectorConfigStrictAtomic();
     TestHooksConfigKeys();
     TestRuleEdr135Pipeline();
+    TestPowerShellAndEventLogRules();
+    TestEarlyRuleSafety();
+    TestDuplicateRuleIdRejectedWithoutReplacingRules();
+    TestBcdeditRecoveryPolicyRule();
 }

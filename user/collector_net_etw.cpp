@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "collector.h"
+#include "etw_health.h"
 #include "config.h"
 #include "edr_event.h"
 #include "event_bus.h"
@@ -128,7 +129,9 @@ std::string NetIpToString(bool ipv6, const uint32_t addr[4]) {
 
 class NetEtwCollector : public ICollector {
 public:
-    explicit NetEtwCollector(bool udpEnabled) : m_udpEnabled(udpEnabled) {}
+    explicit NetEtwCollector(bool udpEnabled)
+        : m_udpEnabled(udpEnabled),
+          m_sessionName(L"EDR-NetTrace-" + std::to_wstring(GetCurrentProcessId())) {}
     ~NetEtwCollector() override { Stop(); }
 
     bool Start(EventBus* bus) override {
@@ -163,6 +166,10 @@ public:
         if (m_thread.joinable()) m_thread.join();
     }
 
+    CollectorHealthSnapshot GetHealthSnapshot() const override {
+        return SampleEtwSessionHealth(m_sessionName, m_workerActive.load());
+    }
+
 private:
     static constexpr uint64_t kImageCacheMs = 10000;  /* lifespan, 10 s */
     static constexpr size_t kImageCacheMax = 2048;    /* entry cap */
@@ -195,8 +202,6 @@ private:
     }
 
     bool StartEtwSession() {
-        m_sessionName = L"EDR-NetTrace-" + std::to_wstring(GetCurrentProcessId());
-
         ULONG bufSize = static_cast<ULONG>(sizeof(EVENT_TRACE_PROPERTIES) +
             (m_sessionName.size() + 1) * sizeof(wchar_t));
         std::vector<uint8_t> buf(bufSize);
@@ -248,7 +253,9 @@ private:
     }
 
     void Run() {
+        m_workerActive.store(true);
         ProcessTrace(&m_traceHandle, 1, nullptr, nullptr);
+        m_workerActive.store(false);
     }
 
     void OnEventRecord(EVENT_RECORD* rec) {
@@ -332,6 +339,7 @@ private:
     bool m_udpEnabled;
     std::thread m_thread;
     std::atomic<bool> m_stop{false};
+    std::atomic<bool> m_workerActive{false};
     TRACEHANDLE m_sessionHandle = 0;
     TRACEHANDLE m_traceHandle = 0;
     std::wstring m_sessionName;

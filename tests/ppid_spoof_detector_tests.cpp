@@ -111,15 +111,40 @@ void RunPpidSpoofDetectorTests() {
         PPID_CHECK(!HasScore(event));
     }
 
-    std::fprintf(stderr, "[ppid_spoof] UserModeKernelPid\n");
+    std::fprintf(stderr, "[ppid_spoof] KernelPidEmptyParentSilent\n");
     {
         edr::PpidSpoofDetector detector(true, 55, 300, 1024);
-        /* Non-system binary claiming PID 0 or 4 as parent -> 60. */
+        /* ppid=0 with empty parent image -> signal 3 guard
+         * (!rawParent.empty()) suppresses; no alert. */
         auto event = ProcessStart(10 * kSecond,
             "C:\\temp\\malware.exe",
             "", /* empty parent image */
             0);
-        /* ppid=0 and no parent_image means no signal (both empty). */
+        detector.Enrich(event);
+        PPID_CHECK(!HasScore(event));
+    }
+
+    std::fprintf(stderr, "[ppid_spoof] KernelPidParentPositive\n");
+    {
+        edr::PpidSpoofDetector detector(true, 55, 300, 1024);
+        /* User-mode binary claiming PID 4 (System) as parent -> 60. */
+        auto event = ProcessStart(10 * kSecond,
+            "C:\\temp\\malware.exe",
+            "System", 4);
+        detector.Enrich(event);
+        PPID_CHECK(HasScore(event));
+        PPID_CHECK(Score(event) == 60);
+        PPID_CHECK(event.fields.at(edr::field::kPpidSpoofVerdict) ==
+                   "suspicious");
+    }
+
+    std::fprintf(stderr, "[ppid_spoof] KernelPidKnownBinaryExempt\n");
+    {
+        edr::PpidSpoofDetector detector(true, 55, 300, 1024);
+        /* smss.exe legitimately starts under PID 4 (System) -> exempt. */
+        auto event = ProcessStart(10 * kSecond,
+            "C:\\Windows\\System32\\smss.exe",
+            "System", 4);
         detector.Enrich(event);
         PPID_CHECK(!HasScore(event));
     }

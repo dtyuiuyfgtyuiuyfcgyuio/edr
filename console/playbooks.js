@@ -1,9 +1,9 @@
 ﻿'use strict';
 
 const fs = require('fs');
-const path = require('path');
+const { resolveWithinBase } = require('./path_guard');
 
-const PLAYBOOK_ACTIONS = Object.freeze(new Set(['terminate', 'quarantine', 'isolate', 'unisolate']));
+const PLAYBOOK_ACTIONS = Object.freeze(new Set(['terminate', 'quarantine', 'isolate', 'unisolate', 'suspend', 'resume']));
 
 const BUILTIN_PLAYBOOKS = Object.freeze([
     {
@@ -16,10 +16,28 @@ const BUILTIN_PLAYBOOKS = Object.freeze([
             { action: 'isolate', description: 'Isolate host (management IP exact match enforced)' },
         ],
     },
+    {
+        id: 'suspend-investigate',
+        name: 'suspend-investigate',
+        description: 'Suspend an alert process for manual investigation; resume requires a separate manual run',
+        steps: [
+            { action: 'suspend', description: 'Suspend process by alert pid and createTime100ns' },
+        ],
+    },
 ]);
 
+function stepSucceeded(action, status, mode) {
+    if (mode === 'dry_run') return status === 'local_only' || status === 'native_dry_run_accepted';
+    if (mode !== 'real') return false;
+    return ({
+        terminate: 'terminated', quarantine: 'quarantined',
+        isolate: 'isolated', unisolate: 'restored',
+        suspend: 'suspended', resume: 'resumed',
+    })[action] === status;
+}
+
 function playbookFile(dataDir) {
-    return path.join(dataDir, 'playbooks.jsonl');
+    return resolveWithinBase(dataDir, 'playbooks.jsonl');
 }
 
 function appendPlaybook(dataDir, playbook) {
@@ -67,4 +85,5 @@ module.exports = {
     appendPlaybook,
     loadPlaybooks,
     findPlaybook,
+    stepSucceeded,
 };

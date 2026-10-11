@@ -18,10 +18,12 @@
 #include <iostream>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "alerter.h"
+#include "webhook_notifier.h"
 #include "amsi_enricher.h"
 #include "amsi_platform.h"
 #include "attack_chain_detector.h"
@@ -59,12 +61,19 @@
 #include "task_abuse_detector.h"
 #include "masquerade_detector.h"
 #include "ppid_spoof_detector.h"
+#include "net_discovery_detector.h"
+#include "host_profile_detector.h"
+#include "private_key_detector.h"
 #include "av_tamper_detector.h"
 #include "timestomp_detector.h"
 #include "obfuscation_detector.h"
 #include "lsass_dump_detector.h"
 #include "accessibility_hijack_detector.h"
 #include "acl_abuse_detector.h"
+#include "reg_modify_detector.h"
+#include "wmi_exec_detector.h"
+#include "local_collect_detector.h"
+#include "lateral_transfer_detector.h"
 #include "amsi_bypass_detector.h"
 #include "appinit_dll_detector.h"
 #include "as_rep_roast_detector.h"
@@ -77,6 +86,11 @@
 #include "disk_wipe_detector.h"
 #include "shadow_copy_detector.h"
 #include "persistence_burst_detector.h"
+#include "threat_intel_detector.h"
+#include "lateral_chain_detector.h"
+#include "correlation_engine.h"
+#include "correlation_rollup.h"
+#include "incident_store.h"
 #include "cmstp_bypass_detector.h"
 #include "file_assoc_detector.h"
 #include "hidden_window_detector.h"
@@ -91,6 +105,13 @@
 #include "com_hijack_detector.h"
 #include "winlogon_hijack_detector.h"
 #include "mshta_abuse_detector.h"
+#include "dotnet_proxy_exec_detector.h"
+#include "wsl_abuse_detector.h"
+#include "msdt_abuse_detector.h"
+#include "software_discovery_detector.h"
+#include "net_share_discovery_detector.h"
+#include "nonstandard_port_egress_detector.h"
+#include "iso_mount_detector.h"
 #include "ps_profile_detector.h"
 #include "downgrade_attack_detector.h"
 #include "dpapi_abuse_detector.h"
@@ -105,14 +126,27 @@
 #include "hosts_redirect_detector.h"
 #include "iis_module_detector.h"
 #include "input_simulation_detector.h"
+#include "llmnr_poison_detector.h"
 #include "logon_script_persist_detector.h"
 #include "lsa_package_detector.h"
+#include "mailbox_delegate_detector.h"
+#include "mailbox_rule_detector.h"
 #include "motw_bypass_detector.h"
 #include "netsh_helper_detector.h"
 #include "network_sniffing_detector.h"
+#include "netprovider_persist_detector.h"
 #include "ntds_dit_detector.h"
 #include "pass_the_hash_detector.h"
 #include "password_cracking_detector.h"
+#include "password_vault_detector.h"
+#include "arp_poison_detector.h"
+#include "cloud_metadata_detector.h"
+#include "gpp_password_detector.h"
+#include "control_panel_proxy_detector.h"
+#include "hidden_user_account_detector.h"
+#include "password_policy_discovery_detector.h"
+#include "msi_package_install_detector.h"
+#include "log_enumeration_detector.h"
 #include "path_interception_detector.h"
 #include "pe_anomaly_detector.h"
 #include "ransom_ops_detector.h"
@@ -134,7 +168,11 @@
 #include "winrm_abuse_detector.h"
 #include "winrm_config_tamper_detector.h"
 #include "xsl_script_detector.h"
+#include "eventlog_tamper_detector.h"
+#include "ssh_abuse_detector.h"
 #include "health_heartbeat.h"
+#include "dispatch_timing.h"
+#include "dispatch_timing_scope.h"
 #include "driver_load_detector.h"
 #include "fileless_attack_detector.h"
 #include "api_hook_detector.h"
@@ -162,6 +200,7 @@
 #include "usb_exfil_detector.h"
 #include "behavior_enricher.h"
 #include "collector.h"
+#include "event_log_bookmark.h"
 #include "collector_critical_process.h"
 #include "collector_etw_tamper.h"
 #include "collector_rat_analyzer.h"
@@ -183,9 +222,11 @@
 #include "process_tree_builder.h"
 #include "security_baseline.h"
 #include "system_snapshot.h"
+#include "triage_pack.h"
 #include "edr_event.h"
 #include "event_bus.h"
 #include "reporter.h"
+#include "telemetry_delivery.h"
 #include "response_server.h"
 #include "rule_engine.h"
 #include "powershell_reassembler.h"
@@ -196,6 +237,7 @@ namespace edr {
 
 class EventDispatchSink : public ISink {
 public:
+    DispatchTiming* timing = nullptr;
     RuleEngine* rules = nullptr;
     Reporter* reporter = nullptr;
     bool redact = true;
@@ -261,6 +303,9 @@ public:
     TaskAbuseDetector* taskAbuse = nullptr;
     MasqueradeDetector* masquerade = nullptr;
     PpidSpoofDetector* ppidSpoof = nullptr;
+    NetDiscoveryDetector* netDiscovery = nullptr;
+    HostProfileDetector* hostProfile = nullptr;
+    PrivateKeyDetector* privateKey = nullptr;
     AccessibilityHijackDetector* accessibilityHijack = nullptr;
     AclAbuseDetector* aclAbuse = nullptr;
     AmsiBypassDetector* amsiBypass = nullptr;
@@ -276,6 +321,13 @@ public:
     AvTamperDetector* avTamper = nullptr;
     TimestompDetector* timestomp = nullptr;
     ObfuscationDetector* obfuscation = nullptr;
+    RegModifyDetector* regModify = nullptr;
+    WmiExecDetector* wmiExec = nullptr;
+    LocalCollectDetector* localCollect = nullptr;
+    LateralTransferDetector* lateralTransfer = nullptr;
+    ThreatIntelDetector* threatIntel = nullptr;
+    LateralChainDetector* lateralChain = nullptr;
+    CorrelationEngine* correlation = nullptr;
     LsassDumpDetector* lsassDump = nullptr;
     ShadowCopyDetector* shadowCopy = nullptr;
     PersistenceBurstDetector* persistBurst = nullptr;
@@ -293,6 +345,13 @@ public:
     ComHijackDetector* comHijack = nullptr;
     WinlogonHijackDetector* winlogonHijack = nullptr;
     MshtaAbuseDetector* mshtaAbuse = nullptr;
+    DotnetProxyExecDetector* dotnetProxyExec = nullptr;
+    WslAbuseDetector* wslAbuse = nullptr;
+    MsdtAbuseDetector* msdtAbuse = nullptr;
+    SoftwareDiscoveryDetector* softwareDiscovery = nullptr;
+    NetShareDiscoveryDetector* netShareDiscovery = nullptr;
+    NonstandardPortEgressDetector* nonstandardPortEgress = nullptr;
+    IsoMountDetector* isoMount = nullptr;
     PsProfileDetector* psProfile = nullptr;
     DowngradeAttackDetector* downgradeAttack = nullptr;
     DpapiAbuseDetector* dpapiAbuse = nullptr;
@@ -315,6 +374,19 @@ public:
     NtdsDitDetector* ntdsDit = nullptr;
     PassTheHashDetector* passTheHash = nullptr;
     PasswordCrackingDetector* passwordCracking = nullptr;
+    MailboxRuleDetector* mailboxRule = nullptr;
+    MailboxDelegateDetector* mailboxDelegate = nullptr;
+    LlmnrPoisonDetector* llmnrPoison = nullptr;
+    NetProviderPersistDetector* netProviderPersist = nullptr;
+    PasswordVaultDetector* passwordVault = nullptr;
+    ArpPoisonDetector* arpPoison = nullptr;
+    CloudMetadataDetector* cloudMetadata = nullptr;
+    GppPasswordDetector* gppPassword = nullptr;
+    ControlPanelProxyDetector* controlPanelProxy = nullptr;
+    HiddenUserAccountDetector* hiddenUserAccount = nullptr;
+    PasswordPolicyDiscoveryDetector* passwordPolicyDiscovery = nullptr;
+    MsiPackageInstallDetector* msiPackageInstall = nullptr;
+    LogEnumerationDetector* logEnumeration = nullptr;
     PathInterceptionDetector* pathInterception = nullptr;
     PeAnomalyDetector* peAnomaly = nullptr;
     RansomOpsDetector* ransomOps = nullptr;
@@ -335,8 +407,12 @@ public:
     WinrmAbuseDetector* winrmAbuse = nullptr;
     WinrmConfigTamperDetector* winrmConfigTamper = nullptr;
     XslScriptDetector* xslScript = nullptr;
+    EventlogTamperDetector* eventlogTamper = nullptr;
+    SshAbuseDetector* sshAbuse = nullptr;
 
     void OnEvent(const Event& event) override {
+        DispatchTimingScope duration(timing, event.type);
+        if (DeliverReportOnlyEvent(event, reporter, redact, rules)) return;
         // Add process tree enrichment
         if (processTree && event.pid > 0) {
             processTree->AddParentChild(event.ppid, event.pid,
@@ -411,6 +487,12 @@ public:
             masquerade && masquerade->Inspects(event.type);
         const bool enrichWithPpidSpoof =
             ppidSpoof && ppidSpoof->Inspects(event.type);
+        const bool enrichWithNetDiscovery =
+            netDiscovery && netDiscovery->Inspects(event.type);
+        const bool enrichWithHostProfile =
+            hostProfile && hostProfile->Inspects(event.type);
+        const bool enrichWithPrivateKey =
+            privateKey && privateKey->Inspects(event.type);
         const bool enrichWithAccessibilityHijack =
             accessibilityHijack && accessibilityHijack->Inspects(event.type);
         const bool enrichWithAclAbuse =
@@ -441,12 +523,51 @@ public:
             timestomp && timestomp->Inspects(event.type);
         const bool enrichWithObfuscation =
             obfuscation && obfuscation->Inspects(event.type);
+        const bool enrichWithRegModify =
+            regModify && regModify->Inspects(event.type);
+        const bool enrichWithWmiExec =
+            wmiExec && wmiExec->Inspects(event.type);
+        const bool enrichWithLocalCollect =
+            localCollect && localCollect->Inspects(event.type);
+        const bool enrichWithLateralTransfer =
+            lateralTransfer && lateralTransfer->Inspects(event.type);
+        const bool enrichWithThreatIntel =
+            threatIntel && threatIntel->Inspects(event.type);
+        const bool enrichWithLateralChain =
+            lateralChain && lateralChain->Inspects(event.type);
         const bool enrichWithLsassDump =
             lsassDump && lsassDump->Inspects(event.type);
         const bool enrichWithShadowCopy =
             shadowCopy && shadowCopy->Inspects(event.type);
         const bool enrichWithPersistBurst =
             persistBurst && persistBurst->Inspects(event.type);
+        const bool enrichWithMailboxRule =
+            mailboxRule && mailboxRule->Inspects(event.type);
+        const bool enrichWithMailboxDelegate =
+            mailboxDelegate && mailboxDelegate->Inspects(event.type);
+        const bool enrichWithLlmnrPoison =
+            llmnrPoison && llmnrPoison->Inspects(event.type);
+        const bool enrichWithNetProviderPersist =
+            netProviderPersist && netProviderPersist->Inspects(event.type);
+        const bool enrichWithPasswordVault =
+            passwordVault && passwordVault->Inspects(event.type);
+        const bool enrichWithArpPoison =
+            arpPoison && arpPoison->Inspects(event.type);
+        const bool enrichWithCloudMetadata =
+            cloudMetadata && cloudMetadata->Inspects(event.type);
+        const bool enrichWithGppPassword =
+            gppPassword && gppPassword->Inspects(event.type);
+        const bool enrichWithControlPanelProxy =
+            controlPanelProxy && controlPanelProxy->Inspects(event.type);
+        const bool enrichWithHiddenUserAccount =
+            hiddenUserAccount && hiddenUserAccount->Inspects(event.type);
+        const bool enrichWithPasswordPolicyDiscovery =
+            passwordPolicyDiscovery &&
+            passwordPolicyDiscovery->Inspects(event.type);
+        const bool enrichWithMsiPackageInstall =
+            msiPackageInstall && msiPackageInstall->Inspects(event.type);
+        const bool enrichWithLogEnumeration =
+            logEnumeration && logEnumeration->Inspects(event.type);
         const bool enrichWithCmstpBypass =
             cmstpBypass && cmstpBypass->Inspects(event.type);
         const bool enrichWithFileAssoc =
@@ -475,6 +596,20 @@ public:
             winlogonHijack && winlogonHijack->Inspects(event.type);
         const bool enrichWithMshtaAbuse =
             mshtaAbuse && mshtaAbuse->Inspects(event.type);
+        const bool enrichWithDotnetProxyExec =
+            dotnetProxyExec && dotnetProxyExec->Inspects(event.type);
+        const bool enrichWithWslAbuse =
+            wslAbuse && wslAbuse->Inspects(event.type);
+        const bool enrichWithMsdtAbuse =
+            msdtAbuse && msdtAbuse->Inspects(event.type);
+        const bool enrichWithSoftwareDiscovery =
+            softwareDiscovery && softwareDiscovery->Inspects(event.type);
+        const bool enrichWithNetShareDiscovery =
+            netShareDiscovery && netShareDiscovery->Inspects(event.type);
+        const bool enrichWithNonstandardPortEgress =
+            nonstandardPortEgress && nonstandardPortEgress->Inspects(event.type);
+        const bool enrichWithIsoMount =
+            isoMount && isoMount->Inspects(event.type);
         const bool enrichWithPsProfile =
             psProfile && psProfile->Inspects(event.type);
         const bool enrichWithDowngradeAttack =
@@ -559,6 +694,10 @@ public:
             winrmConfigTamper && winrmConfigTamper->Inspects(event.type);
         const bool enrichWithXslScript =
             xslScript && xslScript->Inspects(event.type);
+        const bool enrichWithEventlogTamper =
+            eventlogTamper && eventlogTamper->Inspects(event.type);
+        const bool enrichWithSshAbuse =
+            sshAbuse && sshAbuse->Inspects(event.type);
         const bool enrichWithDriverLoad =
             driverLoad && driverLoad->Inspects(event.type);
         const bool enrichWithFileless =
@@ -641,10 +780,22 @@ public:
             enrichWithShareChange || enrichWithLocalAccount ||
               enrichWithCanary || enrichWithHookPersist ||
               enrichWithTaskAbuse || enrichWithMasquerade ||
-               enrichWithPpidSpoof || enrichWithAccessibilityHijack ||
+               enrichWithPpidSpoof || enrichWithNetDiscovery ||
+               enrichWithPrivateKey || enrichWithAccessibilityHijack ||
                      enrichWithAclAbuse || enrichWithAmsiBypass || enrichWithAppInitDll || enrichWithAsRepRoast || enrichWithBootProvider || enrichWithCertAbuse || enrichWithCorProfiler || enrichWithCredFileHunt || enrichWithDcsync || enrichWithDevUtilProxy || enrichWithDiskWipe || enrichWithAvTamper || enrichWithTimestomp || enrichWithObfuscation ||
             enrichWithLsassDump || enrichWithShadowCopy ||
             enrichWithPersistBurst ||
+            enrichWithMailboxDelegate || enrichWithMailboxRule ||
+            enrichWithLlmnrPoison ||
+            enrichWithNetProviderPersist || enrichWithPasswordVault ||
+            enrichWithArpPoison ||
+            enrichWithCloudMetadata ||
+            enrichWithGppPassword ||
+            enrichWithControlPanelProxy ||
+            enrichWithHiddenUserAccount ||
+            enrichWithPasswordPolicyDiscovery ||
+            enrichWithMsiPackageInstall ||
+            enrichWithLogEnumeration ||
             enrichWithCmstpBypass || enrichWithFileAssoc ||
             enrichWithHiddenWindow ||
             enrichWithOfficePersist || enrichWithShortcutPersist ||
@@ -652,6 +803,11 @@ public:
             enrichWithDllSearchOrder || enrichWithSvcRecovery ||
             enrichWithComHijack || enrichWithWinlogonHijack ||
             enrichWithMshtaAbuse || enrichWithPsProfile ||
+            enrichWithDotnetProxyExec ||
+            enrichWithWslAbuse || enrichWithMsdtAbuse ||
+            enrichWithSoftwareDiscovery || enrichWithNetShareDiscovery ||
+            enrichWithNonstandardPortEgress ||
+            enrichWithIsoMount ||
             enrichWithDowngradeAttack || enrichWithDpapiAbuse ||
             enrichWithEmailCollection || enrichWithEtwScriptTamper ||
             enrichWithForcedAuth || enrichWithGoldenTicket ||
@@ -673,7 +829,11 @@ public:
             enrichWithNamedPipeAbuse ||
             enrichWithWebExfil || enrichWithWifiCredTheft ||
             enrichWithWinrmAbuse || enrichWithWinrmConfigTamper ||
-            enrichWithXslScript) {
+            enrichWithXslScript ||
+            enrichWithRegModify || enrichWithWmiExec ||
+            enrichWithLocalCollect || enrichWithLateralTransfer ||
+            enrichWithThreatIntel || enrichWithLateralChain ||
+            enrichWithEventlogTamper || enrichWithSshAbuse) {
             Event enriched(event);
             if (scanWithAmsi)
                 amsi->EnrichEligible(enriched);
@@ -779,6 +939,12 @@ public:
                 masquerade->Enrich(enriched);
             if (enrichWithPpidSpoof)
                 ppidSpoof->Enrich(enriched);
+            if (enrichWithNetDiscovery)
+                netDiscovery->Enrich(enriched);
+            if (enrichWithHostProfile)
+                hostProfile->Enrich(enriched);
+            if (enrichWithPrivateKey)
+                privateKey->Enrich(enriched);
             if (enrichWithAccessibilityHijack)
                 accessibilityHijack->Enrich(enriched);
             if (enrichWithAclAbuse)
@@ -809,12 +975,50 @@ public:
                 timestomp->Enrich(enriched);
             if (enrichWithObfuscation)
                 obfuscation->Enrich(enriched);
+            if (enrichWithRegModify)
+                regModify->Enrich(enriched);
+            if (enrichWithWmiExec)
+                wmiExec->Enrich(enriched);
+            if (enrichWithLocalCollect)
+                localCollect->Enrich(enriched);
+            if (enrichWithLateralTransfer)
+                lateralTransfer->Enrich(enriched);
+            if (enrichWithThreatIntel)
+                threatIntel->Enrich(enriched);
+            if (enrichWithLateralChain)
+                lateralChain->Enrich(enriched);
             if (enrichWithLsassDump)
                 lsassDump->Enrich(enriched);
             if (enrichWithShadowCopy)
                 shadowCopy->Enrich(enriched);
             if (enrichWithPersistBurst)
                 persistBurst->Enrich(enriched);
+            if (enrichWithMailboxRule)
+                mailboxRule->Enrich(enriched);
+            if (enrichWithMailboxDelegate)
+                mailboxDelegate->Enrich(enriched);
+            if (enrichWithLlmnrPoison)
+                llmnrPoison->Enrich(enriched);
+            if (enrichWithNetProviderPersist)
+                netProviderPersist->Enrich(enriched);
+            if (enrichWithPasswordVault)
+                passwordVault->Enrich(enriched);
+            if (enrichWithArpPoison)
+                arpPoison->Enrich(enriched);
+            if (enrichWithCloudMetadata)
+                cloudMetadata->Enrich(enriched);
+            if (enrichWithGppPassword)
+                gppPassword->Enrich(enriched);
+            if (enrichWithControlPanelProxy)
+                controlPanelProxy->Enrich(enriched);
+            if (enrichWithHiddenUserAccount)
+                hiddenUserAccount->Enrich(enriched);
+            if (enrichWithPasswordPolicyDiscovery)
+                passwordPolicyDiscovery->Enrich(enriched);
+            if (enrichWithMsiPackageInstall)
+                msiPackageInstall->Enrich(enriched);
+            if (enrichWithLogEnumeration)
+                logEnumeration->Enrich(enriched);
             if (enrichWithCmstpBypass)
                 cmstpBypass->Enrich(enriched);
             if (enrichWithFileAssoc)
@@ -843,6 +1047,20 @@ public:
                 winlogonHijack->Enrich(enriched);
             if (enrichWithMshtaAbuse)
                 mshtaAbuse->Enrich(enriched);
+            if (enrichWithDotnetProxyExec)
+                dotnetProxyExec->Enrich(enriched);
+            if (enrichWithWslAbuse)
+                wslAbuse->Enrich(enriched);
+            if (enrichWithMsdtAbuse)
+                msdtAbuse->Enrich(enriched);
+            if (enrichWithSoftwareDiscovery)
+                softwareDiscovery->Enrich(enriched);
+            if (enrichWithNetShareDiscovery)
+                netShareDiscovery->Enrich(enriched);
+            if (enrichWithNonstandardPortEgress)
+                nonstandardPortEgress->Enrich(enriched);
+            if (enrichWithIsoMount)
+                isoMount->Enrich(enriched);
             if (enrichWithPsProfile)
                 psProfile->Enrich(enriched);
             if (enrichWithDowngradeAttack)
@@ -927,6 +1145,10 @@ public:
                 winrmConfigTamper->Enrich(enriched);
             if (enrichWithXslScript)
                 xslScript->Enrich(enriched);
+            if (enrichWithEventlogTamper)
+                eventlogTamper->Enrich(enriched);
+            if (enrichWithSshAbuse)
+                sshAbuse->Enrich(enriched);
             if (enrichWithCryptoMiner)
                 cryptoMiner->Enrich(enriched);
             if (enrichWithAntiAnalysis)
@@ -953,18 +1175,9 @@ public:
 
 private:
     void Dispatch(const Event& event) {
-        if (reporter) reporter->Enqueue(EventToJsonLine(event, redact));
-        if (rules && event.disposition != EventDisposition::ReportOnly) rules->OnEvent(event);
+        DeliverTelemetryEvent(event, reporter, redact, rules);
     }
 };
-
-static std::string EventReporterUrl(std::string url) {
-    const std::string suffix = "/ingest";
-    if (url.size() >= suffix.size() &&
-        url.compare(url.size() - suffix.size(), suffix.size(), suffix) == 0)
-        return url + "/events";
-    return url;
-}
 
 ICollector* CreateDriverCollector();
 ICollector* CreateFileFallbackCollector(std::vector<std::string> dirs);
@@ -984,27 +1197,27 @@ ICollector* CreateSysmonCollector(bool enableImageLoad, bool enableProcessAccess
                                    uint32_t queueCapacity,
                                   uint32_t workers, uint32_t maxXmlBytes,
                                   bool reputationEnable, uint64_t reputationMaxBytes,
-                                  bool reputationCacheOnlyTrust);
+                                  bool reputationCacheOnlyTrust, EventLogReplayOptions replay);
 ICollector* CreateSecurityLogCollector(uint32_t queueCapacity,
                                        uint32_t workers,
-                                       uint32_t maxXmlBytes);
+                                       uint32_t maxXmlBytes, EventLogReplayOptions replay);
 ICollector* CreateWmiCollector(uint32_t queueCapacity, uint32_t workers,
-                               uint32_t maxXmlBytes);
+                               uint32_t maxXmlBytes, EventLogReplayOptions replay);
 ICollector* CreateTaskSchedulerCollector(uint32_t queueCapacity,
                                          uint32_t workers,
-                                         uint32_t maxXmlBytes);
+                                         uint32_t maxXmlBytes, EventLogReplayOptions replay);
 ICollector* CreateDefenderCollector(uint32_t queueCapacity,
                                     uint32_t workers,
-                                    uint32_t maxXmlBytes);
+                                    uint32_t maxXmlBytes, EventLogReplayOptions replay);
 ICollector* CreatePowerShellCollector(uint32_t queueCapacity,
                                        uint32_t workers,
                                        uint32_t maxXmlBytes,
                                        uint32_t maxScriptChars,
-                                       PowerShellReassemblyConfig reassembly);
+                                       PowerShellReassemblyConfig reassembly, EventLogReplayOptions replay);
 ICollector* CreateStartupWatchCollector(std::vector<std::string> dirs);
 ICollector* CreateImageLoadCollector(uint32_t queueCapacity);
 ICollector* CreatePrivilegeCollector(uint32_t queueCapacity, uint32_t workers,
-                                       uint32_t maxXmlBytes);
+                                       uint32_t maxXmlBytes, EventLogReplayOptions replay);
 ICollector* CreateDnsEtwCollector();
 ICollector* CreateUsbCollector(uint32_t pollMs, uint64_t dedupWindowMs);
 ICollector* CreateListenerCollector(uint32_t pollMs);
@@ -1044,7 +1257,8 @@ struct Options {
     bool rulesGiven = false;
     std::string rulesPath;
     char action = 0; /* 0 = run, 'I' = install-service, 'U' = uninstall-service,
-                        'B' = security baseline */
+                        'B' = security baseline, 'T' = triage pack */
+    std::string triageOut;
 };
 
 static bool ParseArgs(int argc, wchar_t** argv, Config& cfg, Options& opt) {
@@ -1095,12 +1309,25 @@ static bool ParseArgs(int argc, wchar_t** argv, Config& cfg, Options& opt) {
                 return false;
             }
             opt.action = 'U';
+        } else if (arg == "--triage") {
+            if (opt.action != 0) {
+                std::fprintf(stderr, "only one action may be specified\n");
+                return false;
+            }
+            opt.action = 'T';
+        } else if (arg == "--out") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "--out requires a directory argument\n");
+                return false;
+            }
+            i = i + 1;
+            opt.triageOut = WideToUtf8(argv[i]);
         } else if (arg == "--help" || arg == "-h") {
             std::printf(
                 "edr.exe [--console] [--service] [--selftest]\n"
                 "        [--config <path>] [--rules <path>] [--redact=on|off]\n"
                 "        [--baseline] [--sysinfo] [--install-service] "
-                "[--uninstall-service]\n");
+                "[--uninstall-service] [--triage [--out <dir>]]\n");
             return false;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", arg.c_str());
@@ -1108,6 +1335,14 @@ static bool ParseArgs(int argc, wchar_t** argv, Config& cfg, Options& opt) {
         }
     }
     return true;
+}
+
+/* Current wall clock as a FILETIME tick count (100ns), matching the unit used
+ * by every Event::ts100ns and therefore by the correlation window. */
+static uint64_t Now100ns() {
+    FILETIME ft;
+    GetSystemTimePreciseAsFileTime(&ft);
+    return ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
 }
 
 /* --selftest: synthetic events that must hit EDR-001 and EDR-004. */
@@ -1335,7 +1570,9 @@ public:
                     cfg.responseEnableQuarantine, cfg.responseQuarantineDir,
                     cfg.responseQuarantineMaxFileBytes,
                     cfg.responseMaxTreeSize,
-                    cfg.responseEnableDeleteFile)) {
+                    cfg.responseEnableDeleteFile,
+                    cfg.responseEnableProcessSuspend,
+                    cfg.responseEnableProcessResume)) {
                 std::fprintf(stderr,
                     "[edr] response channel enabled but startup failed: %s\n",
                     err.c_str());
@@ -1412,22 +1649,42 @@ public:
         }
         std::fprintf(stderr, "[edr] loaded %zu rules from %s\n",
                      m_rules.RuleCount(), cfg.rulesPath.c_str());
+        if (cfg.ruleReloadEnable)
+            std::fprintf(stderr,
+                         "[edr] rules hot reload armed (every %us; parse "
+                         "failures keep the previous rule set)\n",
+                         cfg.ruleReloadPollSeconds);
 
         m_alerter = std::make_unique<Alerter>(cfg.alertsPath, cfg.redact,
                                               cfg.eventLog);
         if (!m_alerter->Open()) {
-            std::fprintf(stderr, "[edr] cannot open %s; alerts go to Event Log only\n",
+            std::fprintf(stderr, "[edr] cannot open %s; alert persistence unavailable\n",
                          cfg.alertsPath.c_str());
         }
         if (cfg.reporterEnable) {
-            m_reporter = std::make_unique<Reporter>(cfg.reporterUrl, cfg.reporterApiKey);
-            if (!m_reporter->Start()) {
-                std::fprintf(stderr, "[edr] reporter enabled but URL invalid; disabled\n");
-                m_reporter.reset();
+            ReporterSpoolOptions alertSpool;
+            if (cfg.reporterSpoolEnable) {
+                alertSpool.directory = cfg.reporterSpoolDirectory;
+                alertSpool.maxRecords = cfg.reporterSpoolMaxRecords;
+                alertSpool.maxBytes = static_cast<size_t>(cfg.reporterSpoolMaxBytes);
+                alertSpool.maxItemBytes = static_cast<size_t>(cfg.reporterSpoolMaxItemBytes);
             }
+            m_reporter = std::make_unique<Reporter>(cfg.reporterUrl,
+                cfg.reporterApiKey, 1000, Reporter::PostFn{}, alertSpool);
+            if (!m_reporter->Start()) {
+                std::fprintf(stderr, "[edr] alert reporter unavailable (spool=%s)\n",
+                             m_reporter->GetSpoolStatus().c_str());
+            }
+            ReporterSpoolOptions eventSpool = alertSpool;
+            if (cfg.reporterSpoolEnable)
+                eventSpool.directory = cfg.reporterEventSpoolDirectory;
             m_eventReporter = std::make_unique<Reporter>(
-                EventReporterUrl(cfg.reporterUrl), cfg.reporterApiKey);
-            if (!m_eventReporter->Start()) m_eventReporter.reset();
+                EventReporterUrl(cfg.reporterUrl), cfg.reporterApiKey,
+                1000, Reporter::PostFn{}, eventSpool);
+            if (!m_eventReporter->Start()) {
+                std::fprintf(stderr, "[edr] event reporter unavailable (spool=%s)\n",
+                             m_eventReporter->GetSpoolStatus().c_str());
+            }
         }
 
         if (cfg.syslogEnable) {
@@ -1451,6 +1708,27 @@ public:
                     static_cast<unsigned long>(cfg.syslogPort),
                     static_cast<unsigned long>(cfg.syslogFacility));
             }
+        }
+
+        if (cfg.webhookEnable) {
+            m_webhookNotifier = std::make_unique<WebhookNotifier>(
+                cfg.webhookEnable, cfg.webhookUrl, cfg.webhookTimeoutSeconds,
+                cfg.webhookQueueCapacity);
+            std::fprintf(stderr, "[edr] webhook notifier armed (%s, timeout=%us, queue capacity=%zu)\n",
+                         cfg.webhookUrl.c_str(),
+                         static_cast<unsigned>(cfg.webhookTimeoutSeconds),
+                         cfg.webhookQueueCapacity);
+        }
+
+        /* Webhook delivery rides the Alerter sink so EVERY persisted alert
+         * (rule alerts and auto-responder follow-ups alike) is mirrored to
+         * the notifier exactly once, with the same JSON line that landed in
+         * alerts.jsonl. m_alerter is already constructed above; registered
+         * here so m_webhookNotifier is live before any alert can fire. */
+        if (m_alerter) {
+            m_alerter->SetSink([this](const std::string& alertJson) {
+                if (m_webhookNotifier) m_webhookNotifier->Notify(alertJson);
+            });
         }
 
         if (cfg.autoResponseEnable) {
@@ -1558,6 +1836,26 @@ public:
         }
 
         m_rules.SetAlertCallback([this](const Alert& alert) {
+            /* Correlate before dispatching so the roll-up sees this alert and
+             * the incident id is available to any consumer that wants it. The
+             * correlator is a pure observer: it never triggers a response.
+             * Roll-up events are excluded: folding one back in would make the
+             * incident graph feed on its own output. */
+            if (m_correlation && alert.event != nullptr &&
+                !CorrelationRollup::IsRollup(*alert.event)) {
+                const CorrelationAnnotation annotation =
+                    m_correlation->Observe(alert);
+                if (!annotation.incidentId.empty()) {
+                    std::fprintf(stderr,
+                        "[edr] %s %s -> %s (stage=%s, alerts=%u)\n",
+                        alert.severity.c_str(), alert.ruleId.c_str(),
+                        annotation.incidentId.c_str(),
+                        annotation.stage.empty() ? "-" : annotation.stage.c_str(),
+                        static_cast<unsigned>(annotation.alertCount));
+                    if (m_rollup != nullptr)
+                        m_rollup->Publish(annotation, *alert.event);
+                }
+            }
             m_alerter->OnAlert(alert);
             if (m_reporter) {
                 m_reporter->Enqueue(AlertToJsonLine(alert, m_redact));
@@ -1566,6 +1864,8 @@ public:
                 m_syslogForwarder->Enqueue(alert.severity, alert.ruleId,
                                            AlertToJsonLine(alert, m_redact));
             }
+            /* Webhook is fed from Alerter::SetSink (OnAlert tail) so rule
+             * alerts and responder follow-ups are mirrored exactly once. */
             if ((alert.action == "terminate" || alert.action == "kill" ||
                  alert.action == "delete_file") && m_autoResponder) {
                 m_autoResponder->Enqueue(alert);
@@ -1926,6 +2226,36 @@ public:
             m_dispatch.ppidSpoof = m_ppidSpoof.get();
             std::fprintf(stderr, "[edr] ppid spoof detector ready\n");
         }
+        if (cfg.netDiscoveryEnable) {
+            m_netDiscovery = std::make_unique<NetDiscoveryDetector>(
+                cfg.netDiscoveryEnable, cfg.netDiscoveryMinScore,
+                cfg.netDiscoveryWindowSeconds,
+                cfg.netDiscoveryBurstThreshold,
+                cfg.netDiscoveryDedupWindowSeconds,
+                cfg.netDiscoveryStateCapacity);
+            m_dispatch.netDiscovery = m_netDiscovery.get();
+            std::fprintf(stderr, "[edr] net discovery detector ready\n");
+        }
+        if (cfg.hostProfileEnable) {
+            m_hostProfile = std::make_unique<HostProfileDetector>(
+                cfg.hostProfileEnable, cfg.hostProfileMinScore,
+                cfg.hostProfileWindowSeconds, cfg.hostProfileMinCategories,
+                cfg.hostProfileDedupWindowSeconds,
+                cfg.hostProfileStateCapacity);
+            m_dispatch.hostProfile = m_hostProfile.get();
+            std::fprintf(stderr,
+                         "[edr] host profile detector ready "
+                         "(min_categories=%u)\n",
+                         cfg.hostProfileMinCategories);
+        }
+        if (cfg.privateKeyEnable) {
+            m_privateKey = std::make_unique<PrivateKeyDetector>(
+                cfg.privateKeyEnable, cfg.privateKeyMinScore,
+                cfg.privateKeyDedupWindowSeconds,
+                cfg.privateKeyStateCapacity);
+            m_dispatch.privateKey = m_privateKey.get();
+            std::fprintf(stderr, "[edr] private key detector ready\n");
+        }
         if (cfg.accessibilityHijackEnable) {
             m_accessibilityHijack = std::make_unique<AccessibilityHijackDetector>(
                 cfg.accessibilityHijackEnable,
@@ -2043,6 +2373,144 @@ public:
                 cfg.obfuscationStateCapacity);
             m_dispatch.obfuscation = m_obfuscation.get();
             std::fprintf(stderr, "[edr] obfuscation detector ready\n");
+        }
+        if (cfg.regModifyEnable) {
+            m_regModify = std::make_unique<RegModifyDetector>(
+                cfg.regModifyEnable, cfg.regModifyMinScore,
+                cfg.regModifyDedupWindowSeconds, cfg.regModifyStateCapacity);
+            m_dispatch.regModify = m_regModify.get();
+            std::fprintf(stderr, "[edr] reg modify detector ready\n");
+        }
+        if (cfg.wmiExecEnable) {
+            m_wmiExec = std::make_unique<WmiExecDetector>(
+                cfg.wmiExecEnable, cfg.wmiExecMinScore,
+                cfg.wmiExecDedupWindowSeconds, cfg.wmiExecStateCapacity);
+            m_dispatch.wmiExec = m_wmiExec.get();
+            std::fprintf(stderr, "[edr] wmi exec detector ready\n");
+        }
+        if (cfg.localCollectEnable) {
+            m_localCollect = std::make_unique<LocalCollectDetector>(
+                cfg.localCollectEnable, cfg.localCollectMinScore,
+                cfg.localCollectDedupWindowSeconds,
+                cfg.localCollectStateCapacity);
+            m_dispatch.localCollect = m_localCollect.get();
+            std::fprintf(stderr, "[edr] local collect detector ready\n");
+        }
+        if (cfg.lateralTransferEnable) {
+            m_lateralTransfer = std::make_unique<LateralTransferDetector>(
+                cfg.lateralTransferEnable, cfg.lateralTransferMinScore,
+                cfg.lateralTransferDedupWindowSeconds,
+                cfg.lateralTransferStateCapacity);
+            m_dispatch.lateralTransfer = m_lateralTransfer.get();
+            std::fprintf(stderr, "[edr] lateral transfer detector ready\n");
+        }
+        if (cfg.threatIntelEnable) {
+            m_threatIntel = std::make_unique<ThreatIntelDetector>(
+                cfg.threatIntelEnable, cfg.threatIntelMinScore,
+                cfg.threatIntelDedupWindowSeconds,
+                cfg.threatIntelStateCapacity,
+                cfg.threatIntelReloadPollSeconds);
+            std::string intelError;
+            if (m_threatIntel->LoadIndicators(cfg.threatIntelFeedPath,
+                                              intelError)) {
+                std::fprintf(stderr,
+                    "[edr] threat intel detector ready (%lu indicators from %s)\n",
+                    static_cast<unsigned long>(m_threatIntel->IndicatorCount()),
+                    cfg.threatIntelFeedPath.c_str());
+                m_dispatch.threatIntel = m_threatIntel.get();
+            } else {
+                /* Operators enable this for the coverage, so a broken feed
+                 * must be loud rather than a silent no-op. */
+                std::fprintf(stderr,
+                    "[edr] threat intel feed unavailable (%s): %s; %s\n",
+                    cfg.threatIntelFeedPath.c_str(), intelError.c_str(),
+                    cfg.threatIntelReloadPollSeconds != 0
+                        ? "polling will retry" : "detector disabled");
+                if (cfg.threatIntelReloadPollSeconds != 0)
+                    m_dispatch.threatIntel = m_threatIntel.get();
+                else
+                    m_threatIntel.reset();
+            }
+        }
+        if (cfg.lateralChainEnable) {
+            m_lateralChain = std::make_unique<LateralChainDetector>(
+                cfg.lateralChainEnable, cfg.lateralChainMinScore,
+                cfg.lateralChainWindowSeconds,
+                cfg.lateralChainDedupWindowSeconds,
+                cfg.lateralChainStateCapacity);
+            m_dispatch.lateralChain = m_lateralChain.get();
+            std::fprintf(stderr, "[edr] lateral chain detector ready\n");
+        }
+        if (cfg.correlationEnable) {
+            try {
+                m_correlation = std::make_unique<CorrelationEngine>(
+                    cfg.correlationEnable, cfg.correlationWindowSeconds,
+                    cfg.correlationStateCapacity,
+                    cfg.correlationMinAlertsToClose);
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "[edr] correlation unavailable: %s; "
+                                     "detection continues\n", error.what());
+                m_correlation.reset();
+            }
+        }
+        if (cfg.correlationEnable && m_correlation) {
+            /* Republish crossed campaign bands onto the bus so a rule can
+             * alert on the kill chain as one campaign (EDR-443). Without this
+             * the correlator's score/stage totals only ever reached stderr. */
+            m_rollup = std::make_unique<CorrelationRollup>(
+                cfg.correlationRollupEnable, cfg.correlationRollupMinStageCount,
+                cfg.correlationRollupMinScore, cfg.correlationRollupStateCapacity);
+            m_rollup->SetBus(&m_bus);
+
+            /* Durable incident sink. Incidents are the kill-chain roll-up an
+             * analyst actually wants, so losing them at process exit would
+             * waste the correlator's whole output. A write failure is loud but
+             * never disables detection. */
+            m_incidentStore = std::make_unique<IncidentStore>(
+                cfg.correlationIncidentPath, cfg.redact,
+                cfg.correlationMaxRecords);
+            const bool storeOpen = m_incidentStore->Open();
+            if (m_incidentStore->Enabled() && !storeOpen) {
+                std::fprintf(stderr,
+                    "[edr] WARNING: could not open incident store '%s'; "
+                    "incidents will not be persisted\n",
+                    cfg.correlationIncidentPath.c_str());
+            }
+
+            /* The callback runs on the EventBus consumer thread, so it must
+             * stay cheap: serialize and append, no blocking work. */
+            IncidentStore* store = m_incidentStore.get();
+            m_correlation->SetIncidentCallback([store](const Incident& incident) {
+                std::fprintf(stderr,
+                    "[edr] incident %s closed: severity=%s score=%d alerts=%u stages=%zu\n",
+                    incident.id.c_str(), incident.severity.c_str(),
+                    incident.score,
+                    static_cast<unsigned>(incident.alertCount),
+                    incident.stages.size());
+                if (store != nullptr) {
+                    store->OnIncidentClosed(incident);
+                }
+            });
+            m_correlation->SetIncidentOpenedCallback([store](const Incident& incident) {
+                if (store != nullptr) {
+                    store->OnIncidentOpened(incident);
+                }
+            });
+            m_dispatch.correlation = m_correlation.get();
+            std::fprintf(stderr, "[edr] correlation engine ready "
+                                 "(window=%us, min_alerts=%u, rollup=%s, "
+                                 "rollup_band=%u tactics/%u score)\n",
+                         cfg.correlationWindowSeconds,
+                         cfg.correlationMinAlertsToClose,
+                         m_rollup && cfg.correlationRollupEnable ? "on" : "off",
+                         cfg.correlationRollupMinStageCount,
+                         cfg.correlationRollupMinScore);
+            if (m_incidentStore && storeOpen) {
+                std::fprintf(stderr,
+                    "[edr] incident store armed (path=%s, max_records=%u)\n",
+                    cfg.correlationIncidentPath.c_str(),
+                    static_cast<unsigned>(cfg.correlationMaxRecords));
+            }
         }
         if (cfg.lsassDumpEnable) {
             m_lsassDump = std::make_unique<LsassDumpDetector>(
@@ -2163,6 +2631,120 @@ public:
             m_dispatch.persistBurst = m_persistBurst.get();
             std::fprintf(stderr, "[edr] persistence burst detector ready\n");
         }
+        if (cfg.mailboxRuleEnable) {
+            m_mailboxRule = std::make_unique<MailboxRuleDetector>(
+                cfg.mailboxRuleEnable, cfg.mailboxRuleMinScore,
+                cfg.mailboxRuleDedupWindowSeconds,
+                cfg.mailboxRuleStateCapacity);
+            m_dispatch.mailboxRule = m_mailboxRule.get();
+            std::fprintf(stderr, "[edr] mailbox rule detector ready\n");
+        }
+        if (cfg.mailboxDelegateEnable) {
+            m_mailboxDelegate = std::make_unique<MailboxDelegateDetector>(
+                cfg.mailboxDelegateEnable, cfg.mailboxDelegateMinScore,
+                cfg.mailboxDelegateDedupWindowSeconds,
+                cfg.mailboxDelegateStateCapacity);
+            m_dispatch.mailboxDelegate = m_mailboxDelegate.get();
+            std::fprintf(stderr, "[edr] mailbox delegate detector ready\n");
+        }
+        if (cfg.llmnrPoisonEnable) {
+            m_llmnrPoison = std::make_unique<LlmnrPoisonDetector>(
+                cfg.llmnrPoisonEnable, cfg.llmnrPoisonMinScore,
+                cfg.llmnrPoisonDedupWindowSeconds,
+                cfg.llmnrPoisonStateCapacity);
+            m_dispatch.llmnrPoison = m_llmnrPoison.get();
+            std::fprintf(stderr, "[edr] llmnr poison detector ready\n");
+        }
+        if (cfg.netProviderPersistEnable) {
+            m_netProviderPersist = std::make_unique<NetProviderPersistDetector>(
+                cfg.netProviderPersistEnable, cfg.netProviderPersistMinScore,
+                cfg.netProviderPersistDedupWindowSeconds,
+                cfg.netProviderPersistStateCapacity);
+            m_dispatch.netProviderPersist = m_netProviderPersist.get();
+            std::fprintf(stderr, "[edr] netprovider persist detector ready\n");
+        }
+        if (cfg.passwordVaultEnable) {
+            m_passwordVault = std::make_unique<PasswordVaultDetector>(
+                cfg.passwordVaultEnable, cfg.passwordVaultMinScore,
+                cfg.passwordVaultDedupWindowSeconds,
+                cfg.passwordVaultStateCapacity);
+            m_dispatch.passwordVault = m_passwordVault.get();
+            std::fprintf(stderr, "[edr] password vault detector ready\n");
+        }
+        if (cfg.arpPoisonEnable) {
+            m_arpPoison = std::make_unique<ArpPoisonDetector>(
+                cfg.arpPoisonEnable, cfg.arpPoisonMinScore,
+                cfg.arpPoisonDedupWindowSeconds,
+                cfg.arpPoisonStateCapacity);
+            m_dispatch.arpPoison = m_arpPoison.get();
+            std::fprintf(stderr, "[edr] arp poison detector ready\n");
+        }
+        if (cfg.cloudMetadataEnable) {
+            m_cloudMetadata = std::make_unique<CloudMetadataDetector>(
+                cfg.cloudMetadataEnable, cfg.cloudMetadataMinScore,
+                cfg.cloudMetadataDedupWindowSeconds,
+                cfg.cloudMetadataStateCapacity);
+            m_dispatch.cloudMetadata = m_cloudMetadata.get();
+            std::fprintf(stderr, "[edr] cloud metadata detector ready\n");
+        }
+        if (cfg.gppPasswordEnable) {
+            m_gppPassword = std::make_unique<GppPasswordDetector>(
+                cfg.gppPasswordEnable, cfg.gppPasswordMinScore,
+                cfg.gppPasswordDedupWindowSeconds,
+                cfg.gppPasswordStateCapacity);
+            m_dispatch.gppPassword = m_gppPassword.get();
+            std::fprintf(stderr, "[edr] gpp password detector ready\n");
+        }
+        if (cfg.controlPanelProxyEnable) {
+            m_controlPanelProxy =
+                std::make_unique<ControlPanelProxyDetector>(
+                    cfg.controlPanelProxyEnable,
+                    cfg.controlPanelProxyMinScore,
+                    cfg.controlPanelProxyDedupWindowSeconds,
+                    cfg.controlPanelProxyStateCapacity);
+            m_dispatch.controlPanelProxy = m_controlPanelProxy.get();
+            std::fprintf(stderr,
+                         "[edr] control panel proxy detector ready\n");
+        }
+        if (cfg.hiddenUserAccountEnable) {
+            m_hiddenUserAccount =
+                std::make_unique<HiddenUserAccountDetector>(
+                    cfg.hiddenUserAccountEnable,
+                    cfg.hiddenUserAccountMinScore,
+                    cfg.hiddenUserAccountDedupWindowSeconds,
+                    cfg.hiddenUserAccountStateCapacity);
+            m_dispatch.hiddenUserAccount = m_hiddenUserAccount.get();
+            std::fprintf(stderr,
+                         "[edr] hidden user account detector ready\n");
+        }
+        if (cfg.passwordPolicyDiscoveryEnable) {
+            m_passwordPolicyDiscovery =
+                std::make_unique<PasswordPolicyDiscoveryDetector>(
+                    cfg.passwordPolicyDiscoveryEnable,
+                    cfg.passwordPolicyDiscoveryMinScore,
+                    cfg.passwordPolicyDiscoveryDedupWindowSeconds,
+                    cfg.passwordPolicyDiscoveryStateCapacity);
+            m_dispatch.passwordPolicyDiscovery =
+                m_passwordPolicyDiscovery.get();
+            std::fprintf(stderr,
+                         "[edr] password policy discovery detector ready\n");
+        }
+        if (cfg.msiPackageInstallEnable) {
+            m_msiPackageInstall = std::make_unique<MsiPackageInstallDetector>(
+                cfg.msiPackageInstallEnable, cfg.msiPackageInstallMinScore,
+                cfg.msiPackageInstallDedupWindowSeconds,
+                cfg.msiPackageInstallStateCapacity);
+            m_dispatch.msiPackageInstall = m_msiPackageInstall.get();
+            std::fprintf(stderr, "[edr] msi package install detector ready\n");
+        }
+        if (cfg.logEnumerationEnable) {
+            m_logEnumeration = std::make_unique<LogEnumerationDetector>(
+                cfg.logEnumerationEnable, cfg.logEnumerationMinScore,
+                cfg.logEnumerationDedupWindowSeconds,
+                cfg.logEnumerationStateCapacity);
+            m_dispatch.logEnumeration = m_logEnumeration.get();
+            std::fprintf(stderr, "[edr] log enumeration detector ready\n");
+        }
         if (cfg.cmstpBypassEnable) {
             m_cmstpBypass = std::make_unique<CmstpBypassDetector>(
                 cfg.cmstpBypassEnable, cfg.cmstpBypassMinScore,
@@ -2279,6 +2861,71 @@ public:
                 cfg.mshtaAbuseStateCapacity);
             m_dispatch.mshtaAbuse = m_mshtaAbuse.get();
             std::fprintf(stderr, "[edr] mshta abuse detector ready\n");
+        }
+        if (cfg.dotnetProxyExecEnable) {
+            m_dotnetProxyExec = std::make_unique<DotnetProxyExecDetector>(
+                cfg.dotnetProxyExecEnable, cfg.dotnetProxyExecMinScore,
+                cfg.dotnetProxyExecDedupWindowSeconds,
+                cfg.dotnetProxyExecStateCapacity);
+            m_dispatch.dotnetProxyExec = m_dotnetProxyExec.get();
+            std::fprintf(stderr, "[edr] dotnet proxy exec detector ready\n");
+        }
+        if (cfg.wslAbuseEnable) {
+            m_wslAbuse = std::make_unique<WslAbuseDetector>(
+                cfg.wslAbuseEnable, cfg.wslAbuseMinScore,
+                cfg.wslAbuseDedupWindowSeconds,
+                cfg.wslAbuseStateCapacity);
+            m_dispatch.wslAbuse = m_wslAbuse.get();
+            std::fprintf(stderr, "[edr] wsl abuse detector ready\n");
+        }
+        if (cfg.msdtAbuseEnable) {
+            m_msdtAbuse = std::make_unique<MsdtAbuseDetector>(
+                cfg.msdtAbuseEnable, cfg.msdtAbuseMinScore,
+                cfg.msdtAbuseDedupWindowSeconds,
+                cfg.msdtAbuseStateCapacity);
+            m_dispatch.msdtAbuse = m_msdtAbuse.get();
+            std::fprintf(stderr, "[edr] msdt abuse detector ready\n");
+        }
+        if (cfg.softwareDiscoveryEnable) {
+            m_softwareDiscovery = std::make_unique<SoftwareDiscoveryDetector>(
+                cfg.softwareDiscoveryEnable, cfg.softwareDiscoveryMinScore,
+                cfg.softwareDiscoveryWindowSeconds,
+                cfg.softwareDiscoveryMinCategories,
+                cfg.softwareDiscoveryDedupWindowSeconds,
+                cfg.softwareDiscoveryStateCapacity);
+            m_dispatch.softwareDiscovery = m_softwareDiscovery.get();
+            std::fprintf(stderr, "[edr] software discovery detector ready\n");
+        }
+        if (cfg.netShareDiscoveryEnable) {
+            m_netShareDiscovery = std::make_unique<NetShareDiscoveryDetector>(
+                cfg.netShareDiscoveryEnable, cfg.netShareDiscoveryMinScore,
+                cfg.netShareDiscoveryWindowSeconds,
+                cfg.netShareDiscoveryMinCommands,
+                cfg.netShareDiscoveryDedupWindowSeconds,
+                cfg.netShareDiscoveryStateCapacity);
+            m_dispatch.netShareDiscovery = m_netShareDiscovery.get();
+            std::fprintf(stderr, "[edr] net share discovery detector ready\n");
+        }
+        if (cfg.nonstandardPortEgressEnable) {
+            m_nonstandardPortEgress =
+                std::make_unique<NonstandardPortEgressDetector>(
+                    cfg.nonstandardPortEgressEnable,
+                    cfg.nonstandardPortEgressMinScore,
+                    cfg.nonstandardPortEgressWindowSeconds,
+                    cfg.nonstandardPortEgressDedupWindowSeconds,
+                    cfg.nonstandardPortEgressStateCapacity);
+            m_dispatch.nonstandardPortEgress =
+                m_nonstandardPortEgress.get();
+            std::fprintf(stderr,
+                         "[edr] nonstandard port egress detector ready\n");
+        }
+        if (cfg.isoMountEnable) {
+            m_isoMount = std::make_unique<IsoMountDetector>(
+                cfg.isoMountEnable, cfg.isoMountMinScore,
+                cfg.isoMountDedupWindowSeconds,
+                cfg.isoMountStateCapacity);
+            m_dispatch.isoMount = m_isoMount.get();
+            std::fprintf(stderr, "[edr] iso mount detector ready\n");
         }
         if (cfg.psProfileEnable) {
             m_psProfile = std::make_unique<PsProfileDetector>(
@@ -2615,6 +3262,22 @@ public:
             m_dispatch.xslScript = m_xslScript.get();
             std::fprintf(stderr, "[edr] xsl script detector ready\n");
         }
+        if (cfg.eventlogTamperEnable) {
+            m_eventlogTamper = std::make_unique<EventlogTamperDetector>(
+                cfg.eventlogTamperEnable, cfg.eventlogTamperMinScore,
+                cfg.eventlogTamperDedupWindowSeconds,
+                cfg.eventlogTamperStateCapacity);
+            m_dispatch.eventlogTamper = m_eventlogTamper.get();
+            std::fprintf(stderr, "[edr] eventlog tamper detector ready\n");
+        }
+        if (cfg.sshAbuseEnable) {
+            m_sshAbuse = std::make_unique<SshAbuseDetector>(
+                cfg.sshAbuseEnable, cfg.sshAbuseMinScore,
+                cfg.sshAbuseDedupWindowSeconds,
+                cfg.sshAbuseStateCapacity);
+            m_dispatch.sshAbuse = m_sshAbuse.get();
+            std::fprintf(stderr, "[edr] ssh abuse detector ready\n");
+        }
         if (cfg.shareChangeEnable) {
             m_shareChange = std::make_unique<ShareChangeDetector>();
             m_dispatch.shareChange = m_shareChange.get();
@@ -2688,7 +3351,20 @@ public:
             m_dispatch.usbExfil = m_usbExfil.get();
             std::fprintf(stderr, "[edr] usb exfil detector ready\n");
         }
-       m_bus.Start(&m_dispatch);
+        if (cfg.healthEnable) {
+            if (cfg.healthDispatchTimingEnable) {
+                m_dispatchTiming = std::make_unique<DispatchTiming>(
+                    true, cfg.healthDispatchSlowWarnUs,
+                    cfg.healthDispatchWarnCooldownSeconds);
+                m_dispatch.timing = m_dispatchTiming.get();
+            }
+            std::fprintf(stderr,
+                "[edr-dispatch] timing=%s slow_warn_us=%u warn_cooldown_seconds=%u\n",
+                cfg.healthDispatchTimingEnable ? "enabled" : "disabled",
+                static_cast<unsigned>(cfg.healthDispatchSlowWarnUs),
+                static_cast<unsigned>(cfg.healthDispatchWarnCooldownSeconds));
+        }
+        m_bus.Start(&m_dispatch);
 
         if (cfg.selftest) {
             InjectSelftestEvents(m_bus);
@@ -2698,6 +3374,10 @@ public:
             }
             Sleep(200); /* allow sink callbacks to flush */
             m_bus.Stop();
+            if (m_dispatchTiming) {
+                std::fprintf(stderr, "[edr-dispatch] selftest dispatched_events=%llu\n",
+                    static_cast<unsigned long long>(m_dispatchTiming->TotalEvents()));
+            }
             if (m_autoResponder) m_autoResponder->Stop(); /* drain + join */
             m_amsi->Shutdown();
             m_alerter->Close();
@@ -2721,6 +3401,10 @@ public:
             cfg.enableHooksPowerShell;
         if (anyHooksEnabled)
             StartCollector("Hooks", CreateHooksCollector(cfg));
+        const EventLogReplayOptions replayOptions{
+            cfg.eventLogReplayEnable,
+            Utf8ToWide(cfg.eventLogReplayCheckpointDirectory),
+            cfg.eventLogReplayMaxPendingRecords};
         if (cfg.enableSysmon)
             StartCollector("Sysmon", CreateSysmonCollector(
                 cfg.enableSysmonImageLoad, cfg.enableSysmonProcessAccess,
@@ -2728,7 +3412,7 @@ public:
                 cfg.sysmonQueueCapacity, cfg.sysmonWorkers,
                 cfg.sysmonMaxXmlBytes, cfg.fileReputationEnable,
                 cfg.fileReputationMaxBytes,
-                cfg.fileReputationCacheOnlyTrust));
+                cfg.fileReputationCacheOnlyTrust, replayOptions));
         if (!iMonitorStarted) {
             bool etwStarted = cfg.enableProcEtw &&
                 StartCollector("process ETW", CreateProcEtwCollector(cfg.procEtwFullImage, cfg.procEtwUserSid));
@@ -2764,22 +3448,22 @@ public:
         if (cfg.enableSecurityLog)
             StartCollector("Security Log", CreateSecurityLogCollector(
                 cfg.securityLogQueueCapacity, cfg.securityLogWorkers,
-                cfg.securityLogMaxXmlBytes));        if (cfg.enableWmiCollector)
+                cfg.securityLogMaxXmlBytes, replayOptions));        if (cfg.enableWmiCollector)
             StartCollector("WMI", CreateWmiCollector(
                 cfg.wmiQueueCapacity, cfg.wmiWorkers,
-                cfg.wmiMaxXmlBytes));
+                cfg.wmiMaxXmlBytes, replayOptions));
         if (cfg.enableTaskSchedulerLog)
             StartCollector("TaskScheduler", CreateTaskSchedulerCollector(
                 cfg.taskSchedulerQueueCapacity, cfg.taskSchedulerWorkers,
-                cfg.taskSchedulerMaxXmlBytes));
+                cfg.taskSchedulerMaxXmlBytes, replayOptions));
         if (cfg.enableDefenderLog)
             StartCollector("Microsoft Defender", CreateDefenderCollector(
                 cfg.defenderQueueCapacity, cfg.defenderWorkers,
-                cfg.defenderMaxXmlBytes));
+                cfg.defenderMaxXmlBytes, replayOptions));
         if (cfg.enableRdpLog)
             StartCollector("RDP session", CreateRdpCollector(
                 cfg.rdpLogQueueCapacity, cfg.rdpLogWorkers,
-                cfg.rdpLogMaxXmlBytes));
+                cfg.rdpLogMaxXmlBytes, replayOptions));
         if (cfg.enablePowerShellLog)
             StartCollector("PowerShell", CreatePowerShellCollector(
                 cfg.powerShellQueueCapacity, cfg.powerShellWorkers,
@@ -2790,7 +3474,7 @@ public:
                  cfg.powerShellReassemblyMaxAssembledBytes,
                  cfg.powerShellReassemblyStateCapacity,
                  cfg.powerShellReassemblyMaxBufferedBytes,
-                 cfg.powerShellReassemblyTimeoutSeconds}));
+                 cfg.powerShellReassemblyTimeoutSeconds}, replayOptions));
         if (cfg.enableStartupWatch)
             StartCollector("startup watch",
                            CreateStartupWatchCollector(cfg.startupWatchDirs));
@@ -2800,7 +3484,7 @@ public:
 if (cfg.enablePrivilegeEsc)
             StartCollector("privilege escalation", CreatePrivilegeCollector(
                 cfg.privilegeEscQueueCapacity, cfg.privilegeEscWorkers,
-                cfg.privilegeEscMaxXmlBytes));
+                cfg.privilegeEscMaxXmlBytes, replayOptions));
         if (cfg.enableDnsEtw)
             StartCollector("DNS ETW", CreateDnsEtwCollector());
         if (cfg.enableUsbMonitor)
@@ -2867,14 +3551,58 @@ if (cfg.enablePrivilegeEsc)
         if (cfg.healthEnable) {
             m_health = std::make_unique<HealthHeartbeat>(
                 cfg.healthPollSeconds, &m_bus, m_syslogForwarder.get(),
-                "started=" + std::to_string(m_collectors.size()));
+                "started=" + std::to_string(m_collectors.size()),
+                m_reporter.get(), m_eventReporter.get(), [this] {
+                    std::vector<HealthComponent> components;
+                    components.push_back(SampleDispatchTimingHealth(m_dispatchTiming.get()));
+                    for (size_t i = 0; i < m_collectors.size(); ++i)
+                        components.push_back(SampleCollectorHealth(
+                            m_collectorNames[i], m_collectors[i].get()));
+                    for (const auto& name : m_failedCollectors) {
+                        HealthComponent component;
+                        component.name = name;
+                        component.state = "unavailable";
+                        components.push_back(std::move(component));
+                    }
+                    HealthComponent alerts;
+                    alerts.name = "alerts";
+                    alerts.state = "unavailable";
+                    if (m_alerter) {
+                        const auto status = m_alerter->GetWriteStatus();
+                        alerts.state = status.writable ? "writable" : "unavailable";
+                        alerts.countersAvailable = true;
+                        alerts.counters = {{"write_failures", status.writeFailures},
+                                           {"chain_sequence", status.chainSequence}};
+                    }
+                    components.push_back(std::move(alerts));
+                    HealthComponent incidents;
+                    incidents.name = "incidents";
+                    incidents.state = "disabled";
+                    if (m_incidentStore) {
+                        const auto status = m_incidentStore->GetWriteStatus();
+                        incidents.state = !status.enabled ? "disabled" :
+                            status.truncated ? "truncated" :
+                            status.writable ? "writable" :
+                            status.open && status.lastError == "per-instance incident record limit reached"
+                                ? "capacity_reached" : "unavailable";
+                        incidents.countersAvailable = true;
+                        incidents.counters = {{"write_failures", status.writeFailures},
+                                              {"dropped", status.dropped},
+                                              {"chain_sequence", status.chainSequence}};
+                    }
+                    components.push_back(std::move(incidents));
+                    return components;
+                });
             if (m_health->Start()) {
                 std::fprintf(stderr,
                     "[edr] health heartbeat armed (every %lus)\n",
                     static_cast<unsigned long>(cfg.healthPollSeconds));
             } else {
+                std::fprintf(stderr, "[edr-health] {\"sampling\":\"unavailable\",\"last_sample_ts\":null}\n");
                 m_health.reset();
             }
+        } else {
+            std::fprintf(stderr, "[edr-health] {\"sampling\":\"disabled\",\"last_sample_ts\":null}\n");
         }
 
         // Initialize process tree builder
@@ -2890,6 +3618,7 @@ if (cfg.enablePrivilegeEsc)
         if (!cfg.runAsService)
             std::fprintf(stderr, "[edr] running (Ctrl+C to stop)\n");
         uint64_t lastPruneMs = GetTickCount64();
+        uint64_t lastRulesReloadCheckMs = lastPruneMs;
         while (!g_quit.load()) {
             Sleep(200);
             const uint64_t nowMs = GetTickCount64();
@@ -2898,12 +3627,29 @@ if (cfg.enablePrivilegeEsc)
                 m_processTree->PruneOldEntries(nowMs,
                                                cfg.processTreePruneAgeMs);
             }
+            /* Thread-safe against the consumer's OnEvent via the engine's
+             * shared_mutex; parse failures keep the previous rule set and
+             * are retried only after the file changes again. */
+            if (cfg.ruleReloadEnable &&
+                nowMs - lastRulesReloadCheckMs >=
+                    (uint64_t)cfg.ruleReloadPollSeconds * 1000ULL) {
+                lastRulesReloadCheckMs = nowMs;
+                (void)m_rules.MaybeReload();
+            }
         }
 
+        if (m_health) m_health->Stop();
         for (auto& c : m_collectors) {
             c->Stop();
         }
         m_bus.Stop();
+        /* The consumer thread has joined, so no incident can arrive now; a
+         * final manual flush closes every chain that is still open and gives
+         * the store its last records before the file handle goes away. */
+        if (m_correlation) {
+            m_correlation->FlushExpired(Now100ns());
+        }
+        if (m_incidentStore) m_incidentStore->Close();
         if (m_autoResponder) m_autoResponder->Stop(); /* drain + join */
         m_amsi->Shutdown();
         m_alerter->Close();
@@ -2928,19 +3674,24 @@ private:
         std::unique_ptr<ICollector> collector(raw);
         if (!collector || !collector->Start(&m_bus)) {
             std::fprintf(stderr, "[edr] %s collector failed to start\n", name);
+            m_failedCollectors.emplace_back(name);
             return false;
         }
         std::fprintf(stderr, "[edr] %s collector started\n", name);
+        m_collectorNames.emplace_back(name);
         m_collectors.push_back(std::move(collector));
         return true;
     }
 
+    /* Outlives the bus so shutdown joins the consumer before timing is freed. */
+    std::unique_ptr<DispatchTiming> m_dispatchTiming;
     EventBus m_bus;
     RuleEngine m_rules;
     std::unique_ptr<Alerter> m_alerter;
     std::unique_ptr<Reporter> m_reporter;
     std::unique_ptr<Reporter> m_eventReporter;
     std::unique_ptr<SyslogForwarder> m_syslogForwarder;
+    std::unique_ptr<WebhookNotifier> m_webhookNotifier;
     std::unique_ptr<ResponseServer> m_responseServer;
     std::unique_ptr<AutoResponder> m_autoResponder;
     std::unique_ptr<IAmsiPlatform> m_amsiPlatform;
@@ -2981,12 +3732,22 @@ std::unique_ptr<HookPersistenceDetector> m_hookPersist;
 std::unique_ptr<TaskAbuseDetector> m_taskAbuse;
 std::unique_ptr<MasqueradeDetector> m_masquerade;
 std::unique_ptr<PpidSpoofDetector> m_ppidSpoof;
+std::unique_ptr<NetDiscoveryDetector> m_netDiscovery;
+std::unique_ptr<HostProfileDetector> m_hostProfile;
+std::unique_ptr<PrivateKeyDetector> m_privateKey;
     std::unique_ptr<AccessibilityHijackDetector> m_accessibilityHijack;
     std::unique_ptr<AclAbuseDetector> m_aclAbuse;
     std::unique_ptr<AmsiBypassDetector> m_amsiBypass;
     std::unique_ptr<ComHijackDetector> m_comHijack;
     std::unique_ptr<WinlogonHijackDetector> m_winlogonHijack;
     std::unique_ptr<MshtaAbuseDetector> m_mshtaAbuse;
+    std::unique_ptr<DotnetProxyExecDetector> m_dotnetProxyExec;
+    std::unique_ptr<WslAbuseDetector> m_wslAbuse;
+    std::unique_ptr<MsdtAbuseDetector> m_msdtAbuse;
+    std::unique_ptr<SoftwareDiscoveryDetector> m_softwareDiscovery;
+    std::unique_ptr<NetShareDiscoveryDetector> m_netShareDiscovery;
+    std::unique_ptr<NonstandardPortEgressDetector> m_nonstandardPortEgress;
+    std::unique_ptr<IsoMountDetector> m_isoMount;
     std::unique_ptr<AppinitDllDetector> m_appInitDll;
     std::unique_ptr<AsRepRoastDetector> m_asRepRoast;
     std::unique_ptr<BootProviderPersistDetector> m_bootProvider;
@@ -2999,6 +3760,15 @@ std::unique_ptr<PpidSpoofDetector> m_ppidSpoof;
     std::unique_ptr<AvTamperDetector> m_avTamper;
 std::unique_ptr<TimestompDetector> m_timestomp;
 std::unique_ptr<ObfuscationDetector> m_obfuscation;
+    std::unique_ptr<RegModifyDetector> m_regModify;
+    std::unique_ptr<WmiExecDetector> m_wmiExec;
+    std::unique_ptr<LocalCollectDetector> m_localCollect;
+    std::unique_ptr<LateralTransferDetector> m_lateralTransfer;
+    std::unique_ptr<ThreatIntelDetector> m_threatIntel;
+    std::unique_ptr<LateralChainDetector> m_lateralChain;
+    std::unique_ptr<CorrelationEngine> m_correlation;
+    std::unique_ptr<CorrelationRollup> m_rollup;
+    std::unique_ptr<IncidentStore> m_incidentStore;
 std::unique_ptr<LsassDumpDetector> m_lsassDump;
 std::unique_ptr<ShadowCopyDetector> m_shadowCopy;
 std::unique_ptr<PersistenceBurstDetector> m_persistBurst;
@@ -3052,10 +3822,25 @@ std::unique_ptr<HandleGuardDetector> m_handleGuard;
 std::unique_ptr<NamedPipeAbuseDetector> m_namedPipeAbuse;
 std::unique_ptr<WebExfilDetector> m_webExfil;
 std::unique_ptr<WifiCredTheftDetector> m_wifiCredTheft;
-std::unique_ptr<WinrmAbuseDetector> m_winrmAbuse;
-std::unique_ptr<WinrmConfigTamperDetector> m_winrmConfigTamper;
-std::unique_ptr<XslScriptDetector> m_xslScript;
-std::unique_ptr<HealthHeartbeat> m_health;
+    std::unique_ptr<WinrmAbuseDetector> m_winrmAbuse;
+    std::unique_ptr<WinrmConfigTamperDetector> m_winrmConfigTamper;
+    std::unique_ptr<XslScriptDetector> m_xslScript;
+    std::unique_ptr<EventlogTamperDetector> m_eventlogTamper;
+    std::unique_ptr<SshAbuseDetector> m_sshAbuse;
+    std::unique_ptr<MailboxRuleDetector> m_mailboxRule;
+    std::unique_ptr<MailboxDelegateDetector> m_mailboxDelegate;
+    std::unique_ptr<LlmnrPoisonDetector> m_llmnrPoison;
+    std::unique_ptr<NetProviderPersistDetector> m_netProviderPersist;
+    std::unique_ptr<PasswordVaultDetector> m_passwordVault;
+    std::unique_ptr<ArpPoisonDetector> m_arpPoison;
+    std::unique_ptr<CloudMetadataDetector> m_cloudMetadata;
+    std::unique_ptr<GppPasswordDetector> m_gppPassword;
+    std::unique_ptr<ControlPanelProxyDetector> m_controlPanelProxy;
+    std::unique_ptr<HiddenUserAccountDetector> m_hiddenUserAccount;
+    std::unique_ptr<PasswordPolicyDiscoveryDetector> m_passwordPolicyDiscovery;
+    std::unique_ptr<MsiPackageInstallDetector> m_msiPackageInstall;
+    std::unique_ptr<LogEnumerationDetector> m_logEnumeration;
+    std::unique_ptr<HealthHeartbeat> m_health;
     std::unique_ptr<FilelessAttackDetector> m_fileless;
     std::unique_ptr<ApiHookDetector> m_apiHook;
    std::unique_ptr<RemoteAccessDetector> m_remoteAccess;
@@ -3084,6 +3869,8 @@ std::unique_ptr<HealthHeartbeat> m_health;
    std::unique_ptr<ProcessTreeBuilder> m_processTree;
     std::unique_ptr<HostIsolationController> m_hostIsolation;
     std::vector<std::unique_ptr<ICollector>> m_collectors;
+    std::vector<std::string> m_collectorNames;
+    std::vector<std::string> m_failedCollectors;
 };
 
 static constexpr wchar_t kServiceName[] = L"edr";
@@ -3429,6 +4216,30 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (opt.action == 'S') {
         return RunSystemSnapshot() == 0 ? 0 : 1;
+    }
+    if (opt.action == 'T') {
+        if (opt.triageOut.empty()) {
+            std::fprintf(stderr, "--triage requires --out <dir>\n");
+            return 1;
+        }
+        std::string configError;
+        if (!LoadConfigFile(opt.configPath, cfg, configError)) {
+            std::fprintf(stderr, "[triage] config load failed: %s\n", configError.c_str());
+            return 1;
+        }
+        if (opt.rulesGiven) cfg.rulesPath = opt.rulesPath;
+        TriageOptions triage;
+        triage.configPath = opt.configPath;
+        triage.rulesPath = cfg.rulesPath;
+        triage.alertsPath = cfg.alertsPath;
+        triage.incidentsPath = cfg.correlationIncidentPath;
+        triage.responseAuditPath = cfg.responseAuditPath;
+        triage.outDir = opt.triageOut;
+        std::string triageError;
+        const int triageRc = WriteTriagePack(triage, /*dryRun=*/false, triageError);
+        if (triageRc != 0)
+            std::fprintf(stderr, "[triage] failed: %s\n", triageError.c_str());
+        return triageRc == 0 ? 0 : 1;
     }
     if (opt.action == 'I') return InstallService(opt) ? 0 : 1;
     if (opt.action == 'U') return UninstallService() ? 0 : 1;

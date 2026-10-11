@@ -7,8 +7,6 @@
  *   - Critical system binaries spawned by unexpected parents
  *     (svchost.exe must be a child of services.exe; lsass.exe must be
  *     a child of winlogon.exe; etc.)                          -> 90
- *   - Protected/security-relevant processes launched by shells,
- *     LOLBins, or script interpreters                          -> 80
  *   - User-mode process reporting PID 0 or PID 4 as parent
  *     without being a known kernel-mode binary                 -> 60
  *
@@ -62,8 +60,6 @@ private:
     /* lowercase "child_basename" -> allowed parent basenames set. */
     std::unordered_map<std::string, std::unordered_set<std::string>>
         m_expectedParents;
-    /* Shells / interpreters that should never spawn system binaries. */
-    std::unordered_set<std::string> m_shellBinaries;
     /* lowercase "parent\x1Fchild" -> ts100ns of last stamped alert. */
     std::unordered_map<std::string, uint64_t> m_lastAlert;
 

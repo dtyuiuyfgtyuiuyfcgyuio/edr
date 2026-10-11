@@ -23,6 +23,7 @@
 #include "edr_policy_engine.h"
 #include "event_bus.h"
 #include "policy_validate.h"
+#include "response_policy.h"
 
 namespace {
 
@@ -354,9 +355,25 @@ static void TestKillProcessIoctlContract(void)
     CHECK((killCode & 0x3) == METHOD_BUFFERED);
     CHECK((policyCode & 0x3) == METHOD_BUFFERED);
 
-    /* Wire input is a single 4-byte PID: document the exact byte count
-     * the kernel handler expects (sizeof(HANDLE) on this platform). */
-    CHECK(sizeof(HANDLE) == 8); /* x64 agent + driver */
+    /* Exercise the exact decoder used by the kernel, regardless of HANDLE
+     * width. Invalid frames must not modify the caller's output. */
+    CHECK(sizeof(EDR_KILL_PROCESS_REQUEST) == 4);
+    CHECK(offsetof(EDR_KILL_PROCESS_REQUEST, pid) == 0);
+    CHECK(EDR_KILL_PROCESS_REQUEST_SIZE == 4);
+    unsigned char bytes[9] = {0, 0x78, 0x56, 0x34, 0x12};
+    UINT32 pid = 9;
+    for (ULONG length : {0UL, 3UL, 5UL, 8UL}) {
+        CHECK(!EdrDecodeKillProcessRequest(bytes + 1, length, &pid));
+        CHECK(pid == 9);
+    }
+    CHECK(!EdrDecodeKillProcessRequest(nullptr, 4, &pid));
+    CHECK(!EdrDecodeKillProcessRequest(bytes + 1, 4, nullptr));
+    CHECK(EdrDecodeKillProcessRequest(bytes + 1, 4, &pid));
+    CHECK(pid == 0x12345678);
+    const EDR_KILL_PROCESS_REQUEST zero = {};
+    pid = 9;
+    CHECK(!EdrDecodeKillProcessRequest(&zero, 4, &pid));
+    CHECK(pid == 9);
 }
 
 /* ---- ParseDriverEvent: BLOCK event round-trips the TLV fields ---- */
@@ -533,6 +550,16 @@ static void TestBuildDriverPolicy(void)
 
 int main()
 {
+    const char* protectedImages[] = {"System", "SYSTEM", "smss.exe", "CSRSS.EXE",
+        "wininit.exe", "Winlogon.exe", "lsass.exe", "SERVICES.EXE",
+        "lsaiso.exe", "Registry"};
+    for (const char* image : protectedImages)
+        CHECK(EdrIsProtectedResponseImage(image, std::strlen(image) + 1));
+    CHECK(EdrIsProtectedResponseImage(nullptr, 15));
+    CHECK(!EdrIsProtectedResponseImage("sample.exe", 11));
+    CHECK(!EdrIsProtectedResponseImage("lsass.exe.fake", 14));
+    const char boundedImage[15] = {'L','S','A','S','S','.','E','X','E','x','x','x','x','x','x'};
+    CHECK(!EdrIsProtectedResponseImage(boundedImage, sizeof(boundedImage)));
     TestValidPolicyAccepted();
     TestSizeChecks();
     TestHeaderFieldRejects();

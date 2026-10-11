@@ -6,9 +6,11 @@
 #include <atomic>
 #include <cctype>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <io.h>
 #include <initializer_list>
 #include <iostream>
 #include <memory>
@@ -78,10 +80,20 @@
 #include "com_hijack_detector_tests.h"
 #include "winlogon_hijack_detector_tests.h"
 #include "mshta_abuse_detector_tests.h"
+#include "dotnet_proxy_exec_detector_tests.h"
+#include "wsl_abuse_detector_tests.h"
+#include "msdt_abuse_detector_tests.h"
+#include "software_discovery_detector_tests.h"
+#include "net_share_discovery_detector_tests.h"
+#include "nonstandard_port_egress_detector_tests.h"
+#include "iso_mount_detector_tests.h"
 #include "ps_profile_detector_tests.h"
 #include "firewall_rule_detector_tests.h"
 #include "local_account_detector_tests.h"
 #include "ppid_spoof_detector_tests.h"
+#include "net_discovery_detector_tests.h"
+#include "host_profile_detector_tests.h"
+#include "private_key_detector_tests.h"
 #include "share_change_detector_tests.h"
 #include "pe_anomaly_tests.h"
 #include "downgrade_attack_detector_tests.h"
@@ -125,8 +137,37 @@
 #include "winrm_abuse_detector_tests.h"
 #include "winrm_config_tamper_detector_tests.h"
 #include "xsl_script_detector_tests.h"
+#include "eventlog_tamper_detector_tests.h"
+#include "ssh_abuse_detector_tests.h"
 #include "shadow_copy_detector_tests.h"
 #include "persistence_burst_detector_tests.h"
+#include "mailbox_delegate_detector_tests.h"
+#include "mailbox_rule_detector_tests.h"
+#include "llmnr_poison_detector_tests.h"
+#include "netprovider_persist_detector_tests.h"
+#include "password_vault_detector_tests.h"
+#include "arp_poison_detector_tests.h"
+#include "disk_wipe_detector_tests.h"
+#include "boot_provider_persist_detector_tests.h"
+#include "cloud_metadata_detector_tests.h"
+#include "gpp_password_detector_tests.h"
+#include "control_panel_proxy_detector_tests.h"
+#include "hidden_user_account_detector_tests.h"
+#include "password_policy_discovery_detector_tests.h"
+#include "msi_package_install_detector_tests.h"
+#include "log_enumeration_detector_tests.h"
+#include "webhook_notifier_tests.h"
+#include "alerter_sink_tests.h"
+#include "triage_pack_tests.h"
+#include "acl_abuse_detector_tests.h"
+#include "amsi_bypass_detector_tests.h"
+#include "appinit_dll_detector_tests.h"
+#include "as_rep_roast_detector_tests.h"
+#include "cert_abuse_detector_tests.h"
+#include "cor_profiler_hijack_detector_tests.h"
+#include "cred_file_hunt_detector_tests.h"
+#include "dcsync_detector_tests.h"
+#include "dev_util_proxy_detector_tests.h"
 #include "cmstp_bypass_detector_tests.h"
 #include "file_assoc_detector_tests.h"
 #include "hidden_window_detector_tests.h"
@@ -146,6 +187,16 @@
 #include "dll_hijack_detector_tests.h"
 #include "defense_evasion_detector_tests.h"
 #include "discovery_recon_detector_tests.h"
+#include "reg_modify_detector_tests.h"
+#include "wmi_exec_detector_tests.h"
+#include "local_collect_detector_tests.h"
+#include "lateral_transfer_detector_tests.h"
+#include "threat_intel_detector_tests.h"
+#include "lateral_chain_detector_tests.h"
+#include "correlation_engine_tests.h"
+#include "endpoint_identity_tests.h"
+#include "incident_store_health_tests.h"
+#include "reporter_spool_tests.h"
 #include "rdp_chain_detector_tests.h"
 #include "uac_bypass_detector_tests.h"
 #include "wmi_persistence_detector_tests.h"
@@ -159,6 +210,12 @@
 #include "response_server.h"
 #include "response_actions.h"
 #include "quarantine_actions.h"
+#include "health_heartbeat.h"
+#include "health_snapshot_tests.h"
+#include "telemetry_delivery_integration_tests.h"
+#include "telemetry_contract_tests.h"
+#include "reporter.h"
+#include "reporter_delivery_tests.h"
 #include "json_lite.h"
 #include "powershell_parser.h"
 #include "powershell_reassembler.h"
@@ -172,6 +229,8 @@ using namespace edr;
 #ifdef EDR_IMONITOR_AVAILABLE
 void RunIMonitorMappingTests();
 #endif
+void RunAuditChainRecoveryTests();
+void RunResponseStreamReplayTests();
 
 namespace edr {
 ICollector* CreateStartupWatchCollector(std::vector<std::string> dirs);
@@ -187,6 +246,124 @@ static std::string ReadWholeFile(const std::string& path);
         throw std::runtime_error("native test check failed"); \
     } \
 } while (0)
+
+static void TestCollectorRuntimeHealth() {
+    class FakeCollector final : public ICollector {
+    public:
+        bool Start(EventBus*) override { return false; }
+        void Stop() override {}
+        CollectorHealthSnapshot GetHealthSnapshot() const override {
+            if (throws) throw std::runtime_error("collector query failed");
+            CollectorHealthSnapshot sample;
+            sample.supported = true;
+            sample.running = true;
+            sample.queueDropped = 7;
+            sample.parseErrors = 2;
+            sample.lastSuccess100ns = 133000000000000001ULL;
+            if (custom) {
+                sample.state = "session_query_failed";
+                sample.countersAvailable = true;
+                sample.counters = {{"session_query_status", ERROR_ACCESS_DENIED}};
+            }
+            return sample;
+        }
+        bool throws = false;
+        bool custom = false;
+    } collector;
+    const auto sampled = SampleCollectorHealth("fake", &collector);
+    CHECK(sampled.state == "running");
+    CHECK(sampled.countersAvailable);
+    CHECK(sampled.counters.at("queue_dropped") == 7);
+    CHECK(sampled.counters.at("parse_errors") == 2);
+    CHECK(sampled.lastSuccess100ns == "133000000000000001");
+    collector.custom = true;
+    const auto sourceSpecific = SampleCollectorHealth("etw", &collector);
+    CHECK(sourceSpecific.state == "session_query_failed");
+    CHECK(sourceSpecific.counters.size() == 1);
+    CHECK(sourceSpecific.counters.at("session_query_status") == ERROR_ACCESS_DENIED);
+    CHECK(sourceSpecific.counters.count("queue_dropped") == 0);
+    collector.throws = true;
+    const auto unavailable = SampleCollectorHealth("fake", &collector);
+    CHECK(unavailable.state == "unavailable");
+    CHECK(!unavailable.countersAvailable);
+    CHECK(SampleCollectorHealth("missing", nullptr).state == "unavailable");
+    class UnsupportedCollector final : public ICollector {
+    public:
+        bool Start(EventBus*) override { return true; }
+        void Stop() override {}
+    } unsupported;
+    CHECK(SampleCollectorHealth("legacy", &unsupported).state == "unsupported");
+}
+
+static void TestReporterHealthMetrics() {
+    Reporter reporter("http://127.0.0.1:1", "", 2);
+    reporter.Enqueue("one");
+    reporter.Enqueue("two");
+    reporter.Enqueue("three");
+    CHECK(reporter.DroppedCount() == 1);
+    CHECK(reporter.QueuedCount() == 2);
+
+    EventBus bus(8);
+    const std::string summary = "test\"\\\n" + std::string(600, 'x');
+    HealthHeartbeat heartbeat(1, &bus, nullptr, summary, &reporter, nullptr,
+        [] {
+            HealthComponent component;
+            component.name = "alerts";
+            component.state = "failed";
+            component.countersAvailable = true;
+            component.counters["write_failures"] = 2;
+            return std::vector<HealthComponent>{component};
+        });
+    const std::string outputPath = "edr-native-health-metrics.jsonl";
+    const int savedStderr = _dup(_fileno(stderr));
+    CHECK(savedStderr >= 0);
+    FILE* redirected = nullptr;
+    CHECK(freopen_s(&redirected, outputPath.c_str(), "w", stderr) == 0);
+    CHECK(redirected != nullptr);
+    CHECK(heartbeat.Start());
+    Sleep(1200);
+    heartbeat.Stop();
+    std::fflush(stderr);
+    CHECK(_dup2(savedStderr, _fileno(stderr)) == 0);
+    _close(savedStderr);
+    const std::string line = ReadWholeFile(outputPath);
+    CHECK(line.find("\"reporter_queued\":2") != std::string::npos);
+    CHECK(line.find("\"reporter_dropped\":1") != std::string::npos);
+    CHECK(line.find("\"sampling\":\"periodic\"") != std::string::npos);
+    CHECK(line.find("\"reporter_enabled\":true") != std::string::npos);
+    CHECK(line.find("\"event_reporter_enabled\":false") != std::string::npos);
+    CHECK(line.find("\"event_reporter_queued\":null") != std::string::npos);
+    CHECK(line.find("\"event_reporter_dropped\":null") != std::string::npos);
+    const size_t jsonStart = line.find('{');
+    CHECK(jsonStart != std::string::npos);
+    const auto sample = jsonlite::parse(line.substr(jsonStart));
+    CHECK(sample.find("collectors")->asString() == summary);
+    CHECK(sample.find("components")->array.size() == 1);
+    const auto& component = sample.find("components")->array[0];
+    CHECK(component.find("state")->asString() == "failed");
+    CHECK(component.find("counters")->find("write_failures")->asNumber() == 2);
+    DeleteFileA(outputPath.c_str());
+    HealthHeartbeat unavailable(1, &bus, nullptr, "", nullptr, nullptr,
+        []() -> std::vector<HealthComponent> {
+            throw std::runtime_error("diagnostic unavailable");
+        });
+    const auto failed = jsonlite::parse(unavailable.Snapshot());
+    CHECK(failed.find("diagnostics")->asString() == "unavailable");
+    CHECK(failed.find("components")->array.empty());
+    const std::string utf8Summary = std::string(4095, 'a') + u8"中";
+    HealthHeartbeat bounded(1, &bus, nullptr, utf8Summary, nullptr, nullptr);
+    const auto boundedSample = jsonlite::parse(bounded.Snapshot());
+    CHECK(boundedSample.find("collectors")->str == std::string(4095, 'a'));
+    Reporter failedReporter("", "", 2);
+    CHECK(!failedReporter.Start());
+    HealthHeartbeat failedStartup(1, &bus, nullptr, "", nullptr,
+                                  &failedReporter);
+    const auto startupSample = jsonlite::parse(failedStartup.Snapshot());
+    CHECK(startupSample.find("event_reporter_enabled")->asBool());
+    const auto* startupState = startupSample.find("event_reporter_runtime_state");
+    CHECK(startupState != nullptr);
+    CHECK(startupState->asString() == "start_failed");
+}
 
 /* Detection-rule suites are silent on success; print each name so a thrown
  * exception (including bare map::at out_of_range from a CHECK argument)
@@ -281,6 +458,23 @@ CHECK(!config.enableHooksSurveillance);
     CHECK(config.discoveryReconStateCapacity == 2048);
     CHECK(config.discoveryReconMinTechniques == 3);
     CHECK(config.discoveryReconDedupSeconds == 600);
+    /* 2026-09-13 batch: reg_modify / wmi_exec / local_collect / lateral_transfer */
+    CHECK(!config.regModifyEnable);
+    CHECK(config.regModifyMinScore == 55);
+    CHECK(config.regModifyDedupWindowSeconds == 300);
+    CHECK(config.regModifyStateCapacity == 1024);
+    CHECK(!config.wmiExecEnable);
+    CHECK(config.wmiExecMinScore == 55);
+    CHECK(config.wmiExecDedupWindowSeconds == 300);
+    CHECK(config.wmiExecStateCapacity == 1024);
+    CHECK(!config.localCollectEnable);
+    CHECK(config.localCollectMinScore == 55);
+    CHECK(config.localCollectDedupWindowSeconds == 300);
+    CHECK(config.localCollectStateCapacity == 1024);
+    CHECK(!config.lateralTransferEnable);
+    CHECK(config.lateralTransferMinScore == 55);
+    CHECK(config.lateralTransferDedupWindowSeconds == 300);
+    CHECK(config.lateralTransferStateCapacity == 1024);
     CHECK(!config.passwordSprayEnable);
     CHECK(config.passwordSprayWindowSeconds == 900);
     CHECK(config.passwordSprayStateCapacity == 4096);
@@ -1237,6 +1431,193 @@ static void TestResponseKeyAuditAndReplay() {
     CHECK(line.find("Wlpa") == std::string::npos);
 }
 
+static void TestResponseLedgerWriteFailureState() {
+    const std::string path = "edr-native-write-failure-" +
+        std::to_string(GetCurrentProcessId()) + ".jsonl";
+    DeleteFileA(path.c_str());
+    std::string error;
+    ResponseActionRequest request;
+    request.requestId = "aaaaaaaa-1234-1234-1234-123456789abc";
+    request.timestamp = std::to_string(CurrentFileTime());
+    request.pid = 12345;
+    request.createTime100ns = 123456789;
+    int writes = 0;
+    bool fail = true;
+    ResponseAuditLedger ledger([&](HANDLE file, const std::string& line) {
+        ++writes;
+        if (fail) return false;
+        DWORD written = 0;
+        return WriteFile(file, line.data(), static_cast<DWORD>(line.size()),
+                         &written, nullptr) && written == line.size() &&
+            FlushFileBuffers(file);
+    });
+    CHECK(ledger.Open(path, error));
+    CHECK(!ledger.Attempt(request, error));
+    auto state = ledger.State();
+    CHECK(!state.available && !state.pending && !state.writable);
+    CHECK(!ledger.Contains(request.requestId));
+    CHECK(!ledger.Attempt(request, error));
+    CHECK(writes == 1);
+    ledger.Close();
+    CHECK(ReadWholeFile(path).empty());
+    fail = false;
+    CHECK(ledger.Open(path, error));
+    CHECK(ledger.Attempt(request, error));
+    CHECK(writes == 2);
+    fail = true;
+    ResponseActionResult result;
+    result.requestId = request.requestId;
+    result.status = "terminated";
+    CHECK(!ledger.Outcome(result, error));
+    state = ledger.State();
+    CHECK(!state.available && state.pending && !state.writable);
+    CHECK(!ledger.Outcome(result, error));
+    CHECK(!ledger.AttemptAction(request, "suspend", error));
+    CHECK(writes == 3);
+    ledger.Close();
+    fail = false;
+    CHECK(ledger.Open(path, error));
+    CHECK(ledger.State().available && ledger.State().pending);
+    CHECK(ledger.Outcome(result, error));
+    CHECK(writes == 4 && ledger.State().writable);
+    ledger.Close();
+    DeleteFileA(path.c_str());
+
+    ResponseAuditLedger partial([](HANDLE file, const std::string& line) {
+        DWORD written = 0;
+        WriteFile(file, line.data(), static_cast<DWORD>(line.size() / 2),
+                  &written, nullptr);
+        FlushFileBuffers(file);
+        return false;
+    });
+    CHECK(partial.Open(path, error));
+    CHECK(!partial.Attempt(request, error));
+    CHECK(!partial.State().writable);
+    partial.Close();
+    const std::string truncated = ReadWholeFile(path);
+    CHECK(!truncated.empty());
+    CHECK(!partial.Open(path, error));
+    CHECK(!partial.State().available);
+    CHECK(ReadWholeFile(path) == truncated);
+    DeleteFileA(path.c_str());
+}
+
+static void TestResponseLedgerReadinessState() {
+    TestResponseLedgerWriteFailureState();
+    const std::string path = "edr-native-readiness-" +
+        std::to_string(GetCurrentProcessId()) + ".jsonl";
+    { std::ofstream clear(path, std::ios::binary); }
+    ResponseAuditLedger ledger;
+    std::string error;
+    auto state = ledger.State();
+    CHECK(!state.available && !state.pending && !state.writable);
+    CHECK(ledger.Open(path, error));
+    state = ledger.State();
+    CHECK(state.available && !state.pending && state.writable);
+    ResponseActionRequest request;
+    request.requestId = "readiness-1234-1234-1234-123456789abc";
+    request.timestamp = std::to_string(CurrentFileTime());
+    request.pid = 12345;
+    request.createTime100ns = 123456789;
+    CHECK(ledger.Attempt(request, error));
+    state = ledger.State();
+    CHECK(state.available && state.pending && !state.writable);
+    ledger.Close();
+    CHECK(!ledger.State().available);
+    CHECK(ledger.Open(path, error));
+    state = ledger.State();
+    CHECK(state.available && state.pending && !state.writable);
+    ResponseActionResult outcome;
+    outcome.requestId = "different-1234-1234-1234-123456789abc";
+    outcome.status = "terminated";
+    CHECK(!ledger.Outcome(outcome, error));
+    CHECK(ledger.State().pending);
+    outcome.requestId = request.requestId;
+    CHECK(ledger.Outcome(outcome, error));
+    state = ledger.State();
+    CHECK(state.available && !state.pending && state.writable);
+    ledger.Close();
+    DeleteFileA(path.c_str());
+}
+
+static void TestResponseAuditOutcomeCorrelation() {
+    const std::string path = "edr-native-audit-correlation-" +
+        std::to_string(GetCurrentProcessId()) + ".jsonl";
+    const std::string firstId = "aaaaaaaa-1234-1234-1234-123456789abc";
+    const std::string secondId = "bbbbbbbb-1234-1234-1234-123456789abc";
+    std::string error;
+    { std::ofstream clear(path, std::ios::binary); }
+    {
+        ResponseAuditLedger ledger;
+        CHECK(ledger.Open(path, error));
+        ResponseActionRequest request;
+        request.requestId = firstId;
+        request.timestamp = std::to_string(CurrentFileTime());
+        request.pid = 12345;
+        request.createTime100ns = 123456789;
+        CHECK(ledger.Attempt(request, error));
+        DeleteFileResult wrongAction;
+        wrongAction.requestId = firstId;
+        CHECK(!ledger.OutcomeDeleteFile(wrongAction, error));
+        CHECK(error == "response audit outcome does not match pending attempt");
+        ResponseActionResult result;
+        result.requestId = secondId;
+        result.status = "terminated";
+        CHECK(!ledger.Outcome(result, error));
+        CHECK(error == "response audit outcome does not match pending attempt");
+        result.requestId = firstId;
+        CHECK(ledger.Outcome(result, error));
+    }
+    std::string contents = ReadWholeFile(path);
+    const std::string validContents = contents;
+    CHECK(contents.find("\"record_type\":\"outcome\",\"action\":\"terminate\",\"requestId\":\"" +
+                        firstId + "\"") != std::string::npos);
+    {
+        ResponseAuditLedger ledger;
+        CHECK(ledger.Open(path, error));
+        CHECK(ledger.Contains(firstId));
+    }
+
+    const std::string outcomeId = "\"requestId\":\"" + firstId + "\"";
+    const size_t outcome = contents.find("\"record_type\":\"outcome\"");
+    CHECK(outcome != std::string::npos);
+    const size_t id = contents.find(outcomeId, outcome);
+    CHECK(id != std::string::npos);
+    contents.replace(id, outcomeId.size(), "\"requestId\":\"" + secondId + "\"");
+    { std::ofstream tamper(path, std::ios::binary); tamper << contents; }
+    {
+        ResponseAuditLedger ledger;
+        CHECK(!ledger.Open(path, error));
+        CHECK(error == "response audit contains malformed ordering or JSONL");
+    }
+
+    contents = validContents;
+    const std::string action = "\"action\":\"terminate\"";
+    const size_t outcomeAction = contents.find(action, outcome);
+    CHECK(outcomeAction != std::string::npos);
+    contents.replace(outcomeAction, action.size(), "\"action\":\"quarantine\"");
+    { std::ofstream tamper(path, std::ios::binary); tamper << contents; }
+    {
+        ResponseAuditLedger ledger;
+        CHECK(!ledger.Open(path, error));
+        CHECK(error == "response audit contains malformed ordering or JSONL");
+    }
+
+    /* Older flat records had no record_type or chain fields; they remain
+     * readable as a legacy prefix and can be followed by chained records. */
+    contents = "{\"timestamp\":\"134348719355421281\",\"action\":\"terminate\","
+               "\"effective_mode\":\"dry_run\",\"status\":\"accepted\","
+               "\"requestId\":\"" + firstId + "\",\"target\":{\"pid\":1,"
+               "\"createTime100ns\":\"1\"}}\r\n";
+    { std::ofstream legacy(path, std::ios::binary); legacy << contents; }
+    {
+        ResponseAuditLedger ledger;
+        CHECK(ledger.Open(path, error));
+        CHECK(ledger.Contains(firstId));
+    }
+    DeleteFileA(path.c_str());
+}
+
 static void TestResponseServerFailsClosedWithoutKey() {
     ResponseServer server;
     std::string error;
@@ -1692,9 +2073,11 @@ static void TestSemanticDedup() {
     CHECK(!dedup.IsDuplicate(first));
 
     Event duplicate = first;
-    duplicate.source = "another-source";
     duplicate.ts100ns += 1000;
     CHECK(dedup.IsDuplicate(duplicate));
+    Event otherProvider = duplicate;
+    otherProvider.source = "another-source";
+    CHECK(!dedup.IsDuplicate(otherProvider));
 
     Event reusedPid = duplicate;
     reusedPid.processIdentity = "guid-two";
@@ -1723,7 +2106,6 @@ static void TestSemanticDedup() {
     firstThread.fields[field::kStartAddress] = "0x1000";
     CHECK(!dedup.IsDuplicate(firstThread));
     Event duplicateThread = firstThread;
-    duplicateThread.source = "another-source";
     duplicateThread.ts100ns += 500;
     CHECK(dedup.IsDuplicate(duplicateThread));
     Event distinctThread = duplicateThread;
@@ -1971,6 +2353,46 @@ static void TestProductionDetectionRules() {
     engine.LoadFromFile("..\\rules\\rules.json");
     std::vector<std::string> hits;
     engine.SetAlertCallback([&](const Alert& alert) { hits.push_back(alert.ruleId); });
+
+    /* EDR-004: registry key spelling is case-insensitive, but similarly
+     * named non-autorun keys and non-registry events must not match. */
+    Event runKey;
+    runKey.type = EDR_EVT_REG_WRITE;
+    runKey.fields[field::kType] = "REG_WRITE";
+    runKey.fields[field::kRegKey] =
+        "HKCU\\Software\\Microsoft\\Windows\\currentversion\\run\\Updater";
+    engine.OnEvent(runKey);
+    CHECK(std::find(hits.begin(), hits.end(), "EDR-004") != hits.end());
+
+    hits.clear();
+    Event runOnce = runKey;
+    runOnce.fields[field::kRegKey] =
+        "HKLM\\Software\\Microsoft\\Windows\\CURRENTVERSION\\RUNONCE\\Updater";
+    engine.OnEvent(runOnce);
+    CHECK(std::find(hits.begin(), hits.end(), "EDR-004") != hits.end());
+
+    hits.clear();
+    Event runtimeKey = runKey;
+    runtimeKey.fields[field::kRegKey] =
+        "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Runtime\\Updater";
+    engine.OnEvent(runtimeKey);
+    CHECK(std::find(hits.begin(), hits.end(), "EDR-004") == hits.end());
+
+    hits.clear();
+    Event runPrefix = runKey;
+    runPrefix.fields[field::kRegKey] =
+        "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Runaway\\Updater";
+    engine.OnEvent(runPrefix);
+    CHECK(std::find(hits.begin(), hits.end(), "EDR-004") == hits.end());
+
+    hits.clear();
+    Event nonRegistry = runKey;
+    nonRegistry.type = EDR_EVT_PROCESS_START;
+    nonRegistry.fields[field::kType] = "PROCESS_START";
+    engine.OnEvent(nonRegistry);
+    CHECK(std::find(hits.begin(), hits.end(), "EDR-004") == hits.end());
+
+    hits.clear();
 
     Event injection;
     injection.type = EDR_EVT_PROCESS_ACCESS;
@@ -4250,9 +4672,19 @@ static void TestPowerShellReassemblyUtf8AndReuse() {
     PowerShellReassembler reassembler(config, [&] { return now; });
     auto utf8 = reassembler.Accept(PowerShellFragment(1, 2, "\xc3\xa9\xc3\xa9", "utf8"));
     auto utf8Overflow = reassembler.Accept(PowerShellFragment(2, 2, "x", "utf8"));
-    auto start = reassembler.Accept(PowerShellFragment(1, 2, "a", "reuse"));
+    bool startWasTombstoneDuplicate = true;
+    auto start = reassembler.Accept(
+        PowerShellFragment(1, 2, "a", "reuse"),
+        &startWasTombstoneDuplicate);
     auto finish = reassembler.Accept(PowerShellFragment(2, 2, "b", "reuse"));
-    auto late = reassembler.Accept(PowerShellFragment(1, 2, "a", "reuse"));
+    bool lateWasTombstoneDuplicate = false;
+    auto late = reassembler.Accept(
+        PowerShellFragment(1, 2, "a", "reuse"),
+        &lateWasTombstoneDuplicate);
+    bool changedWasTombstoneDuplicate = true;
+    auto changed = reassembler.Accept(
+        PowerShellFragment(1, 2, "changed", "reuse"),
+        &changedWasTombstoneDuplicate);
     now = 3;
     auto reused = reassembler.Accept(PowerShellFragment(1, 2, "c", "reuse"));
     // When: UTF-8 reaches the byte bound and the tombstone expires.
@@ -4261,7 +4693,21 @@ static void TestPowerShellReassemblyUtf8AndReuse() {
     CHECK(utf8Overflow.size() == 2 && utf8Overflow[1].fields.at(field::kScriptReassemblyReason) == "assembled_bytes_exceeded");
     CHECK(start.size() == 1 && finish.size() == 2);
     CHECK(late.size() == 1 && late[0].disposition == EventDisposition::ReportOnly);
+    CHECK(!startWasTombstoneDuplicate && lateWasTombstoneDuplicate);
+    CHECK(changed.size() == 2 && !changedWasTombstoneDuplicate &&
+          changed[1].fields.at(field::kScriptReassemblyReason) ==
+              "tombstone_mismatch");
     CHECK(reused.size() == 1 && reused[0].disposition == EventDisposition::ReportOnly);
+
+    PowerShellReassemblyConfig boundedConfig;
+    boundedConfig.enabled = true;
+    boundedConfig.maxFragments = 2;
+    PowerShellReassembler bounded(boundedConfig, [&] { return now; });
+    std::string fragmentKey;
+    CHECK(bounded.TryGetFragmentKey(
+        PowerShellFragment(1, 2, "a", "bounded-key"), fragmentKey));
+    CHECK(!bounded.TryGetFragmentKey(
+        PowerShellFragment(1, 3, "a", "bounded-key"), fragmentKey));
 
     // Given: the SHA-256 provider fails.
     PowerShellReassembler hashFailure(config, [&] { return now; },
@@ -4366,7 +4812,8 @@ static void TestPowerShellReassemblyConcurrencyAndBus() {
     auto waitForRelease = [&] {
         std::unique_lock<std::mutex> lock(barrierMutex);
         ++ready;
-        barrierCv.notify_one();
+        // Both the coordinator and workers wait here with different predicates.
+        barrierCv.notify_all();
         barrierCv.wait(lock, [&] { return release; });
     };
     std::thread finisher([&] { waitForRelease(); collect(reassembler.Accept(PowerShellFragment(2, 2, "right", "concurrent"))); });
@@ -4451,6 +4898,8 @@ static void TestLolbinProductionRules() {
                   "bcdedit /set {default} recoveryenabled no"));
     CHECK(!matches("EDR-028", "C:\\Windows\\System32\\bcdedit.exe",
                    "bcdedit /set {default} recoveryenabled yes"));
+    CHECK(!matches("EDR-028", "C:\\Windows\\System32\\bcdedit.exe",
+                   "bcdedit /enum {default} recoveryenabled no"));
 
     CHECK(matches("EDR-029", "C:\\Windows\\System32\\msiexec.exe",
                   "msiexec /i https://example.test/payload.msi /quiet"));
@@ -5225,6 +5674,7 @@ static void TestObfuscationProductionRules() {
         event.fields[field::kImage] = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
         event.fields[field::kCommandLine] = "powershell -enc AAAA";
         event.fields[field::kObfuscationScore] = "55";
+        event.fields[field::kObfuscationHardSignal] = "true";
         engine.OnEvent(event);
         CHECK(std::find(hits.begin(), hits.end(), "EDR-411") != hits.end());
         hits.clear();
@@ -5256,8 +5706,10 @@ static void TestObfuscationProductionRules() {
         scr.fields[field::kType] = "POWERSHELL_SCRIPT";
         scr.fields[field::kScriptBlockText] = "FromBase64String('AAAA')";
         scr.fields[field::kObfuscationScore] = "85";
+        scr.fields[field::kObfuscationHardSignal] = "true";
         engine.OnEvent(scr);
-        CHECK(std::find(hits.begin(), hits.end(), "EDR-411") != hits.end());
+        CHECK(std::find(hits.begin(), hits.end(), "EDR-411") == hits.end());
+        CHECK(std::find(hits.begin(), hits.end(), "EDR-412") != hits.end());
         hits.clear();
         scr.fields[field::kObfuscationScore] = "54";
         engine.OnEvent(scr);
@@ -5266,15 +5718,100 @@ static void TestObfuscationProductionRules() {
         // EDR-412 also mirrors 55 boundary
         hits.clear();
         Event ev2;
-        ev2.type = EDR_EVT_PROCESS_START;
-        ev2.fields[field::kType] = "PROCESS_START";
+        ev2.type = EDR_EVT_POWERSHELL_SCRIPT;
+        ev2.fields[field::kType] = "POWERSHELL_SCRIPT";
         ev2.fields[field::kObfuscationScore] = "55";
+        ev2.fields[field::kObfuscationHardSignal] = "true";
         engine.OnEvent(ev2);
         CHECK(std::find(hits.begin(), hits.end(), "EDR-412") != hits.end());
         hits.clear();
         ev2.fields[field::kObfuscationScore] = "54";
         engine.OnEvent(ev2);
         CHECK(std::find(hits.begin(), hits.end(), "EDR-412") == hits.end());
+    }
+}
+
+// EDR-413/414/415 (WSL abuse T1202 / MSDT abuse T1203 / ISO mount T1553.005):
+// the production rules must fire on the 55+ house band and stay silent below it.
+static void TestWslMsdtIsoProductionRules() {
+    RuleEngine engine;
+    engine.LoadFromFile("..\\rules\\rules.json");
+    std::vector<std::string> hits;
+    engine.SetAlertCallback([&](const Alert& alert) { hits.push_back(alert.ruleId); });
+    {
+        // EDR-413: wsl_abuse_score 90 hits, 54 silent.
+        hits.clear();
+        Event event;
+        event.type = EDR_EVT_PROCESS_START;
+        event.fields[field::kType] = "PROCESS_START";
+        event.fields[field::kImage] = "C:\\Windows\\System32\\wsl.exe";
+        event.fields[field::kCommandLine] = "wsl --exec powershell.exe -enc AAAA";
+        event.fields[field::kWslAbuseScore] = "90";
+        engine.OnEvent(event);
+        CHECK(std::find(hits.begin(), hits.end(), "EDR-413") != hits.end());
+        hits.clear();
+        event.fields[field::kWslAbuseScore] = "54";
+        engine.OnEvent(event);
+        CHECK(std::find(hits.begin(), hits.end(), "EDR-413") == hits.end());
+        // Benign wsl without a score never fires it.
+        hits.clear();
+        Event clean;
+        clean.type = EDR_EVT_PROCESS_START;
+        clean.fields[field::kType] = "PROCESS_START";
+        clean.fields[field::kImage] = "C:\\Windows\\System32\\wsl.exe";
+        clean.fields[field::kCommandLine] = "wsl --list --verbose";
+        engine.OnEvent(clean);
+        CHECK(std::find(hits.begin(), hits.end(), "EDR-413") == hits.end());
+    }
+    {
+        // EDR-414: msdt_abuse_score 90 hits, 54 silent.
+        hits.clear();
+        Event event;
+        event.type = EDR_EVT_PROCESS_START;
+        event.fields[field::kType] = "PROCESS_START";
+        event.fields[field::kImage] = "C:\\Windows\\System32\\msdt.exe";
+        event.fields[field::kCommandLine] = "msdt.exe ms-msdt:/id PCWDiagnostic /skip force";
+        event.fields[field::kMsdtAbuseScore] = "90";
+        engine.OnEvent(event);
+        CHECK(std::find(hits.begin(), hits.end(), "EDR-414") != hits.end());
+        hits.clear();
+        event.fields[field::kMsdtAbuseScore] = "54";
+        engine.OnEvent(event);
+        CHECK(std::find(hits.begin(), hits.end(), "EDR-414") == hits.end());
+        // Benign msdt without a score never fires it.
+        hits.clear();
+        Event clean;
+        clean.type = EDR_EVT_PROCESS_START;
+        clean.fields[field::kType] = "PROCESS_START";
+        clean.fields[field::kImage] = "C:\\Windows\\System32\\msdt.exe";
+        clean.fields[field::kCommandLine] = "msdt.exe";
+        engine.OnEvent(clean);
+        CHECK(std::find(hits.begin(), hits.end(), "EDR-414") == hits.end());
+    }
+    {
+        // EDR-415: iso_mount_score 90 hits, 54 silent.
+        hits.clear();
+        Event event;
+        event.type = EDR_EVT_PROCESS_START;
+        event.fields[field::kType] = "PROCESS_START";
+        event.fields[field::kImage] = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+        event.fields[field::kCommandLine] = "powershell Mount-DiskImage -ImagePath C:\\Users\\Public\\evil.iso";
+        event.fields[field::kIsoMountScore] = "90";
+        engine.OnEvent(event);
+        CHECK(std::find(hits.begin(), hits.end(), "EDR-415") != hits.end());
+        hits.clear();
+        event.fields[field::kIsoMountScore] = "54";
+        engine.OnEvent(event);
+        CHECK(std::find(hits.begin(), hits.end(), "EDR-415") == hits.end());
+        // Read-only dism inspection without a score never fires it.
+        hits.clear();
+        Event clean;
+        clean.type = EDR_EVT_PROCESS_START;
+        clean.fields[field::kType] = "PROCESS_START";
+        clean.fields[field::kImage] = "C:\\Windows\\System32\\Dism.exe";
+        clean.fields[field::kCommandLine] = "dism /get-imageinfo /imagefile:C:\\images\\tools.iso";
+        engine.OnEvent(clean);
+        CHECK(std::find(hits.begin(), hits.end(), "EDR-415") == hits.end());
     }
 }
 
@@ -5604,6 +6141,18 @@ static void TestDefenseEvasionProductionRules() {
                "auditpol /set /subcategory:\"Process Creation\" /success:disable /failure:disable"));
     CHECK(!proc("EDR-236", "C:\\Windows\\System32\\auditpol.exe",
                 "auditpol /get /subcategory:\"Process Creation\""));
+    CHECK(proc("EDR-472", "C:\\Windows\\System32\\sc.exe",
+               "sc config EventLog start= disabled"));
+    CHECK(!proc("EDR-472", "C:\\Windows\\System32\\sc.exe",
+                "sc config EventLog start= auto"));
+    CHECK(!proc("EDR-472", "C:\\Tools\\fake-sc.exe",
+                "sc config EventLog start= disabled"));
+    CHECK(proc("EDR-473", kPs,
+               "powershell -Command \"Set-Service -Name EventLog -StartupType Disabled\""));
+    CHECK(!proc("EDR-473", kPs,
+                "powershell -Command \"Get-Service -Name EventLog\""));
+    CHECK(!proc("EDR-473", kPs,
+                "powershell -Command \"Set-Service -Name Spooler -StartupType Disabled\""));
 
     auto reg = [&](const char* id, const char* key) {
         hits.clear();
@@ -6040,6 +6589,18 @@ public:
     std::wstring childBase = L"child.exe"; /* image base for tree children */
     bool childIdentitySelf = false; /* children equal the agent identity */
     int imageCalls = 0;
+    int fileIdentityCalls = 0;
+    bool mutateDeleteIdentity = false;
+    bool replaceChildPidAfterEnumeration = false;
+    bool childPidReplaced = false;
+    std::vector<uint32_t> terminatedPids;
+    std::vector<uint32_t> suspendedPids;
+    std::vector<uint32_t> resumedPids;
+    std::unordered_set<HANDLE> deleteFileHandles;
+    std::unordered_map<HANDLE, std::wstring> deleteFilePaths;
+    bool replaceDeletePathAfterFinalIdentityCheck = false;
+    bool deletePathReplaced = false;
+    std::wstring deleteOriginalBackup;
     /* Per-child policy overrides, keyed by pid. Open() returns the pid as the
      * handle and records it here so Critical/Protected/UserSid can tell the
      * root (pid 100, always the global bools) from tree children. */
@@ -6061,7 +6622,12 @@ public:
         handlePid[process] = pid;
         return true;
     }
-    void Close(HANDLE) override {}
+    void Close(HANDLE handle) override {
+        if (deleteFileHandles.erase(handle) != 0) {
+            deleteFilePaths.erase(handle);
+            CloseHandle(handle);
+        }
+    }
     bool Image(HANDLE process, std::wstring& path, std::wstring& base,
                DWORD& error) override {
         if (failure == Failure::Image) { error = 2; return false; }
@@ -6084,11 +6650,51 @@ public:
     bool FileIdentity(const std::wstring& path, ResponseFileIdentity& id,
                       DWORD& error) override {
         if (failure == Failure::FileIdentity) { error = 2; return false; }
+        ++fileIdentityCalls;
         id.volumeSerial = 7;
         bool root = path == L"C:\\test\\child.exe";
         bool child = !root && path == L"C:\\test\\" + childBase;
         id.fileId[0] =
             (sameImage || (!root && !child) || (child && childIdentitySelf)) ? 2 : 1;
+        if (replaceDeletePathAfterFinalIdentityCheck &&
+            path.find(L"edr-response-delete-handle-race") != std::wstring::npos)
+            id.fileId[0] = 1;
+        if (mutateDeleteIdentity && path.find(L"edr-response-delete") != std::wstring::npos &&
+            fileIdentityCalls >= 3) {
+            id.fileId[0] = 9;
+        }
+        if (replaceDeletePathAfterFinalIdentityCheck && !deletePathReplaced &&
+            path.find(L"edr-response-delete-handle-race") != std::wstring::npos &&
+            fileIdentityCalls >= 3) {
+            /* Return the verified original identity, then replace the path
+             * before the caller's next operation. A path delete would now
+             * remove the replacement, while a retained handle still names
+             * the original file object. */
+            id.fileId[0] = 1;
+            deleteOriginalBackup = path + L".identity-original";
+            DeleteFileW(deleteOriginalBackup.c_str());
+            if (!MoveFileExW(path.c_str(), deleteOriginalBackup.c_str(),
+                             MOVEFILE_REPLACE_EXISTING)) {
+                error = GetLastError();
+                return false;
+            }
+            HANDLE replacement = CreateFileW(path.c_str(), GENERIC_WRITE, 0,
+                nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (replacement == INVALID_HANDLE_VALUE) {
+                error = GetLastError();
+                return false;
+            }
+            const char marker[] = "replacement";
+            DWORD written = 0;
+            const BOOL wrote = WriteFile(replacement, marker,
+                static_cast<DWORD>(sizeof(marker)), &written, nullptr);
+            CloseHandle(replacement);
+            if (!wrote || written != sizeof(marker)) {
+                error = ERROR_WRITE_FAULT;
+                return false;
+            }
+            deletePathReplaced = true;
+        }
         return true;
     }
     bool Critical(HANDLE process, bool& value, DWORD& error) override {
@@ -6115,18 +6721,20 @@ public:
             ? L"S-1-5-18" : L"S-1-5-21-1";
         return true;
     }
-    bool CreateTime(HANDLE, uint64_t& value, DWORD& error) override {
+    bool CreateTime(HANDLE process, uint64_t& value, DWORD& error) override {
         ++createCalls;
         if ((failure == Failure::CreateFirst && createCalls == 1) ||
             (failure == Failure::CreateSecond && createCalls == 2)) {
             error = 5; return false;
         }
-        value = (failure == Failure::CreateSecond && createCalls == 2) ? 124 : 123;
+        value = (failure == Failure::CreateSecond && createCalls == 2) ? 124
+              : (childPidReplaced && PidOf(process) != 100 ? 124 : 123);
         return true;
     }
-    bool Terminate(HANDLE, DWORD& error) override {
+    bool Terminate(HANDLE process, DWORD& error) override {
         terminateCalled = true;
         ++terminateCalls;
+        terminatedPids.push_back(PidOf(process));
         if (terminateCalls <= failChildTerminates) { error = 5; return false; }
         if (failure == Failure::Terminate) { error = 5; return false; }
         return true;
@@ -6142,14 +6750,75 @@ public:
         childPids = (parentPid == 100) ? children : std::vector<uint32_t>{};
         return true;
     }
-    bool Suspend(uint32_t, DWORD& error) override {
+    bool EnumerateChildren(const ResponseProcessIdentity& parent,
+                           std::vector<ResponseProcessIdentity>& childIdentities,
+                           DWORD& error) override {
+        std::vector<uint32_t> childPids;
+        if (!EnumerateChildren(parent.pid, childPids, error)) return false;
+        childIdentities.clear();
+        for (uint32_t pid : childPids) {
+            ResponseProcessIdentity child;
+            child.pid = pid;
+            child.createTime100ns = 123;
+            child.parentPid = parent.pid;
+            child.parentCreateTime100ns = parent.createTime100ns;
+            childIdentities.push_back(child);
+        }
+        if (replaceChildPidAfterEnumeration && parent.pid == 100)
+            childPidReplaced = true;
+        return true;
+    }
+    bool Suspend(HANDLE process, uint64_t expectedCreateTime100ns,
+                 DWORD& error) override {
         ++suspendCalls;
+        suspendedPids.push_back(PidOf(process));
+        if (expectedCreateTime100ns != 123 ||
+            (childPidReplaced && PidOf(process) != 100)) {
+            error = ERROR_INVALID_PARAMETER;
+            return false;
+        }
         if (suspendFail) { error = 5; return false; }
         return true;
     }
-    bool Resume(uint32_t, DWORD& error) override {
+    bool Resume(HANDLE process, uint64_t expectedCreateTime100ns,
+                DWORD& error) override {
         ++resumeCalls;
+        resumedPids.push_back(PidOf(process));
+        if (expectedCreateTime100ns != 123) {
+            error = ERROR_INVALID_PARAMETER;
+            return false;
+        }
         if (resumeFail) { error = 5; return false; }
+        return true;
+    }
+    bool OpenFileForDelete(const std::wstring& path, HANDLE& file,
+                           ResponseFileIdentity& identity,
+                           DWORD& error) override {
+        file = CreateFileW(path.c_str(), DELETE | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+            file = nullptr;
+            error = GetLastError();
+            return false;
+        }
+        if (!FileIdentity(path, identity, error)) {
+            CloseHandle(file);
+            file = nullptr;
+            return false;
+        }
+        deleteFileHandles.insert(file);
+        deleteFilePaths[file] = path;
+        return true;
+    }
+    bool DeleteFileHandle(HANDLE file, DWORD& error) override {
+        FILE_DISPOSITION_INFO disposition = {};
+        disposition.DeleteFile = TRUE;
+        if (!SetFileInformationByHandle(file, FileDispositionInfo, &disposition,
+                                        sizeof(disposition))) {
+            error = GetLastError();
+            return false;
+        }
         return true;
     }
     bool IsAlive(uint32_t, DWORD& error) override {
@@ -6270,6 +6939,153 @@ static void TestResponseActionAuditAndOutcomeSeams() {
     CHECK(audit.attempts == 1 && audit.outcomes == 1);
 }
 
+static void TestResponseDeleteFilePathPolicy() {
+    const std::vector<std::wstring> movedRoots = {
+        L"D:\\WinRoot", L"D:\\Apps", L"D:\\ProgramData"};
+    CHECK(IsProtectedResponsePathForRoots(L"D:\\WinRoot\\System32\\cmd.exe", movedRoots));
+    CHECK(IsProtectedResponsePathForRoots(L"d:\\apps\\Vendor\\agent.exe", movedRoots));
+    CHECK(IsProtectedResponsePathForRoots(L"D:\\ProgramData\\service.dat", movedRoots));
+    CHECK(!IsProtectedResponsePathForRoots(L"D:\\WinRooted\\sample.exe", movedRoots));
+    CHECK(!IsProtectedResponsePathForRoots(L"C:\\Windows\\sample.exe", movedRoots));
+    CHECK(IsProtectedResponsePathForRoots(L"D:\\Other\\..\\WinRoot\\cmd.exe", movedRoots));
+    CHECK(IsProtectedResponsePathForRoots(L"D:\\Other\\cmd.exe", {}));
+    CHECK(IsProtectedResponsePathForRoots(L"D:\\Other\\cmd.exe", {L"D:WinRoot"}));
+
+    wchar_t temp[MAX_PATH] = {};
+    CHECK(GetTempPathW(MAX_PATH, temp) > 0);
+    const std::wstring path = std::wstring(temp) + L"edr-response-delete-policy-" +
+        std::to_wstring(GetCurrentProcessId()) + L".txt";
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
+                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(file != INVALID_HANDLE_VALUE);
+    CloseHandle(file);
+
+    FakeResponsePlatform platform;
+    FakeResponseAudit audit;
+    FakeEmergencySink emergency;
+    ResponseFileIdentity selfIdentity;
+    selfIdentity.volumeSerial = 99;
+    selfIdentity.fileId[0] = 99;
+    ResponseActionExecutor executor(platform, audit, emergency, 1,
+                                     &selfIdentity);
+    DeleteFileRequest request;
+    request.requestId = "dddddddd-1234-1234-1234-123456789abc";
+    request.timestamp = std::to_string(CurrentFileTime());
+    request.reason = "delete path policy regression";
+    request.path = WideToUtf8(path.c_str());
+
+    const std::string original = request.path;
+    for (const std::string& candidate : {
+             original + ":alternate",
+             original.substr(0, original.find_last_of('\\')) +
+                 "\\.\\" + original.substr(original.find_last_of('\\') + 1),
+             std::string("\\\\?\\") + original,
+         }) {
+        request.path = candidate;
+        DeleteFileResult result = executor.ExecuteDeleteFile(request);
+        CHECK(result.status == "policy_rejected");
+        CHECK(audit.attemptDeleteFiles == 0);
+        CHECK(GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES);
+    }
+
+    /* C:\\Users\\..\\Windows bypassed a prefix-only protected-path check. */
+    wchar_t windows[MAX_PATH] = {};
+    CHECK(GetWindowsDirectoryW(windows, MAX_PATH) > 0);
+    request.path = WideToUtf8((std::wstring(windows) + L"\\System32\\cmd.exe").c_str());
+    CHECK(executor.ExecuteDeleteFile(request).status == "policy_rejected");
+    CHECK(audit.attemptDeleteFiles == 0);
+    request.path = WideToUtf8(windows);
+    request.path.insert(3, "Users\\..\\");
+    request.path += "\\System32\\cmd.exe";
+    CHECK(executor.ExecuteDeleteFile(request).status == "policy_rejected");
+    CHECK(audit.attemptDeleteFiles == 0);
+
+    const std::wstring link = std::wstring(temp) + L"edr-response-delete-link-" +
+        std::to_wstring(GetCurrentProcessId());
+    if (CreateSymbolicLinkW(link.c_str(), temp,
+                            SYMBOLIC_LINK_FLAG_DIRECTORY |
+                            SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE)) {
+        request.path = WideToUtf8((link + L"\\" +
+            path.substr(path.find_last_of(L'\\') + 1)).c_str());
+        CHECK(executor.ExecuteDeleteFile(request).status == "policy_rejected");
+        CHECK(audit.attemptDeleteFiles == 0);
+        CHECK(GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES);
+        CHECK(RemoveDirectoryW(link.c_str()));
+    }
+
+    request.path = original;
+    DeleteFileResult result = executor.ExecuteDeleteFile(request);
+    CHECK(result.status == "deleted" && result.deleted);
+    CHECK(audit.attemptDeleteFiles == 1 && audit.outcomeDeleteFiles == 1);
+    CHECK(GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES);
+    request.requestId = "eeeeeeee-1234-1234-1234-123456789abc";
+    result = executor.ExecuteDeleteFile(request);
+    CHECK(result.status == "already_gone" && result.deleted);
+    CHECK(audit.attemptDeleteFiles == 2 && audit.outcomeDeleteFiles == 2);
+}
+
+static void TestResponseDeleteFileIdentityBinding() {
+    wchar_t temp[MAX_PATH] = {};
+    CHECK(GetTempPathW(MAX_PATH, temp) > 0);
+
+    /* Embedded callers that do not precompute the agent identity still get a
+     * self-delete guard. */
+    const std::wstring selfPath = std::wstring(temp) +
+        L"edr-response-delete-self-" + std::to_wstring(GetCurrentProcessId()) +
+        L".txt";
+    HANDLE selfFile = CreateFileW(selfPath.c_str(), GENERIC_WRITE, 0, nullptr,
+                                  CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(selfFile != INVALID_HANDLE_VALUE);
+    CloseHandle(selfFile);
+    {
+        FakeResponsePlatform platform;
+        FakeResponseAudit audit;
+        FakeEmergencySink emergency;
+        ResponseActionExecutor executor(platform, audit, emergency, 1);
+        DeleteFileRequest request;
+        request.requestId = "ffffffff-1234-1234-1234-123456789abc";
+        request.timestamp = std::to_string(CurrentFileTime());
+        request.reason = "self delete guard";
+        request.path = WideToUtf8(selfPath.c_str());
+        DeleteFileResult result = executor.ExecuteDeleteFile(request);
+        CHECK(result.status == "policy_rejected");
+        CHECK(audit.attemptDeleteFiles == 0);
+        CHECK(GetFileAttributesW(selfPath.c_str()) != INVALID_FILE_ATTRIBUTES);
+    }
+    CHECK(DeleteFileW(selfPath.c_str()));
+
+    /* A replacement between the audited attempt and DeleteFileW is rejected
+     * by the second file-identity check. */
+    const std::wstring replacementPath = std::wstring(temp) +
+        L"edr-response-delete-identity-" +
+        std::to_wstring(GetCurrentProcessId()) + L".txt";
+    HANDLE replacementFile = CreateFileW(replacementPath.c_str(), GENERIC_WRITE,
+                                         0, nullptr, CREATE_ALWAYS,
+                                         FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(replacementFile != INVALID_HANDLE_VALUE);
+    CloseHandle(replacementFile);
+    FakeResponsePlatform platform;
+    platform.mutateDeleteIdentity = true;
+    FakeResponseAudit audit;
+    FakeEmergencySink emergency;
+    ResponseFileIdentity selfIdentity;
+    selfIdentity.volumeSerial = 99;
+    selfIdentity.fileId[0] = 99;
+    ResponseActionExecutor executor(platform, audit, emergency, 1,
+                                     &selfIdentity);
+    DeleteFileRequest request;
+    request.requestId = "abababab-1234-1234-1234-123456789abc";
+    request.timestamp = std::to_string(CurrentFileTime());
+    request.reason = "identity binding";
+    request.path = WideToUtf8(replacementPath.c_str());
+    DeleteFileResult result = executor.ExecuteDeleteFile(request);
+    CHECK(result.status == "identity_changed");
+    CHECK(!result.deleted);
+    CHECK(audit.attemptDeleteFiles == 1 && audit.outcomeDeleteFiles == 1);
+    CHECK(GetFileAttributesW(replacementPath.c_str()) != INVALID_FILE_ATTRIBUTES);
+    CHECK(DeleteFileW(replacementPath.c_str()));
+}
+
 static void TestResponseActionControlledChild() {
     struct ChildCleanup {
         HANDLE process = nullptr;
@@ -6348,6 +7164,28 @@ static ResponseActionResult ExecuteFakeTree(FakeResponsePlatform& platform,
     request.maxTreeSize = requestTreeSize;
     request.suspendBeforeTerminate = suspend;
     return executor.Execute(request);
+}
+
+static void TestResponseActionTreeRejectsReusedChildPid() {
+    FakeResponsePlatform platform;
+    FakeResponseAudit audit;
+    FakeEmergencySink emergency;
+    platform.children = {200};
+    platform.replaceChildPidAfterEnumeration = true;
+    ResponseActionResult result = ExecuteFakeTree(
+        platform, audit, emergency, 8, 32, true);
+
+    /* PID 200 named the enumerated child instance at creation time 123.
+     * Reopening that PID yields replacement instance 124, which must not be
+     * suspended or terminated; the independently verified root may proceed. */
+    CHECK(result.status == "partial_tree");
+    CHECK(result.childrenSkipped == 1 && result.childrenTerminated == 0 &&
+          result.childrenFailed == 0);
+    CHECK(platform.suspendCalls == 1);
+    CHECK(platform.suspendedPids.size() == 1 && platform.suspendedPids[0] == 100);
+    CHECK(platform.terminatedPids.size() == 1 &&
+          platform.terminatedPids[0] == 100);
+    CHECK(audit.attempts == 1 && audit.outcomes == 1);
 }
 
 static void TestResponseActionTreeSeams() {
@@ -6442,6 +7280,101 @@ static void TestResponseActionTreeSeams() {
     result = ExecuteFakeTree(platform, audit, emergency, 8, 32, false, 4);
     CHECK(result.status == "policy_rejected");
     CHECK(!platform.terminateCalled);
+
+    /* Isolation and snapshot hooks must follow root checks and the durable
+     * attempt record; an unaudited or rejected request has no side effects. */
+    auto requestWithHooks = [](int& isolationCalls, int& snapshotCalls,
+                               FakeResponseAudit& actionAudit) {
+        ResponseActionRequest request = TestActionRequest();
+        request.maxTreeSize = 8;
+        request.isolateBeforeTerminate = true;
+        request.preIsolationCallback = [&](std::string&) {
+            CHECK(actionAudit.attempts == 1);
+            ++isolationCalls;
+            return true;
+        };
+        request.preSnapshotCallback = [&](const std::string&, uint32_t) {
+            CHECK(actionAudit.attempts == 1);
+            ++snapshotCalls;
+        };
+        return request;
+    };
+    int isolationCalls = 0, snapshotCalls = 0;
+    platform = FakeResponsePlatform(); audit = FakeResponseAudit();
+    platform.critical = true;
+    {
+        ResponseActionExecutor executor(platform, audit, emergency, 1);
+        result = executor.Execute(requestWithHooks(isolationCalls, snapshotCalls, audit));
+    }
+    CHECK(result.status == "policy_rejected");
+    CHECK(isolationCalls == 0 && snapshotCalls == 0 && audit.attempts == 0);
+
+    platform = FakeResponsePlatform(); audit = FakeResponseAudit();
+    audit.failAttempt = true;
+    {
+        ResponseActionExecutor executor(platform, audit, emergency, 1);
+        result = executor.Execute(requestWithHooks(isolationCalls, snapshotCalls, audit));
+    }
+    CHECK(result.status == "audit_failed");
+    CHECK(isolationCalls == 0 && snapshotCalls == 0 && !platform.terminateCalled);
+
+    platform = FakeResponsePlatform(); audit = FakeResponseAudit();
+    platform.failure = FakeResponsePlatform::Failure::CreateSecond;
+    {
+        ResponseActionExecutor executor(platform, audit, emergency, 1);
+        result = executor.Execute(requestWithHooks(isolationCalls, snapshotCalls, audit));
+    }
+    CHECK(result.status == "identity_changed" && !platform.terminateCalled);
+    CHECK(isolationCalls == 0 && snapshotCalls == 0 &&
+          audit.attempts == 1 && audit.outcomes == 1);
+
+    platform = FakeResponsePlatform(); audit = FakeResponseAudit();
+    {
+        ResponseActionExecutor executor(platform, audit, emergency, 1);
+        ResponseActionRequest request = requestWithHooks(isolationCalls,
+                                                         snapshotCalls, audit);
+        request.preIsolationCallback = [](std::string& error) {
+            error = "isolation unavailable";
+            return false;
+        };
+        result = executor.Execute(request);
+    }
+    CHECK(result.status == "isolation_failed" && result.isolationRequested &&
+          !result.isolationSucceeded && !platform.terminateCalled);
+    CHECK(snapshotCalls == 0 && audit.attempts == 1 && audit.outcomes == 1);
+
+    platform = FakeResponsePlatform(); audit = FakeResponseAudit();
+    {
+        ResponseActionExecutor executor(platform, audit, emergency, 1);
+        ResponseActionRequest request = requestWithHooks(isolationCalls,
+                                                         snapshotCalls, audit);
+        request.preIsolationCallback = {};
+        result = executor.Execute(request);
+    }
+    CHECK(result.status == "isolation_failed" && !platform.terminateCalled);
+    CHECK(audit.attempts == 1 && audit.outcomes == 1);
+
+    platform = FakeResponsePlatform(); audit = FakeResponseAudit();
+    {
+        ResponseActionExecutor executor(platform, audit, emergency, 1);
+        ResponseActionRequest request = requestWithHooks(isolationCalls,
+                                                         snapshotCalls, audit);
+        request.preSnapshotCallback = [](const std::string&, uint32_t) {
+            throw std::runtime_error("snapshot unavailable");
+        };
+        result = executor.Execute(request);
+    }
+    CHECK(result.status == "snapshot_failed" && result.isolationSucceeded &&
+          !result.snapshotCaptured && !platform.terminateCalled);
+    CHECK(audit.attempts == 1 && audit.outcomes == 1);
+
+    platform = FakeResponsePlatform(); audit = FakeResponseAudit();
+    {
+        ResponseActionExecutor executor(platform, audit, emergency, 1);
+        result = executor.Execute(requestWithHooks(isolationCalls, snapshotCalls, audit));
+    }
+    CHECK(result.status == "tree_terminated" && result.isolationSucceeded);
+    CHECK(isolationCalls == 2 && snapshotCalls == 1 && audit.outcomes == 1);
 }
 
 static void TestResponseTreeChildPolicySkips() {
@@ -6480,6 +7413,53 @@ static void TestResponseTreeChildPolicySkips() {
     CHECK(result.childrenTerminated == 1 && result.childrenSkipped == 0 &&
           result.childrenFailed == 0);
     CHECK(platform.terminateCalls == 2);
+}
+
+static void TestResponseDeleteFileHandleBinding() {
+    wchar_t temp[MAX_PATH] = {};
+    CHECK(GetTempPathW(MAX_PATH, temp) > 0);
+    const std::wstring path = std::wstring(temp) +
+        L"edr-response-delete-handle-race-" +
+        std::to_wstring(GetCurrentProcessId()) + L".txt";
+    const std::wstring backup = path + L".identity-original";
+    DeleteFileW(path.c_str());
+    DeleteFileW(backup.c_str());
+    HANDLE original = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
+        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(original != INVALID_HANDLE_VALUE);
+    const char contents[] = "original";
+    DWORD written = 0;
+    CHECK(WriteFile(original, contents, static_cast<DWORD>(sizeof(contents)),
+                    &written, nullptr));
+    CHECK(written == sizeof(contents));
+    CloseHandle(original);
+
+    FakeResponsePlatform platform;
+    platform.replaceDeletePathAfterFinalIdentityCheck = true;
+    FakeResponseAudit audit;
+    FakeEmergencySink emergency;
+    ResponseFileIdentity selfIdentity;
+    selfIdentity.volumeSerial = 99;
+    selfIdentity.fileId[0] = 99;
+    ResponseActionExecutor executor(platform, audit, emergency, 1,
+                                    &selfIdentity);
+    DeleteFileRequest request;
+    request.requestId = "cdcdcdcd-1234-1234-1234-123456789abc";
+    request.timestamp = std::to_string(CurrentFileTime());
+    request.reason = "delete by verified file handle";
+    request.path = WideToUtf8(path.c_str());
+    DeleteFileResult result = executor.ExecuteDeleteFile(request);
+
+    const bool replacementRemains =
+        GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES;
+    const bool originalWasRemoved =
+        GetFileAttributesW(backup.c_str()) == INVALID_FILE_ATTRIBUTES;
+    DeleteFileW(path.c_str());
+    DeleteFileW(backup.c_str());
+    CHECK(result.status == "deleted" && result.deleted);
+    CHECK(platform.deletePathReplaced);
+    CHECK(replacementRemains && originalWasRemoved);
+    CHECK(audit.attemptDeleteFiles == 1 && audit.outcomeDeleteFiles == 1);
 }
 
 static void TestResponseActionControlledTree() {
@@ -6625,6 +7605,13 @@ public:
             error = renameError; return false;
         }
         return true;
+    }
+    bool ProtectMetadata(const std::string& clear, std::string& sealed, DWORD&) override {
+        sealed = "fake:" + clear; return true;
+    }
+    bool UnprotectMetadata(const std::string& sealed, std::string& clear, DWORD&) override {
+        if (sealed.compare(0, 5, "fake:") != 0) return false;
+        clear = sealed.substr(5); return true;
     }
     bool WriteFileAtomic(const std::string&, const std::string&,
                          DWORD& error) override {
@@ -6895,8 +7882,7 @@ static void TestQuarantineSidecarCollisionRollback() {
     CHECK(platform.Hash(file, hash, winError));
     platform.CloseHandleSafe(file);
     const std::string requestId = "dddddddd-1234-1234-1234-123456789abc";
-    std::wstring sidecarPath = quarantineDir + L"\\" + Utf8ToWide(hash) +
-        L"." + Utf8ToWide(requestId) + L".json";
+    std::wstring sidecarPath = quarantineDir + L"\\" + Utf8ToWide(requestId) + L".json";
     WriteTestFile(sidecarPath, "preexisting provenance");
     CHECK(platform.EnsureQuarantineDir(WideToUtf8(quarantineDir.c_str()), winError));
     DaclSnapshot originalAcl = CaptureDacl(source);
@@ -6980,15 +7966,21 @@ static void TestQuarantineControlledFile() {
     std::stringstream movedBytes; movedBytes << moved.rdbuf();
     CHECK(movedBytes.str() == content);
     std::wstring sidecarPath = quarantineDir + L"\\" +
-        Utf8ToWide(result.sha256Hex) + L"." +
         Utf8ToWide(request.requestId) + L".json";
     CHECK(HasRestrictedAcl(sidecarPath, false));
     std::ifstream sidecar(WideToUtf8(sidecarPath.c_str()), std::ios::binary);
     std::stringstream sidecarBytes; sidecarBytes << sidecar.rdbuf();
     jsonlite::Value metadata = jsonlite::parse(sidecarBytes.str());
+    CHECK(metadata.find("schema_version")->asNumber() == 2);
+    CHECK(metadata.find("source_request_id")->str == request.requestId);
+    std::string clearMetadata;
+    DWORD metadataError = ERROR_SUCCESS;
+    CHECK(platform.UnprotectMetadata(metadata.find("protected_metadata")->str,
+                                     clearMetadata, metadataError));
+    metadata = jsonlite::parse(clearMetadata);
     CHECK(metadata.find("original_path")->str == request.path);
     CHECK(metadata.find("sha256")->str == result.sha256Hex);
-    CHECK(metadata.find("request_id")->str == request.requestId);
+    CHECK(metadata.find("source_request_id")->str == request.requestId);
     audit.Close();
     std::ifstream records(auditPath);
     std::string line;
@@ -7052,6 +8044,7 @@ static void TestAutoResponseConfigStrictAtomic() {
 
 class FakeAutoExecutor {
 public:
+    bool auditWritten = true;
     HANDLE gate = nullptr; /* when set, Run blocks until signaled */
     std::mutex mutex;
     std::vector<ResponseActionRequest> requests;
@@ -7067,6 +8060,7 @@ public:
         result.terminationRequested = true;
         result.exitObserved = true;
         result.requestId = request.requestId;
+        result.auditWritten = auditWritten;
         return result;
     }
     size_t Calls() {
@@ -7121,13 +8115,143 @@ static bool ValidRequestIdShape(const std::string& id) {
     return id.find('-') != std::string::npos;
 }
 
+static void TestAutoResponseAuditFailure() {
+    for (const std::string action : {std::string("terminate"), std::string("delete_file")}) {
+        const std::string path = "edr-native-auto-audit-" + action + "-" +
+            std::to_string(GetCurrentProcessId()) + ".jsonl";
+        DeleteFileA(path.c_str());
+        Alerter alerter(path, false, false);
+        CHECK(alerter.Open());
+        int calls = 0;
+        {
+            AutoResponder responder(
+                [&calls](const ResponseActionRequest& request) {
+                    ++calls;
+                    ResponseActionResult result;
+                    result.requestId = request.requestId;
+                    result.status = "terminated";
+                    result.auditWritten = false;
+                    return result;
+                },
+                [&calls](const DeleteFileRequest& request) {
+                    ++calls;
+                    DeleteFileResult result;
+                    result.requestId = request.requestId;
+                    result.status = "deleted";
+                    result.auditWritten = false;
+                    return result;
+                }, &alerter, SeverityRank("high"), 4);
+            Event event = AutoResponseEvent();
+            event.fields[field::kFilePath] = "C:\\test\\suspect.exe";
+            event.fields[field::kSha256] = std::string(64, 'a');
+            responder.Enqueue(AutoResponseAlert("EDR-900", "high", action.c_str(), event));
+            responder.Stop();
+        }
+        alerter.Close();
+        const std::string log = ReadWholeFile(path);
+        CHECK(calls == 1);
+        CHECK(log.find("\"auto_response_status\":\"audit_failed\"") != std::string::npos);
+        CHECK(log.find("\"auto_response_audit_written\":\"false\"") != std::string::npos);
+        const std::string actual = action == "terminate" ? "terminated" : "deleted";
+        CHECK(log.find("\"auto_response_action_status\":\"" + actual + "\"") != std::string::npos);
+        DeleteFileA(path.c_str());
+    }
+}
+
 static void TestAutoResponderGating() {
+    TestAutoResponseAuditFailure();
+    TestResponseLedgerReadinessState();
     const std::string suffix = std::to_string(GetCurrentProcessId());
     int scenario = 0;
     auto nextPath = [&] {
         return "edr-native-auto-alerts-" + suffix + "-" +
                std::to_string(++scenario) + ".jsonl";
     };
+
+    /* Snapshot writing is a response side effect: it must follow policy and
+     * durable attempt, and failure must stop termination in both modes. */
+    for (uint32_t treeSize : {0U, 4U}) {
+        for (int mode = 0; mode < 5; ++mode) {
+            const std::string path = nextPath();
+            FakeResponsePlatform platform;
+            FakeResponseAudit audit;
+            FakeEmergencySink emergency;
+            if (mode == 0) platform.critical = true;
+            if (mode == 1) audit.failAttempt = true;
+            Alerter alerter(path, false, false);
+            CHECK(alerter.Open());
+            int snapshots = 0;
+            int attemptsSeen = -1;
+            {
+                ResponseActionExecutor executor(platform, audit, emergency, 1);
+                AutoResponder responder(
+                    [&executor](const ResponseActionRequest& request) {
+                        return executor.Execute(request);
+                    }, nullptr, &alerter, SeverityRank("high"), 4, treeSize,
+                    false, 0, false, {},
+                    [&](const Alert&, const std::string&, std::string& evidencePath) {
+                        ++snapshots;
+                        attemptsSeen = audit.attempts;
+                        if (mode == 2) return false;
+                        if (mode == 4) throw std::runtime_error("snapshot failure");
+                        evidencePath = "snapshot.txt";
+                        return true;
+                    });
+                Event event = AutoResponseEvent(100, 123);
+                responder.Enqueue(AutoResponseAlert("EDR-909", "high",
+                                                    "terminate", event));
+                responder.Stop();
+            }
+            alerter.Close();
+            std::string log = ReadWholeFile(path);
+            CHECK(snapshots == (mode >= 2 ? 1 : 0));
+            CHECK(attemptsSeen == (mode >= 2 ? 1 : -1));
+            CHECK(platform.terminateCalled == (mode == 3));
+            CHECK(audit.outcomes == (mode >= 2 ? 1 : 0));
+            if (mode == 2 || mode == 4)
+                CHECK(log.find("\"auto_response_status\":\"snapshot_failed\"") !=
+                      std::string::npos);
+            if (mode == 3)
+                CHECK(log.find("\"auto_response_evidence_path\":\"snapshot.txt\"") !=
+                      std::string::npos);
+            DeleteFileA(path.c_str());
+        }
+    }
+
+    /* Automatic deletion must be bound to the hash supplied by the alert. */
+    {
+        const std::string path = nextPath();
+        Alerter alerter(path, false, false);
+        CHECK(alerter.Open());
+        std::vector<DeleteFileRequest> deletes;
+        {
+            AutoResponder responder(
+                [](const ResponseActionRequest&) { return ResponseActionResult{}; },
+                [&](const DeleteFileRequest& request) {
+                    deletes.push_back(request);
+                    DeleteFileResult result;
+                    result.requestId = request.requestId;
+                    result.status = "deleted";
+                    return result;
+                }, &alerter, SeverityRank("high"), 4);
+            Event missingHash = AutoResponseEvent();
+            missingHash.fields[field::kFilePath] = "C:\\test\\suspect.exe";
+            responder.Enqueue(AutoResponseAlert("EDR-910", "high",
+                                                "delete_file", missingHash));
+            Event withHash = missingHash;
+            withHash.fields[field::kSha256] = std::string(64, 'a');
+            responder.Enqueue(AutoResponseAlert("EDR-910", "high",
+                                                "delete_file", withHash));
+            responder.Stop();
+        }
+        alerter.Close();
+        CHECK(deletes.size() == 1);
+        CHECK(deletes.front().sha256Hex == std::string(64, 'a'));
+        CHECK(ReadWholeFile(path).find(
+            "\"auto_response_status\":\"hash_unavailable\"") !=
+            std::string::npos);
+        DeleteFileA(path.c_str());
+    }
 
     /* terminate-action alert: executes exactly once with the event identity. */
     {
@@ -7480,6 +8604,144 @@ if (argc == 2 && std::strcmp(argv[1], "--startup-watch") == 0) {
         std::cout << "gap rule tests passed\n";
         return 0;
     }
+    if (argc == 2 && std::strcmp(argv[1], "--response-path") == 0) {
+        try {
+            TestResponseDeleteFilePathPolicy();
+            TestResponseDeleteFileIdentityBinding();
+            TestResponseDeleteFileHandleBinding();
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << "\n";
+            return 1;
+        }
+        std::cout << "response path tests passed\n";
+        return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--reporter-delivery") == 0) {
+        try { RunReporterDeliveryTests(); }
+        catch (const std::exception& error) {
+            std::cerr << error.what() << "\n";
+            return 1;
+        }
+        std::cout << "reporter delivery tests passed\n";
+        return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--response-identity") == 0) {
+        try {
+            TestResponseActionPolicySeams();
+            TestResponseActionAuditAndOutcomeSeams();
+            TestResponseActionTreeSeams();
+            TestResponseActionTreeRejectsReusedChildPid();
+            TestResponseTreeChildPolicySkips();
+            TestResponseDeleteFileIdentityBinding();
+            TestResponseDeleteFileHandleBinding();
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << "\n";
+            return 1;
+        }
+        std::cout << "response identity tests passed\n";
+        return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--response-replay") == 0) {
+        try { RunResponseStreamReplayTests(); }
+        catch (const std::exception& error) {
+            std::cerr << error.what() << "\n";
+            return 1;
+        }
+        std::cout << "response replay tests passed\n";
+        return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--audit-recovery") == 0) {
+        try { RunAuditChainRecoveryTests(); }
+        catch (const std::exception& error) {
+            std::cerr << error.what() << "\n";
+            return 1;
+        }
+        std::cout << "audit recovery tests passed\n";
+        return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--reporter-spool") == 0) {
+        try { RunReporterSpoolTests(); }
+        catch (const std::exception& error) {
+            std::cerr << error.what() << "\n";
+            return 1;
+        }
+        std::cout << "reporter spool tests passed\n";
+        return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--incident-health") == 0) {
+        try { RunIncidentStoreHealthTests(); }
+        catch (const std::exception& error) {
+            std::cerr << error.what() << "\n";
+            return 1;
+        }
+        std::cout << "incident health tests passed\n";
+        return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--endpoint-identity") == 0) {
+        try { RunEndpointIdentityTests(); }
+        catch (const std::exception& error) {
+            std::cerr << error.what() << "\n";
+            return 1;
+        }
+        std::cout << "endpoint identity tests passed\n";
+        return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--incident-correlation") == 0) {
+        try { RunCorrelationEngineTests(); }
+        catch (const std::exception& error) {
+            std::cerr << error.what() << "\n";
+            return 1;
+        }
+        std::cout << "incident correlation tests passed\n";
+        return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--threat-intel") == 0) {
+        try { RunThreatIntelDetectorTests(); }
+        catch (const std::exception& error) {
+            std::cerr << error.what() << "\n";
+            return 1;
+        }
+        std::cout << "threat intelligence tests passed\n";
+        return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--telemetry-contract") == 0) {
+        try { RunTelemetryContractTests(); }
+        catch (const std::exception& error) {
+            std::cerr << error.what() << "\n";
+            return 1;
+        }
+        std::cout << "telemetry contract tests passed\n";
+        return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--telemetry-delivery") == 0) {
+        try { RunTelemetryDeliveryIntegrationTests(); }
+        catch (const std::exception& error) {
+            std::cerr << error.what() << "\n";
+            return 1;
+        }
+        std::cout << "telemetry delivery integration tests passed\n";
+        return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--health-snapshot") == 0) {
+        try { RunHealthSnapshotTests(); }
+        catch (const std::exception& error) {
+            std::cerr << error.what() << "\n";
+            return 1;
+        }
+        std::cout << "health snapshot tests passed\n";
+        return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--telemetry-metrics") == 0) {
+        try {
+            TestReporterHealthMetrics();
+            TestCollectorRuntimeHealth();
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << "\n";
+            return 1;
+        }
+        std::cout << "telemetry metrics tests passed\n";
+        return 0;
+    }
     if (argc == 2 && std::strcmp(argv[1], "--auto-response") == 0) {
         try {
             TestAutoResponseConfigStrictAtomic();
@@ -7548,6 +8810,30 @@ RUN_SUITE(RunLsassDumpDetectorTests);
             RUN_SUITE(RunServiceInstallDetectorTests);
             RUN_SUITE(RunShadowCopyDetectorTests);
             RUN_SUITE(RunPersistenceBurstDetectorTests);
+            RUN_SUITE(RunMailboxDelegateDetectorTests);
+            RUN_SUITE(RunMailboxRuleDetectorTests);
+            RUN_SUITE(RunLlmnrPoisonDetectorTests);
+            RUN_SUITE(RunNetProviderPersistDetectorTests);
+            RUN_SUITE(RunPasswordVaultDetectorTests);
+            RUN_SUITE(RunArpPoisonDetectorTests);
+            RUN_SUITE(RunDiskWipeDetectorTests);
+            RUN_SUITE(RunBootProviderPersistDetectorTests);
+            RUN_SUITE(RunCloudMetadataDetectorTests);
+            RUN_SUITE(RunGppPasswordDetectorTests);
+            RUN_SUITE(RunControlPanelProxyDetectorTests);
+            RUN_SUITE(RunHiddenUserAccountDetectorTests);
+            RUN_SUITE(RunPasswordPolicyDiscoveryDetectorTests);
+            RUN_SUITE(RunMsiPackageInstallDetectorTests);
+            RUN_SUITE(RunLogEnumerationDetectorTests);
+            RUN_SUITE(RunAclAbuseDetectorTests);
+            RUN_SUITE(RunAmsiBypassDetectorTests);
+            RUN_SUITE(RunAppinitDllDetectorTests);
+            RUN_SUITE(RunAsRepRoastDetectorTests);
+            RUN_SUITE(RunCertAbuseDetectorTests);
+            RUN_SUITE(RunCorProfilerHijackDetectorTests);
+            RUN_SUITE(RunCredFileHuntDetectorTests);
+            RUN_SUITE(RunDcsyncDetectorTests);
+            RUN_SUITE(RunDevUtilProxyDetectorTests);
             RUN_SUITE(RunCmstpBypassDetectorTests);
             RUN_SUITE(RunFileAssocDetectorTests);
             RUN_SUITE(RunHiddenWindowDetectorTests);
@@ -7562,10 +8848,20 @@ RUN_SUITE(RunLsassDumpDetectorTests);
             RUN_SUITE(RunComHijackDetectorTests);
             RUN_SUITE(RunWinlogonHijackDetectorTests);
             RUN_SUITE(RunMshtaAbuseDetectorTests);
+            RUN_SUITE(RunDotnetProxyExecDetectorTests);
+            RUN_SUITE(RunWslAbuseDetectorTests);
+            RUN_SUITE(RunMsdtAbuseDetectorTests);
+        RUN_SUITE(RunSoftwareDiscoveryDetectorTests);
+        RUN_SUITE(RunNetShareDiscoveryDetectorTests);
+        RUN_SUITE(RunNonstandardPortEgressDetectorTests);
+            RUN_SUITE(RunIsoMountDetectorTests);
             RUN_SUITE(RunPsProfileDetectorTests);
             RUN_SUITE(RunFirewallRuleDetectorTests);
             RUN_SUITE(RunLocalAccountDetectorTests);
             RUN_SUITE(RunPpidSpoofDetectorTests);
+            RUN_SUITE(RunNetDiscoveryDetectorTests);
+            RUN_SUITE(RunHostProfileDetectorTests);
+            RUN_SUITE(RunPrivateKeyDetectorTests);
             RUN_SUITE(RunShareChangeDetectorTests);
             RUN_SUITE(RunPeAnomalyTests);
             RUN_SUITE(RunDowngradeAttackDetectorTests);
@@ -7609,7 +8905,13 @@ RUN_SUITE(RunLsassDumpDetectorTests);
             RUN_SUITE(RunWinrmAbuseDetectorTests);
             RUN_SUITE(RunWinrmConfigTamperDetectorTests);
             RUN_SUITE(RunXslScriptDetectorTests);
+            RUN_SUITE(RunEventlogTamperDetectorTests);
+            RUN_SUITE(RunSshAbuseDetectorTests);
             RUN_SUITE(RunNewRuleDetectorsTests);
+            RUN_SUITE(RunAuditChainRecoveryTests);
+            RUN_SUITE(RunWebhookNotifierTests);
+            RUN_SUITE(RunAlerterSinkTests);
+            RUN_SUITE(RunTriagePackTests);
             RUN_SUITE(RunCryptominerDetectorTests);
             RUN_SUITE(RunAntiAnalysisDetectorTests);
             RUN_SUITE(RunScriptHostAbuseDetectorTests);
@@ -7625,6 +8927,13 @@ RUN_SUITE(RunLsassDumpDetectorTests);
             RUN_SUITE(RunDllHijackDetectorTests);
             RUN_SUITE(RunDefenseEvasionDetectorTests);
             RUN_SUITE(RunDiscoveryReconDetectorTests);
+            RUN_SUITE(RunRegModifyDetectorTests);
+            RUN_SUITE(RunWmiExecDetectorTests);
+            RUN_SUITE(RunLocalCollectDetectorTests);
+            RUN_SUITE(RunLateralTransferDetectorTests);
+            RUN_SUITE(RunThreatIntelDetectorTests);
+            RUN_SUITE(RunLateralChainDetectorTests);
+            RUN_SUITE(RunCorrelationEngineTests);
             RUN_SUITE(RunRdpChainDetectorTests);
             RUN_SUITE(RunUacBypassDetectorTests);
             RUN_SUITE(RunWmiPersistenceDetectorTests);
@@ -7638,6 +8947,7 @@ RUN_SUITE(TestMoreGapProductionRules);
 RUN_SUITE(TestCanaryHookProductionRules);
 RUN_SUITE(TestTamperDumpProductionRules);
 RUN_SUITE(TestObfuscationProductionRules);
+RUN_SUITE(TestWslMsdtIsoProductionRules);
 RUN_SUITE(TestShadowCopyProductionRules);
 RUN_SUITE(TestNewCredentialPersistenceRules);
 RUN_SUITE(TestBrowserExtensionProductionRules);
@@ -7650,11 +8960,16 @@ RUN_SUITE(TestBrowserExtensionProductionRules);
         return 0;
     }
     if (argc != 1) {
-        std::cerr << "usage: edr_native_tests [--browser-extension|--powershell|--startup-watch|--detection-rules|--credential-detectors|--clipboard-theft|--named-pipe-abuse|--gap-only]\n";
+        std::cerr << "usage: edr_native_tests [--browser-extension|--powershell|--startup-watch|--detection-rules|--credential-detectors|--clipboard-theft|--named-pipe-abuse|--gap-only|--telemetry-metrics|--health-snapshot|--response-path|--reporter-delivery|--telemetry-delivery|--telemetry-contract|--response-identity|--response-replay|--audit-recovery|--incident-correlation|--auto-response|--endpoint-identity|--incident-health|--reporter-spool]\n";
         return 2;
     }
     try {
     TestConfigDefault();
+    TestReporterHealthMetrics();
+    RunHealthSnapshotTests();
+    RunTelemetryContractTests();
+    RunTelemetryDeliveryIntegrationTests();
+    RunReporterDeliveryTests();
     TestProcessCommandLineQuery();
 TestAmsiConfigStrictAtomic();
     TestBeaconAndBurstConfigStrictAtomic();
@@ -7677,12 +8992,17 @@ TestAmsiConfigStrictAtomic();
     TestQuarantineConfigStrictAtomic();
     TestResponseServerQuarantineDryRun();
     TestResponseKeyAuditAndReplay();
+    TestResponseAuditOutcomeCorrelation();
     TestResponseServerFailsClosedWithoutKey();
     TestResponseServerExecuteStopRace();
     TestResponseActionPolicySeams();
     TestResponseActionAuditAndOutcomeSeams();
+    TestResponseDeleteFilePathPolicy();
+    TestResponseDeleteFileIdentityBinding();
+    TestResponseDeleteFileHandleBinding();
     TestResponseActionControlledChild();
     TestResponseActionTreeSeams();
+    TestResponseActionTreeRejectsReusedChildPid();
     TestResponseTreeChildPolicySkips();
     TestResponseActionControlledTree();
     TestQuarantinePolicySeams();
@@ -7739,6 +9059,43 @@ TestAmsiConfigStrictAtomic();
     RunServiceInstallDetectorTests();
     RunShadowCopyDetectorTests();
     RunPersistenceBurstDetectorTests();
+    RunMailboxDelegateDetectorTests();
+    RunMailboxRuleDetectorTests();
+    RunLlmnrPoisonDetectorTests();
+    RunNetProviderPersistDetectorTests();
+    RunPasswordVaultDetectorTests();
+    RunArpPoisonDetectorTests();
+    RunDiskWipeDetectorTests();
+    RunBootProviderPersistDetectorTests();
+    RunWebhookNotifierTests();
+    RunAlerterSinkTests();
+    RunTriagePackTests();
+    RunAclAbuseDetectorTests();
+    RunAmsiBypassDetectorTests();
+    RunAppinitDllDetectorTests();
+    RunAsRepRoastDetectorTests();
+    RunCertAbuseDetectorTests();
+    RunCorProfilerHijackDetectorTests();
+    RunCredFileHuntDetectorTests();
+    RunDcsyncDetectorTests();
+    RunDevUtilProxyDetectorTests();
+    RunCanaryDetectorTests();
+    RunHookPersistenceDetectorTests();
+    RunMasqueradeDetectorTests();
+    RunTaskAbuseDetectorTests();
+    RunRegModifyDetectorTests();
+    RunWmiExecDetectorTests();
+    RunLocalCollectDetectorTests();
+    RunLateralChainDetectorTests();
+    RunLateralTransferDetectorTests();
+    RunThreatIntelDetectorTests();
+    RunCloudMetadataDetectorTests();
+    RunGppPasswordDetectorTests();
+    RunControlPanelProxyDetectorTests();
+    RunHiddenUserAccountDetectorTests();
+    RunPasswordPolicyDiscoveryDetectorTests();
+    RunMsiPackageInstallDetectorTests();
+    RunLogEnumerationDetectorTests();
     RunCmstpBypassDetectorTests();
     RunFileAssocDetectorTests();
     RunHiddenWindowDetectorTests();
@@ -7753,10 +9110,20 @@ TestAmsiConfigStrictAtomic();
     RunComHijackDetectorTests();
     RunWinlogonHijackDetectorTests();
     RunMshtaAbuseDetectorTests();
+    RunDotnetProxyExecDetectorTests();
+    RunWslAbuseDetectorTests();
+    RunMsdtAbuseDetectorTests();
+    RunSoftwareDiscoveryDetectorTests();
+    RunNetShareDiscoveryDetectorTests();
+    RunNonstandardPortEgressDetectorTests();
+    RunIsoMountDetectorTests();
     RunPsProfileDetectorTests();
     RunFirewallRuleDetectorTests();
     RunLocalAccountDetectorTests();
     RunPpidSpoofDetectorTests();
+    RunNetDiscoveryDetectorTests();
+    RunHostProfileDetectorTests();
+    RunPrivateKeyDetectorTests();
     RunShareChangeDetectorTests();
     RunPeAnomalyTests();
     RunDowngradeAttackDetectorTests();
@@ -7799,7 +9166,15 @@ TestAmsiConfigStrictAtomic();
     RunWinrmAbuseDetectorTests();
     RunWinrmConfigTamperDetectorTests();
     RunXslScriptDetectorTests();
+    RunEventlogTamperDetectorTests();
+    RunSshAbuseDetectorTests();
     RunNewRuleDetectorsTests();
+    RunAuditChainRecoveryTests();
+    RunResponseStreamReplayTests();
+    RunEndpointIdentityTests();
+    RunIncidentStoreHealthTests();
+    RunReporterSpoolTests();
+    TestCollectorRuntimeHealth();
     RunCryptominerDetectorTests();
     RunAntiAnalysisDetectorTests();
     RunScriptHostAbuseDetectorTests();

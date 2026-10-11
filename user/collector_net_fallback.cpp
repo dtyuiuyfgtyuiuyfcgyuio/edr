@@ -1,9 +1,9 @@
 /*
- * collector_net_fallback.cpp - TCP/UDP table polling NET_CONNECT source.
+ * collector_net_fallback.cpp - TCP table polling NET_CONNECT source.
  *
- * Every pollMs (default 5s) snapshots GetExtendedTcpTable /
- * GetExtendedUdpTable and diffs against the previous snapshot; new
- * outbound endpoints are correlated PID -> image name and emitted as
+ * Every pollMs (default 5s) snapshots GetExtendedTcpTable and diffs against
+ * the previous snapshot; new outbound endpoints are correlated PID -> image
+ * name and emitted as
  * NET_CONNECT events. Blind spot (documented in README): connections
  * shorter than one poll interval are missed.
  */
@@ -12,6 +12,7 @@
 #include <iphlpapi.h>
 
 #include <atomic>
+#include <cstddef>
 #include <cstdio>
 #include <set>
 #include <string>
@@ -19,6 +20,7 @@
 #include <vector>
 
 #include "collector.h"
+#include "collector_runtime_health.h"
 #include "config.h"
 #include "edr_event.h"
 
@@ -38,6 +40,7 @@ public:
         try {
             m_thread = std::thread(&NetFallbackCollector::Run, this);
         } catch (...) {
+            m_health.RecordSourceError();
             m_stop.store(true);
             m_bus = nullptr;
             return false;
@@ -106,56 +109,80 @@ private:
         return out;
     }
 
-    std::set<Endpoint> Snapshot() {
-        std::set<Endpoint> result;
-
+    bool Snapshot(std::set<Endpoint>& result) {
+        result.clear();
+        constexpr DWORD kMaxTableBytes = 32u * 1024u * 1024u;
+        std::vector<uint8_t> buffer;
         DWORD size = 0;
-        GetExtendedTcpTable(nullptr, &size, FALSE, AF_INET,
-                            TCP_TABLE_OWNER_PID_ALL, 0);
-        if (size > 0) {
-            std::vector<uint8_t> buf(size);
-            if (GetExtendedTcpTable(buf.data(), &size, FALSE, AF_INET,
-                                    TCP_TABLE_OWNER_PID_ALL, 0) == NO_ERROR) {
-                auto* table = (MIB_TCPTABLE_OWNER_PID*)buf.data();
-                for (DWORD i = 0; i < table->dwNumEntries; i++) {
-                    const MIB_TCPROW_OWNER_PID& row = table->table[i];
-                    if (row.dwState != MIB_TCP_STATE_ESTAB &&
-                        row.dwState != MIB_TCP_STATE_SYN_SENT) {
-                        continue;
-                    }
-                    if (!IsInterestingRemote(row.dwRemoteAddr)) {
-                        continue;
-                    }
-                    Endpoint ep;
-                    ep.remoteIp = row.dwRemoteAddr;
-                    ep.remotePort = ntohs((u_short)row.dwRemotePort);
-                    ep.pid = row.dwOwningPid;
-                    ep.udp = false;
-                    result.insert(ep);
-                }
-            }
+        DWORD status = GetExtendedTcpTable(nullptr, &size, FALSE, AF_INET,
+                                           TCP_TABLE_OWNER_PID_ALL, 0);
+        if (status == NO_ERROR && size == 0) {
+            m_health.RecordSnapshotSuccess();
+            return true;
+        }
+        if (status != ERROR_INSUFFICIENT_BUFFER || size == 0 ||
+            size > kMaxTableBytes) {
+            m_health.RecordSourceError();
+            return false;
         }
 
-        size = 0;
-        GetExtendedUdpTable(nullptr, &size, FALSE, AF_INET,
-                            UDP_TABLE_OWNER_PID, 0);
-        if (size > 0) {
-            std::vector<uint8_t> buf(size);
-            if (GetExtendedUdpTable(buf.data(), &size, FALSE, AF_INET,
-                                    UDP_TABLE_OWNER_PID, 0) == NO_ERROR) {
-                auto* table = (MIB_UDPTABLE_OWNER_PID*)buf.data();
-                for (DWORD i = 0; i < table->dwNumEntries; i++) {
-                    /* UDP table has no remote endpoint per row; skipped for
-                     * NET_CONNECT (documented). Kept for future extension. */
-                    (void)table->table[i];
-                }
+        bool fetched = false;
+        for (unsigned attempt = 0; attempt < 3; ++attempt) {
+            buffer.resize(size);
+            DWORD available = size;
+            status = GetExtendedTcpTable(buffer.data(), &available, FALSE,
+                                         AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
+            if (status == NO_ERROR) {
+                size = available;
+                fetched = true;
+                break;
             }
+            if (status != ERROR_INSUFFICIENT_BUFFER || available == 0 ||
+                available > kMaxTableBytes || attempt == 2) {
+                m_health.RecordSourceError();
+                return false;
+            }
+            size = available;
         }
-        return result;
+        if (!fetched || size < sizeof(DWORD)) {
+            m_health.RecordSourceError();
+            return false;
+        }
+
+        const auto* table = reinterpret_cast<const MIB_TCPTABLE_OWNER_PID*>(
+            buffer.data());
+        const size_t maxRows = (size - offsetof(MIB_TCPTABLE_OWNER_PID, table)) /
+                               sizeof(MIB_TCPROW_OWNER_PID);
+        if (table->dwNumEntries > maxRows) {
+            m_health.RecordParseError();
+            return false;
+        }
+        for (DWORD i = 0; i < table->dwNumEntries; i++) {
+            const MIB_TCPROW_OWNER_PID& row = table->table[i];
+            if (row.dwState != MIB_TCP_STATE_ESTAB &&
+                row.dwState != MIB_TCP_STATE_SYN_SENT) {
+                continue;
+            }
+            if (!IsInterestingRemote(row.dwRemoteAddr)) continue;
+            Endpoint ep;
+            ep.remoteIp = row.dwRemoteAddr;
+            ep.remotePort = ntohs((u_short)row.dwRemotePort);
+            ep.pid = row.dwOwningPid;
+            ep.udp = false;
+            result.insert(ep);
+        }
+        m_health.RecordSnapshotSuccess();
+        return true;
     }
 
     void Run() {
-        std::set<Endpoint> previous = Snapshot(); /* baseline: no burst */
+        m_health.WorkerStarted();
+        struct ActivityGuard {
+            CollectorRuntimeHealth& health;
+            ~ActivityGuard() { health.WorkerStopped(); }
+        } activity{m_health};
+        std::set<Endpoint> previous;
+        bool haveBaseline = Snapshot(previous); /* baseline: no burst */
         while (!m_stop.load()) {
             for (uint32_t t = 0; t < m_pollMs && !m_stop.load(); t += 100) {
                 Sleep(100);
@@ -163,7 +190,13 @@ private:
             if (m_stop.load()) {
                 break;
             }
-            std::set<Endpoint> current = Snapshot();
+            std::set<Endpoint> current;
+            if (!Snapshot(current)) continue;
+            if (!haveBaseline) {
+                previous = std::move(current);
+                haveBaseline = true;
+                continue;
+            }
             for (const Endpoint& ep : current) {
                 if (previous.count(ep) != 0) {
                     continue;
@@ -186,7 +219,7 @@ private:
                     ev.fields[field::kImage] = image;
                 }
                 if (m_bus != nullptr) {
-                    m_bus->Push(ev);
+                    m_health.RecordEventSubmitted(!m_bus->Push(ev));
                 }
             }
             previous = std::move(current);
@@ -194,9 +227,15 @@ private:
     }
 
     uint32_t m_pollMs;
+    CollectorRuntimeHealth m_health;
     EventBus* m_bus = nullptr;
     std::thread m_thread;
     std::atomic<bool> m_stop{false};
+
+public:
+    CollectorHealthSnapshot GetHealthSnapshot() const override {
+        return m_health.Snapshot();
+    }
 };
 
 ICollector* CreateNetFallbackCollector(uint32_t pollMs) {

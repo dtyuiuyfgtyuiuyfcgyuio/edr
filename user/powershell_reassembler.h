@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "event_bus.h"
@@ -28,6 +29,15 @@ public:
                           Hasher hasher = {});
     ~PowerShellReassembler();
     std::vector<Event> Accept(Event event);
+    /* The optional result is true only when this event exactly matches an
+     * unexpired same-key tombstone fragment. It lets durable consumers
+     * acknowledge an already handled duplicate without treating changed or
+     * incomplete input as consumed. */
+    std::vector<Event> Accept(Event event, bool* exactTombstoneDuplicate);
+    /* Uses the same immutable eligibility checks as Accept, including the
+     * configured fragment bound, so callers can track replay groups without
+     * drifting from reassembly policy. */
+    bool TryGetFragmentKey(const Event& event, std::string& key) const;
     std::vector<Event> FlushExpired();
     std::vector<Event> FlushAll();
 

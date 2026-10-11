@@ -14,6 +14,7 @@
 
 const fs = require("fs");
 const path = require("path");
+const { spawnSync } = require("child_process");
 
 const ROOT = path.resolve(__dirname, "..");
 const README = path.join(ROOT, "README.md");
@@ -187,15 +188,16 @@ function scanConsoleRoutes() {
   const src = read(path.join(ROOT, "console", "server.js"));
   const routes = [
     ...src.matchAll(
-      /app\.(get|post|put|delete)\(\s*'([^']+)'(?:\s*,\s*auth\('(\w+)'\))?/g,
+      /app\.(get|post|put|delete|patch)\(\s*'([^']+)'(?:\s*,\s*auth\('(\w+)'\))?/g,
     ),
   ].map((m) => ({
     method: m[1].toUpperCase(),
     route: m[2],
     role: m[3] || "public",
   }));
+  const deployment = read(path.join(ROOT, "console", "deployment_security.js"));
   const envVars = uniq(
-    [...src.matchAll(/process\.env\.(EDR_[A-Z0-9_]+|PORT)/g)].map((m) => m[1]),
+    [...(src + "\n" + deployment).matchAll(/\b(?:process\.env|env)\.(EDR_[A-Z0-9_]+|PORT)/g)].map((m) => m[1]),
   ).sort();
   return { routes, envVars };
 }
@@ -217,6 +219,36 @@ function scanDriver() {
     /* 可选 */
   }
   return { files, variants: variants.sort() };
+}
+
+/* Agent adapter parity is verified by the Python checker using tomllib. */
+function scanAgents() {
+  const checker = path.join(ROOT, "scripts", "agent_config_check.py");
+  const attempts = process.platform === "win32"
+    ? [["py", ["-3.12"]], ["py", ["-3.14"]]]
+    : [["python3", []], ["python", []]];
+  const errors = [];
+  for (const [command, prefix] of attempts) {
+    if (process.platform !== "win32") {
+      const version = spawnSync(command, ["--version"], { encoding: "utf8" });
+      const match = /Python (\d+)\.(\d+)/.exec((version.stdout || "") + (version.stderr || ""));
+      if (version.error || version.status !== 0 || !match || Number(match[1]) < 3 || (Number(match[1]) === 3 && Number(match[2]) < 12)) {
+        errors.push(`${command} is unavailable or older than Python 3.12`);
+        continue;
+      }
+    }
+    const run = spawnSync(command, [...prefix, checker, "--json"], { cwd: ROOT, encoding: "utf8" });
+    if (run.error) {
+      errors.push(`${command}: ${run.error.message}`);
+      continue;
+    }
+    let result;
+    try { result = JSON.parse(run.stdout); }
+    catch { errors.push(`${command}: checker produced invalid JSON (${(run.stderr || run.stdout).trim()})`); continue; }
+    if (run.status !== 0) errors.push(`${command}: agent configuration contains issues`);
+    return result;
+  }
+  throw new Error(`Agent configuration check requires Python 3.12+ with tomllib: ${errors.join("; ")}`);
 }
 
 /* README 与源码的新旧关系 */
@@ -296,6 +328,9 @@ function renderSnapshot(f) {
   lines.push(`| 控制台 HTTP 路由 | ${f.console.routes.length} 条 |`);
   lines.push(
     `| 驱动源文件 | ${f.driver.files.length} 个，变体 ${f.driver.variants.join(" / ")} |`,
+  );
+  lines.push(
+    `| Agent 配置 | Cursor ${f.agents.cursorCount} 个 / Codex ${f.agents.codexCount} 个；缺失镜像 ${f.agents.missingInCodex.length + f.agents.missingInCursor.length}，元数据差异 ${f.agents.metadataDrift.length}，模型/effort 问题 ${f.agents.modelEffortIssues.length}，解析错误 ${f.agents.parseErrors.length} |`,
   );
   lines.push(
     `| 代理命令行参数 | ${f.cli.map((x) => "`" + x + "`").join("、")} |`,
@@ -392,6 +427,7 @@ function main() {
     config: scanConfigKeys(),
     console: scanConsoleRoutes(),
     driver: scanDriver(),
+    agents: scanAgents(),
     staleness: scanStaleness(),
   };
 
@@ -430,6 +466,12 @@ function main() {
 
   const problems = [];
   const warnings = [];
+
+  for (const key of ["missingInCodex", "missingInCursor", "modelEffortIssues", "metadataDrift", "parseErrors"]) {
+    if (facts.agents[key].length) {
+      problems.push(`Agent 配置 ${key} 存在 ${facts.agents[key].length} 项；运行 'py -3.12 scripts/agent_config_check.py --json' 查看详情。`);
+    }
+  }
 
   if (blockStale && !FIX) {
     problems.push(
@@ -514,6 +556,8 @@ function main() {
   }
 
   const re = (pat) => new RegExp(pat, "g");
+  checkCount("Cursor 子代理", re("Cursor\\s+(\\d+)\\s*个"), facts.agents.cursorCount);
+  checkCount("Codex 子代理", re("Codex\\s+(\\d+)\\s*个"), facts.agents.codexCount);
   checkCount(
     "采集器",
     re("(\\d+)\\s*\\+?\\s*个?采集器"),
@@ -615,6 +659,7 @@ function main() {
       `配置：${facts.config.total} 个顶层键（${facts.config.sections.length} 个配置段）`,
     );
     console.log(`控制台：${facts.console.routes.length} 条路由`);
+    console.log(`Agents：Cursor ${facts.agents.cursorCount} / Codex ${facts.agents.codexCount}`);
     console.log("");
     if (warnings.length) {
       console.log("--- 警告（不阻塞） ---");

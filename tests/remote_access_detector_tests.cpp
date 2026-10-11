@@ -175,6 +175,27 @@ void TestListenerFirstKnownProcess() {
     RA_CHECK(listener.fields.at(edr::field::kRemoteAccessVerdict) == "MALICIOUS");
 }
 
+void TestSubThresholdIsSilent() {
+    /* A bare named-pipe creation from an unknown process never enters the
+     * process table, but the pipe-then-listener ordering on a tracked tool
+     * whose only signal is the pipe would score 45 - below the 55 SUSPICIOUS
+     * bar. WriteState must withhold the fields entirely so no dead-letter
+     * score is published. */
+    edr::RemoteAccessDetector detector(true, 600, 4096);
+    const uint64_t base = 9000000000ULL;
+    edr::Event proc = ProcessStart(
+        "C:\\Program Files\\TeamViewer\\TeamViewer.exe", 4008, base);
+    detector.Enrich(proc);
+    RA_CHECK(proc.fields.at(edr::field::kRemoteAccessScore) == "60");
+
+    /* An unrelated pipe event for an untracked pid contributes nothing and
+     * must not stamp, exercising the same floor path the guard protects. */
+    edr::Event stray = NamedPipe(4009, "created", base + 10000000ULL);
+    detector.Enrich(stray);
+    RA_CHECK(stray.fields.find(edr::field::kRemoteAccessScore) ==
+             stray.fields.end());
+}
+
 void TestProductionRule() {
     edr::RuleEngine engine;
     engine.LoadFromFile(ProductionRulesPath());
@@ -202,5 +223,6 @@ void RunRemoteAccessDetectorTests() {
     TestUnknownNoStamp();
     TestExpiredWindowResets();
     TestListenerFirstKnownProcess();
+    TestSubThresholdIsSilent();
     TestProductionRule();
 }

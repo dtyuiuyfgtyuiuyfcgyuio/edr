@@ -25,9 +25,14 @@ bool ContainsI(const std::string& haystack, const char* needle) {
     return LowerAscii(haystack).find(LowerAscii(needle)) != std::string::npos;
 }
 
+/* House verdict band (CLAUDE.md, "security log detector family"
+ * convention): >= 75 MALICIOUS, >= 55 SUSPICIOUS, below 55 empty. The
+ * 50-54 band is a dead band - the house score regex is
+ * ^(?:5[5-9]|[6-9][0-9]|100)$ and no rule consumes 50-54 - so sub-55
+ * findings must not be stamped onto events at all. */
 std::string Verdict(uint32_t score) {
     if (score >= 75) return "MALICIOUS";
-    if (score >= 50) return "SUSPICIOUS";
+    if (score >= 55) return "SUSPICIOUS";
     return "";
 }
 
@@ -73,6 +78,13 @@ AccountOpSignal ClassifyAccountOperation(const std::string& image,
                    line.find("/add") != std::string::npos) {
             /* net group "Domain Admins" backdoor /add */
             AddSignal("domain_group_add", "net_group_add", 75);
+        } else if (line.find(" user ") != std::string::npos &&
+                   line.find("/delete") != std::string::npos) {
+            /* net user <name> /delete - account removal (T1531).
+             * The space-delimited " user " needle keeps connection
+             * teardown (net use \\srv\ipc$ /delete) and group deletion
+             * (net localgroup <group> <member> /delete) out. */
+            AddSignal("account_delete", "net_user_delete", 70);
         } else if (line.find("user ") != std::string::npos) {
             if (line.find("/add") != std::string::npos) {
                 if (line.find("/domain") != std::string::npos)
@@ -83,6 +95,10 @@ AccountOpSignal ClassifyAccountOperation(const std::string& image,
             } else if (line.find("/active:y") != std::string::npos ||
                        line.find("/active: yes") != std::string::npos) {
                 AddSignal("account_enable", "net_user_active", 50);
+            } else if (line.find("/active:no") != std::string::npos ||
+                       line.find("/active: no") != std::string::npos) {
+                /* net user <name> /active:no - disable account (T1531) */
+                AddSignal("account_disable", "net_user_active", 60);
             } else {
                 /* net user <name> <new-password> - password reset */
                 AddSignal("password_change", "net_user_password", 40);
@@ -117,6 +133,16 @@ void AccountOpDetector::Enrich(Event& event) {
             : std::string();
     AccountOpSignal signal = ClassifyAccountOperation(image, commandLine);
     if (!signal.suspicious) return;
+    /* Band gate on the FINAL aggregated score (equivalent early exit of
+     * `if (Verdict(final).empty()) return;` - signal.verdict was computed
+     * from the fully accumulated score inside ClassifyAccountOperation):
+     * sub-55 signals (account_policy_change 35, password_change 40,
+     * account_enable 50) stamp NOTHING - no score/signals/commands/
+     * verdict - because no rule consumes the 50-54 dead band, so a
+     * stamped sub-55 score would be a dead letter. This is not a
+     * per-signal gate: any accumulated combination reaching 55+ stamps
+     * and scores as usual. */
+    if (signal.verdict.empty()) return;
 
     event.fields[field::kAccountOpScore] = std::to_string(signal.score);
     event.fields[field::kAccountOpSignals] = signal.signals;

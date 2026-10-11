@@ -227,11 +227,17 @@ void BehaviorEnricher::EnrichProcessStart(Event& event, uint64_t now100ns) {
         EvictOldest(m_parentChild, m_stateCapacity);
     }
 
-    if (score > 0) {
-        event.fields[field::kChainScore] =
-            std::to_string(std::min(100, score));
-        event.fields[field::kChainReasons] = Join(reasons, ",");
-    }
+    /* House scoring contract: >=55 is the SUSPICIOUS bar, so a sub-55 chain is
+     * not a detection and must not be published. Reachable totals are
+     * {10,15,25,35,40,50,60,75,90,100}; only the last four clear the bar. A
+     * lone rare_parent_child+first_seen pair (35) or a bare user-writable-dir
+     * hit (15) is telemetry noise, not an alert. Publishing them would create a
+     * chain_score no rule reads (EDR-081 needs >=60, EDR-135 needs >=55). */
+    if (score < 55) return;
+
+    event.fields[field::kChainScore] =
+        std::to_string(std::min(100, score));
+    event.fields[field::kChainReasons] = Join(reasons, ",");
 }
 
 void BehaviorEnricher::EnrichLsassRead(Event& event, uint64_t now100ns) {

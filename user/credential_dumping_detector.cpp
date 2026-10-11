@@ -56,8 +56,11 @@ bool ContainsI(const std::string& haystack, const char* needle) {
 }
 
 std::string Verdict(uint32_t score) {
+    /* House scoring contract: >=55 SUSPICIOUS, >=75 MALICIOUS. A SUSPICIOUS
+     * floor of 50 would let the 50-54 band publish a score that the house-strict
+     * rule bands (`^(?:5[5-9]|[6-9][0-9]|100)$`) deliberately exclude. */
     if (score >= 75) return "MALICIOUS";
-    if (score >= 50) return "SUSPICIOUS";
+    if (score >= 55) return "SUSPICIOUS";
     return "";
 }
 
@@ -222,6 +225,10 @@ void CredentialDumpingDetector::WriteState(Event& event,
                                            const ProcState& state,
                                            const std::string& detail) {
     const uint32_t score = ComputeScore(state);
+    /* House scoring contract: below 55 there is no verdict, so a lone weak
+     * signal (e.g. a named pipe alone at 25, or pipe+image_load at 45) must
+     * not publish a score field that no rule can consume. */
+    if (Verdict(score).empty()) return;
     event.fields[field::kCredentialDumpScore] = std::to_string(score);
     event.fields[field::kCredentialDumpSignals] = SignalList(state);
     event.fields[field::kCredentialDumpTechniques] = TechniqueList(state);

@@ -1,13 +1,17 @@
 #include "rule_engine.h"
 
 #include <windows.h>
+#include <bcrypt.h>
 
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <limits>
+#include <unordered_set>
 #include <sstream>
 #include <stdexcept>
+#include <vector>
 
 #include "json_lite.h"
 
@@ -27,6 +31,71 @@ static std::regex CompileRuleRegex(const std::string& pattern,
         throw std::runtime_error("rule " + ruleId + ": bad regex '" +
                                  pattern + "': " + e.what());
     }
+}
+
+static std::string HexEncode(const unsigned char* bytes, size_t length) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string result;
+    result.reserve(length * 2);
+    for (size_t i = 0; i < length; ++i) {
+        result.push_back(kHex[(bytes[i] >> 4) & 0x0f]);
+        result.push_back(kHex[bytes[i] & 0x0f]);
+    }
+    return result;
+}
+
+bool RuleEngine::FingerprintRulesFile(const std::string& path,
+                                      std::string* fingerprint) {
+    if (fingerprint == nullptr) return false;
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+
+    BCRYPT_ALG_HANDLE algorithm = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    std::vector<unsigned char> hashObject;
+    std::array<unsigned char, 32> digest{};
+    DWORD objectBytes = 0;
+    DWORD hashBytes = 0;
+    DWORD received = 0;
+    NTSTATUS status = BCryptOpenAlgorithmProvider(
+        &algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0);
+    if (status >= 0) {
+        status = BCryptGetProperty(algorithm, BCRYPT_OBJECT_LENGTH,
+                                   reinterpret_cast<PUCHAR>(&objectBytes),
+                                   sizeof(objectBytes), &received, 0);
+    }
+    if (status >= 0) {
+        status = BCryptGetProperty(algorithm, BCRYPT_HASH_LENGTH,
+                                   reinterpret_cast<PUCHAR>(&hashBytes),
+                                   sizeof(hashBytes), &received, 0);
+    }
+    if (status >= 0 && hashBytes != digest.size()) status = STATUS_INVALID_PARAMETER;
+    if (status >= 0 && objectBytes != 0) hashObject.resize(objectBytes);
+    if (status >= 0) {
+        status = BCryptCreateHash(algorithm, &hash, hashObject.data(),
+                                  static_cast<ULONG>(hashObject.size()),
+                                  nullptr, 0, 0);
+    }
+    std::array<char, 64 * 1024> buffer{};
+    while (status >= 0 && in) {
+        in.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+        const std::streamsize read = in.gcount();
+        if (read > 0) {
+            status = BCryptHashData(hash,
+                                    reinterpret_cast<PUCHAR>(buffer.data()),
+                                    static_cast<ULONG>(read), 0);
+        }
+    }
+    if (in.bad()) status = static_cast<NTSTATUS>(-1);
+    if (status >= 0) {
+        status = BCryptFinishHash(hash, digest.data(),
+                                  static_cast<ULONG>(digest.size()), 0);
+    }
+    if (hash != nullptr) BCryptDestroyHash(hash);
+    if (algorithm != nullptr) BCryptCloseAlgorithmProvider(algorithm, 0);
+    if (status < 0) return false;
+    *fingerprint = HexEncode(digest.data(), digest.size());
+    return true;
 }
 
 bool RuleEngine::EvalPredicate(const FieldPredicate& pred, const Event& ev) {
@@ -57,12 +126,16 @@ void RuleEngine::LoadFromFile(const std::string& path) {
     std::vector<Rule> loaded = ParseRulesFile(path);
     uint64_t writeTime100ns = 0, size = 0;
     const bool haveStat = StatRulesFile(path, &writeTime100ns, &size);
+    std::string fingerprint;
+    const bool haveFingerprint = FingerprintRulesFile(path, &fingerprint);
     std::unique_lock<std::shared_mutex> lock(m_mutex);
     m_rules = std::move(loaded);
     m_rulesPath = path;
     m_haveSeenStat = haveStat;
     m_seenWriteTime100ns = writeTime100ns;
     m_seenSize = size;
+    m_haveSeenFingerprint = haveFingerprint;
+    m_seenFingerprint = haveFingerprint ? std::move(fingerprint) : std::string();
     m_reloadCount = 0;
 }
 
@@ -88,6 +161,7 @@ std::vector<RuleEngine::Rule> RuleEngine::ParseRulesFile(
     }
 
     std::vector<Rule> loaded;
+    std::unordered_set<std::string> seenIds;
     for (const jsonlite::Value& rv : rules->array) {
         if (rv.type != jsonlite::Type::Object) {
             throw std::runtime_error("rule entry is not an object");
@@ -98,6 +172,9 @@ std::vector<RuleEngine::Rule> RuleEngine::ParseRulesFile(
         rule.action = rv.find("action") ? rv.find("action")->asString("log") : "log";
         if (rule.id.empty()) {
             throw std::runtime_error("rule without id");
+        }
+        if (!seenIds.insert(rule.id).second) {
+            throw std::runtime_error("duplicate rule id: " + rule.id);
         }
         if (rule.action == "block") {
             throw std::runtime_error("rule " + rule.id +
@@ -228,8 +305,8 @@ bool RuleEngine::StatRulesFile(const std::string& path,
                                 nullptr, OPEN_EXISTING,
                                 FILE_ATTRIBUTE_NORMAL, nullptr);
     if (handle == INVALID_HANDLE_VALUE) return false;
-    FILETIME writeTime;
-    LARGE_INTEGER fileSize;
+    FILETIME writeTime{};
+    LARGE_INTEGER fileSize{};
     BOOL ok = GetFileTime(handle, nullptr, nullptr, &writeTime);
     ok = ok && GetFileSizeEx(handle, &fileSize) != FALSE;
     CloseHandle(handle);
@@ -250,11 +327,14 @@ bool RuleEngine::MaybeReload() {
 
     uint64_t writeTime100ns = 0, size = 0;
     if (!StatRulesFile(path, &writeTime100ns, &size)) return false;
+    std::string fingerprint;
+    if (!FingerprintRulesFile(path, &fingerprint)) return false;
     {
         std::shared_lock<std::shared_mutex> lock(m_mutex);
         /* Unchanged since the last processed stat (loaded or failed). */
         if (m_haveSeenStat && m_seenWriteTime100ns == writeTime100ns &&
-            m_seenSize == size)
+            m_seenSize == size && m_haveSeenFingerprint &&
+            m_seenFingerprint == fingerprint)
             return false;
     }
     try {
@@ -265,6 +345,8 @@ bool RuleEngine::MaybeReload() {
             m_haveSeenStat = true;
             m_seenWriteTime100ns = writeTime100ns;
             m_seenSize = size;
+            m_haveSeenFingerprint = true;
+            m_seenFingerprint = std::move(fingerprint);
             ++m_reloadCount;
             std::fprintf(stderr, "[edr-rules] hot reload: %zu rules from %s\n",
                          m_rules.size(), path.c_str());
@@ -278,6 +360,8 @@ bool RuleEngine::MaybeReload() {
         m_haveSeenStat = true;
         m_seenWriteTime100ns = writeTime100ns;
         m_seenSize = size;
+        m_haveSeenFingerprint = true;
+        m_seenFingerprint = std::move(fingerprint);
         std::fprintf(stderr,
                      "[edr-rules] hot reload failed, keeping previous "
                      "rules: %s\n",

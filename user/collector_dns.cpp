@@ -13,6 +13,8 @@
 #include <vector>
 
 #include "collector.h"
+#include "etw_health.h"
+#include "dns_etw_parser.h"
 #include "config.h"
 #include "edr_event.h"
 #include "event_bus.h"
@@ -33,12 +35,13 @@ static const GUID kDnsProvider = {
 /* DNS Event IDs from Microsoft-Windows-DNS-Client */
 enum DnsEventId {
     DNS_EVENT_QUERY = 3008,    /* DNS query completed */
-    DNS_EVENT_RESPONSE = 3009, /* DNS network query initiated */
+    DNS_EVENT_STARTED = 3009, /* DNS network query initiated */
 };
 
 class DnsEtwCollector : public ICollector {
 public:
-    DnsEtwCollector() = default;
+    DnsEtwCollector()
+        : m_sessionName(L"EDR-DnsTrace-" + std::to_wstring(GetCurrentProcessId())) {}
     ~DnsEtwCollector() override { Stop(); }
 
     bool Start(EventBus* bus) override {
@@ -71,6 +74,10 @@ public:
         if (m_thread.joinable()) m_thread.join();
     }
 
+    CollectorHealthSnapshot GetHealthSnapshot() const override {
+        return SampleEtwSessionHealth(m_sessionName, m_workerActive.load());
+    }
+
 private:
     void StopEtwSession() {
         if (!m_sessionHandle) return;
@@ -95,8 +102,6 @@ private:
     }
 
     bool StartEtwSession() {
-        m_sessionName = L"EDR-DnsTrace-" + std::to_wstring(GetCurrentProcessId());
-
         ULONG bufSize = static_cast<ULONG>(sizeof(EVENT_TRACE_PROPERTIES) +
             (m_sessionName.size() + 1) * sizeof(wchar_t));
         std::vector<uint8_t> buf(bufSize);
@@ -148,210 +153,43 @@ private:
     }
 
     void Run() {
+        m_workerActive.store(true);
         ProcessTrace(&m_traceHandle, 1, nullptr, nullptr);
+        m_workerActive.store(false);
     }
 
     void OnEventRecord(EVENT_RECORD* rec) {
         if (rec->EventHeader.ProviderId != kDnsProvider) return;
 
-        USHORT eventId = rec->EventHeader.EventDescriptor.Id;
-        if (eventId == DNS_EVENT_QUERY) {
-            OnDnsQuery(rec);
-        } else if (eventId == DNS_EVENT_RESPONSE) {
-            OnDnsResponse(rec);
-        }
+        const auto& header = rec->EventHeader;
+        Event event;
+        const DnsPropertyReader read = [this, rec](const wchar_t* name,
+                                                   std::vector<uint8_t>& bytes) {
+            return GetPropertyData(rec, name, bytes);
+        };
+        if (!ParseDnsEtwEvent(header.EventDescriptor.Id,
+                header.EventDescriptor.Version, header.ProcessId,
+                static_cast<uint64_t>(header.TimeStamp.QuadPart), read, event)) return;
+        const std::string image = ResolveProcessImagePath(event.pid);
+        if (!image.empty()) event.fields[field::kImage] = image;
+        m_bus->Push(event);
     }
 
-    /* Calculate Shannon entropy of a string (lowercase) */
-    double CalculateEntropy(const std::string& s) {
-        if (s.empty()) return 0.0;
-        std::map<char, int> freq;
-        for (char c : s) freq[c]++;
-        double entropy = 0.0;
-        double len = static_cast<double>(s.size());
-        for (const auto& kv : freq) {
-            double p = static_cast<double>(kv.second) / len;
-            entropy -= p * std::log2(p);
-        }
-        return entropy;
-    }
-
-    /* Count subdomains (labels separated by '.') */
-    int CountSubdomains(const std::string& name) {
-        if (name.empty()) return 0;
-        int count = 1;
-        for (char c : name) if (c == '.') count++;
-        return count;
-    }
-
-    /* Find max label length in domain name */
-    int MaxLabelLength(const std::string& name) {
-        int maxLen = 0, curLen = 0;
-        for (char c : name) {
-            if (c == '.') {
-                maxLen = std::max(maxLen, curLen);
-                curLen = 0;
-            } else {
-                curLen++;
-            }
-        }
-        return std::max(maxLen, curLen);
-    }
-
-    /* Extract property from TDH event. TdhGetPropertySize returns the byte
-     * size of the decoded value; TdhGetProperty then fills the buffer with
-     * the raw value (a nul-terminated wchar string for UnicodeString
-     * properties, a little-endian integer for numeric ones). */
-    bool GetPropertyData(EVENT_RECORD* rec, const wchar_t* name,
-                         std::vector<uint8_t>& data) {
-        PROPERTY_DATA_DESCRIPTOR desc = {};
-        desc.PropertyName = reinterpret_cast<ULONGLONG>(name);
-        desc.ArrayIndex = 0;
+    DnsPropertyStatus GetPropertyData(EVENT_RECORD* record, const wchar_t* name,
+                                      std::vector<uint8_t>& bytes) {
+        PROPERTY_DATA_DESCRIPTOR descriptor = {};
+        descriptor.PropertyName = reinterpret_cast<ULONGLONG>(name);
+        descriptor.ArrayIndex = 0;
         ULONG size = 0;
-        ULONG status =
-            TdhGetPropertySize(rec, 0, nullptr, 1, &desc, &size);
-        if (status != ERROR_SUCCESS || size == 0) return false;
-        data.resize(size);
-        status = TdhGetProperty(rec, 0, nullptr, 1, &desc, size, data.data());
-        return status == ERROR_SUCCESS;
-    }
-
-    std::string GetPropertyString(EVENT_RECORD* rec, const wchar_t* name) {
-        std::vector<uint8_t> data;
-        if (!GetPropertyData(rec, name, data)) return "";
-        if (data.size() < sizeof(wchar_t)) return "";
-        const wchar_t* wstr = reinterpret_cast<const wchar_t*>(data.data());
-        return WideToUtf8(wstr, wcsnlen(wstr, data.size() / sizeof(wchar_t)));
-    }
-
-    bool TryGetPropertyUInt32(EVENT_RECORD* rec, const wchar_t* name,
-                              uint32_t& out) {
-        std::vector<uint8_t> data;
-        if (!GetPropertyData(rec, name, data)) return false;
-        if (data.size() < sizeof(uint32_t)) return false;
-        std::memcpy(&out, data.data(), sizeof(out));
-        return true;
-    }
-
-    void OnDnsQuery(EVENT_RECORD* rec) {
-        Event ev;
-        ev.type = EDR_EVT_DNS_QUERY;
-        ev.ts100ns = rec->EventHeader.TimeStamp.QuadPart;
-        ev.pid = rec->EventHeader.ProcessId;
-        ev.source = "dns_etw";
-
-        /* Query name */
-        std::string queryName = GetPropertyString(rec, L"QueryName");
-        if (!queryName.empty()) {
-            ev.fields[field::kDnsQueryName] = queryName;
-
-            /* Enrichment: entropy, subdomain count, max label length */
-            std::string lower = queryName;
-            std::transform(lower.begin(), lower.end(), lower.begin(),
-                [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            double entropy = CalculateEntropy(lower);
-            int subdomains = CountSubdomains(lower);
-            int maxLabel = MaxLabelLength(lower);
-
-            ev.fields[field::kDnsEntropy] = std::to_string(entropy);
-            ev.fields[field::kDnsSubdomainCount] = std::to_string(subdomains);
-            ev.fields[field::kDnsMaxLabelLength] = std::to_string(maxLabel);
-        }
-
-        /* Query type */
-        uint32_t queryType = 0;
-        if (TryGetPropertyUInt32(rec, L"QueryType", queryType) &&
-            queryType != 0) {
-            ev.fields[field::kDnsQueryType] = DnsTypeToString(queryType);
-        }
-
-        /* Query status */
-        uint32_t queryStatus = 0;
-        if (TryGetPropertyUInt32(rec, L"QueryStatus", queryStatus))
-            ev.fields[field::kDnsQueryStatus] = std::to_string(queryStatus);
-
-        std::string queryResults = GetPropertyString(rec, L"QueryResults");
-        if (!queryResults.empty())
-            ev.fields[field::kDnsAnswers] = queryResults;
-
-        /* Process info */
-        std::string image = GetProcessImageName(ev.pid);
-        if (!image.empty()) ev.fields[field::kImage] = image;
-
-        ev.fields[field::kType] = "DNS_QUERY";
-        m_bus->Push(ev);
-    }
-
-    void OnDnsResponse(EVENT_RECORD* rec) {
-        Event ev;
-        ev.type = EDR_EVT_DNS_QUERY;
-        ev.ts100ns = rec->EventHeader.TimeStamp.QuadPart;
-        ev.pid = rec->EventHeader.ProcessId;
-        ev.source = "dns_etw";
-
-        std::string queryName = GetPropertyString(rec, L"QueryName");
-        if (!queryName.empty()) {
-            ev.fields[field::kDnsQueryName] = queryName;
-        }
-
-        std::string serverIp = GetPropertyString(rec, L"DNSServerAddress");
-        if (!serverIp.empty())
-            ev.fields[field::kDnsServerIp] = serverIp;
-
-        std::string localAddress = GetPropertyString(rec, L"LocalAddress");
-        if (!localAddress.empty())
-            ev.fields[field::kSrcIp] = localAddress;
-
-        uint32_t clientPid = 0;
-        if (TryGetPropertyUInt32(rec, L"ClientPID", clientPid) &&
-            clientPid != 0)
-            ev.fields[field::kSourcePid] = std::to_string(clientPid);
-
-        std::string image = GetProcessImageName(ev.pid);
-        if (!image.empty()) ev.fields[field::kImage] = image;
-
-        ev.fields[field::kType] = "DNS_RESPONSE";
-        m_bus->Push(ev);
-    }
-
-    static std::string DnsTypeToString(uint32_t type) {
-        switch (type) {
-        case 1: return "A";
-        case 2: return "NS";
-        case 5: return "CNAME";
-        case 6: return "SOA";
-        case 12: return "PTR";
-        case 15: return "MX";
-        case 16: return "TXT";
-        case 28: return "AAAA";
-        case 33: return "SRV";
-        case 255: return "ANY";
-        default: return std::to_string(type);
-        }
-    }
-
-    std::string WideToUtf8(const wchar_t* wide, size_t len = (size_t)-1) {
-        if (!wide) return "";
-        if (len == (size_t)-1) len = wcslen(wide);
-        int needed = WideCharToMultiByte(CP_UTF8, 0, wide, (int)len, nullptr, 0, nullptr, nullptr);
-        if (needed <= 0) return "";
-        std::string result(needed, '\0');
-        WideCharToMultiByte(CP_UTF8, 0, wide, (int)len, &result[0], needed, nullptr, nullptr);
-        return result;
-    }
-
-    std::string GetProcessImageName(uint32_t pid) {
-        std::string image;
-        HANDLE hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-        if (hProcess) {
-            char buffer[MAX_PATH * 2];
-            DWORD size = sizeof(buffer);
-            if (QueryFullProcessImageNameA(hProcess, 0, buffer, &size)) {
-                image = buffer;
-            }
-            CloseHandle(hProcess);
-        }
-        return image;
+        const ULONG status = TdhGetPropertySize(record, 0, nullptr, 1,
+                                                &descriptor, &size);
+        if (status == ERROR_NOT_FOUND) return DnsPropertyStatus::Missing;
+        if (status != ERROR_SUCCESS || size == 0 || size > kDnsMaxPropertyBytes)
+            return DnsPropertyStatus::Invalid;
+        bytes.resize(size);
+        return TdhGetProperty(record, 0, nullptr, 1, &descriptor, size,
+                              bytes.data()) == ERROR_SUCCESS
+            ? DnsPropertyStatus::Present : DnsPropertyStatus::Invalid;
     }
 
     EventBus* m_bus = nullptr;
@@ -360,6 +198,7 @@ private:
     std::wstring m_sessionName;
     std::thread m_thread;
     std::atomic<bool> m_stop{false};
+    std::atomic<bool> m_workerActive{false};
 };
 
 ICollector* CreateDnsEtwCollector() {

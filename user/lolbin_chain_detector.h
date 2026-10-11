@@ -1,8 +1,9 @@
 /*
  * lolbin_chain_detector.h - Multi-LOLBin parent chain detector.
  *
- * Correlates repeated process starts by the same parent process (pid + parent
- * image basename) and counts distinct suspicious children launched within a
+ * Correlates starts by a strong parent process instance (PID+creation time or
+ * endpoint/producer-scoped opaque identity). Missing/weak parent identities
+ * are not accumulated. Counts distinct suspicious children launched within a
  * rolling window. When the chain reaches minDistinctChildren, the current
  * event is stamped with lolbin_chain_score / lolbin_chain_count /
  * lolbin_chain_children / lolbin_chain_window_seconds / lolbin_chain_verdict.

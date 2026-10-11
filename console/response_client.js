@@ -7,6 +7,9 @@ const {
     DELETE_FILE_NATIVE_STATUSES,
     ISOLATE_NATIVE_STATUSES,
     QUARANTINE_NATIVE_STATUSES,
+    RESTORE_QUARANTINE_NATIVE_STATUSES,
+    RESUME_NATIVE_STATUSES,
+    SUSPEND_NATIVE_STATUSES,
     TERMINATE_NATIVE_STATUSES,
     UNISOLATE_NATIVE_STATUSES,
 } = require('./response_statuses');
@@ -110,11 +113,21 @@ class ResponseClient {
         if (!result || result.ok !== true || result.requestId !== requestId ||
             result.status !== 'ready' || !['dry_run', 'real'].includes(result.effective_mode))
             throw new Error('native response readiness was invalid');
+        if (result.audit !== undefined) {
+            const audit = result.audit;
+            if (!audit || typeof audit !== 'object' || Array.isArray(audit) ||
+                typeof audit.available !== 'boolean' ||
+                typeof audit.pending !== 'boolean' ||
+                typeof audit.writable !== 'boolean' ||
+                audit.writable !== (audit.available && !audit.pending))
+                throw new Error('native response audit state was invalid');
+        }
         if (result.capabilities !== undefined) {
             const capabilities = result.capabilities;
             if (!capabilities || typeof capabilities !== 'object' || Array.isArray(capabilities))
                 throw new Error('native response capabilities were invalid');
-            for (const name of ['terminate', 'quarantine', 'delete_file']) {
+            for (const name of ['terminate', 'quarantine', 'quarantine_restore',
+                'delete_file', 'suspend', 'resume']) {
                 if (capabilities[name] !== undefined &&
                     !['dry_run', 'real'].includes(capabilities[name]))
                     throw new Error('native response capabilities were invalid');
@@ -163,9 +176,55 @@ class ResponseClient {
             !Number.isInteger(result.win32_error) || result.win32_error < 0 ||
             result.win32_error > 0xffffffff ||
             (result.sha256 !== undefined && !/^[a-f0-9]{64}$/i.test(result.sha256)) ||
+            (result.sidecar_sha256 !== undefined &&
+                !/^[a-f0-9]{64}$/i.test(result.sidecar_sha256)) ||
             (result.quarantine_path !== undefined && typeof result.quarantine_path !== 'string'))
             throw new Error('native quarantine result was invalid');
         return result;
+    }
+
+    async restoreQuarantine({ reason, sourceRequestId }) {
+        if (typeof sourceRequestId !== 'string' ||
+            !/^[A-Za-z0-9-]{16,64}$/.test(sourceRequestId) ||
+            !sourceRequestId.includes('-'))
+            throw new Error('native quarantine restore source request ID was invalid');
+        const requestId = crypto.randomUUID();
+        const result = await this.request({
+            version: 1, requestId, timestamp: nowFiletime(),
+            action: 'restore_quarantine', reason, sourceRequestId,
+        });
+        try {
+            if (!result || result.requestId !== requestId ||
+                result.source_request_id !== sourceRequestId ||
+                typeof result.ok !== 'boolean' ||
+                !['dry_run', 'real'].includes(result.effective_mode) ||
+                !RESTORE_QUARANTINE_NATIVE_STATUSES.includes(result.status) ||
+                typeof result.restored !== 'boolean' ||
+                typeof result.partial_restore !== 'boolean' ||
+                typeof result.audit_written !== 'boolean' ||
+                !Number.isInteger(result.win32_error) || result.win32_error < 0 ||
+                result.win32_error > 0xffffffff ||
+                (result.original_path !== undefined &&
+                    typeof result.original_path !== 'string') ||
+                (result.quarantine_path !== undefined &&
+                    typeof result.quarantine_path !== 'string') ||
+                (result.sha256 !== undefined &&
+                    !/^[a-f0-9]{64}$/i.test(result.sha256)) ||
+                (result.sidecar_sha256 !== undefined &&
+                    !/^[a-f0-9]{64}$/i.test(result.sidecar_sha256)))
+                throw new Error('native quarantine restore result was invalid');
+            if ((result.status === 'restored') !== result.restored ||
+                (result.status === 'restored' && result.partial_restore) ||
+                (result.ok && (!result.audit_written ||
+                    !['restored', 'accepted'].includes(result.status))))
+                throw new Error('native quarantine restore result was inconsistent');
+            return result;
+        } catch (error) {
+            /* A complete authenticated reply means the native request was
+             * dispatched even when its payload violates the response schema. */
+            error.dispatched = true;
+            throw error;
+        }
     }
 
     async deleteFile({ reason, target }) {
@@ -225,6 +284,55 @@ class ResponseClient {
         }
         return result;
     }
+
+    async suspend({ reason, target }) {
+        const requestId = crypto.randomUUID();
+        const result = await this.request({
+            version: 1, requestId, timestamp: nowFiletime(), action: 'suspend',
+            reason, target: { pid: target.pid, createTime100ns: target.createTime100ns },
+        });
+        if (!result || result.requestId !== requestId ||
+            typeof result.ok !== 'boolean' ||
+            !SUSPEND_NATIVE_STATUSES.includes(result.status) ||
+            !['dry_run', 'real'].includes(result.effective_mode) ||
+            !Number.isInteger(result.win32_error) || result.win32_error < 0 ||
+            result.win32_error > 0xffffffff)
+            throw new Error('native suspend result was invalid');
+        return result;
+    }
+
+    async resume({ reason, target }) {
+        const requestId = crypto.randomUUID();
+        const result = await this.request({
+            version: 1, requestId, timestamp: nowFiletime(), action: 'resume',
+            reason, target: { pid: target.pid, createTime100ns: target.createTime100ns },
+        });
+        if (!result || result.requestId !== requestId ||
+            typeof result.ok !== 'boolean' ||
+            !RESUME_NATIVE_STATUSES.includes(result.status) ||
+            !['dry_run', 'real'].includes(result.effective_mode) ||
+            !Number.isInteger(result.win32_error) || result.win32_error < 0 ||
+            result.win32_error > 0xffffffff)
+            throw new Error('native resume result was invalid');
+        return result;
+    }
 }
 
-module.exports = { MAX_PAYLOAD, ResponseClient, frame, nowFiletime, parseFrame, readCommandKey };
+function assertResponseAuditWritable(readiness) {
+    if (readiness?.audit?.writable === true) return;
+    const error = new Error('native response audit is unavailable or not writable');
+    error.code = 'EDR_RESPONSE_AUDIT_UNAVAILABLE';
+    error.status = 'audit_failed';
+    error.httpStatus = 503;
+    throw error;
+}
+
+module.exports = {
+    MAX_PAYLOAD,
+    ResponseClient,
+    assertResponseAuditWritable,
+    frame,
+    nowFiletime,
+    parseFrame,
+    readCommandKey,
+};

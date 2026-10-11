@@ -13,6 +13,7 @@
 #include "collector.h"
 #include "config.h"
 #include "edr_event.h"
+#include "event_log_bookmark.h"
 #include "file_reputation.h"
 #include "sysmon_parser.h"
 
@@ -25,14 +26,18 @@ public:
                      uint32_t queueCapacity,
                      uint32_t workers, uint32_t maxXmlBytes,
                      bool reputationEnable, uint64_t reputationMaxBytes,
-                     bool reputationCacheOnlyTrust)
+                     bool reputationCacheOnlyTrust,
+                     EventLogReplayOptions replay)
         : m_enableImageLoad(enableImageLoad),
           m_enableProcessAccess(enableProcessAccess),
           m_enableRemoteThread(enableRemoteThread),
           m_enableNamedPipe(enableNamedPipe),
           m_queueCapacity(queueCapacity),
           m_workerCount(workers),
-          m_maxXmlBytes(maxXmlBytes) {
+          m_maxXmlBytes(maxXmlBytes),
+          m_replay(CreateEventLogBookmarkStore(replay, L"sysmon",
+              L"Microsoft-Windows-Sysmon/Operational",
+              static_cast<size_t>(queueCapacity) + workers)) {
         m_reputation.enabled = reputationEnable;
         m_reputation.maxFileBytes = reputationMaxBytes;
         (void)reputationCacheOnlyTrust;
@@ -44,6 +49,8 @@ public:
     bool Start(EventBus* bus) override {
         if (m_subscription != nullptr) return true;
         if (bus == nullptr) return false;
+        DWORD subscriptionFlags = EvtSubscribeToFutureEvents;
+        EVT_HANDLE bookmark = nullptr;
         m_bus.store(bus);
         m_stop.store(false);
         for (uint32_t i = 0; i < m_workerCount; ++i) {
@@ -59,6 +66,14 @@ public:
             return false;
         }
 
+        if (m_replay && !PrepareReplay(subscriptionFlags, bookmark)) {
+            StopWorkers();
+            CloseHandle(m_signalEvent);
+            m_signalEvent = nullptr;
+            m_bus.store(nullptr);
+            return false;
+        }
+
         std::wstring query =
             L"*[System[(EventID=1 or EventID=2 or EventID=3 or EventID=5 or EventID=6";
         if (m_enableImageLoad) query += L" or EventID=7";
@@ -68,11 +83,15 @@ public:
         query += L" or EventID=11 or EventID=12 or EventID=13 or "
                  L"EventID=14 or EventID=22)]]";
         m_subscription = EvtSubscribe(nullptr, m_signalEvent,
-            L"Microsoft-Windows-Sysmon/Operational", query.c_str(), nullptr, nullptr,
-            nullptr, EvtSubscribeToFutureEvents);
+            L"Microsoft-Windows-Sysmon/Operational", query.c_str(), bookmark, nullptr,
+            nullptr, subscriptionFlags);
+        const DWORD subscribeError = m_subscription == nullptr
+            ? GetLastError() : ERROR_SUCCESS;
+        if (bookmark != nullptr) EvtClose(bookmark);
         if (m_subscription == nullptr) {
+            if (m_replay) m_replay->MarkSubscriptionError(subscribeError);
             std::fprintf(stderr, "[edr-sysmon] subscription unavailable: %lu\n",
-                         GetLastError());
+                         subscribeError);
             StopWorkers();
             CloseHandle(m_signalEvent);
             m_signalEvent = nullptr;
@@ -109,7 +128,7 @@ public:
         if (subscription != nullptr) {
             std::fprintf(stderr,
                 "[edr-sysmon] rendered=%llu queued=%llu queue_dropped=%llu "
-                "render_errors=%llu parse_errors=%llu pushed=%llu bus_dropped=%llu "
+                "render_errors=%llu parse_errors=%llu pushed=%llu bus_overflow_observed=%llu "
                 "subscription_errors=%llu\n",
                 static_cast<unsigned long long>(m_rendered.load()),
                 static_cast<unsigned long long>(m_queued.load()),
@@ -117,20 +136,51 @@ public:
                 static_cast<unsigned long long>(m_renderErrors.load()),
                 static_cast<unsigned long long>(m_parseErrors.load()),
                 static_cast<unsigned long long>(m_pushed.load()),
-                static_cast<unsigned long long>(m_busDropped.load()),
+                static_cast<unsigned long long>(m_busOverflowObserved.load()),
                 static_cast<unsigned long long>(m_subscriptionErrors.load()));
         }
     }
 
+    CollectorHealthSnapshot GetHealthSnapshot() const override {
+        CollectorHealthSnapshot sample;
+        sample.supported = true;
+        sample.running = m_pullActive.load() && !m_stop.load();
+        {
+            std::lock_guard<std::mutex> lock(m_queueMutex);
+            sample.queuePending = m_queue.size();
+        }
+        sample.queueDropped = m_queueDropped.load();
+        sample.renderErrors = m_renderErrors.load();
+        sample.parseErrors = m_parseErrors.load();
+        sample.busDropped = m_busOverflowObserved.load();
+        sample.sourceErrors = m_subscriptionErrors.load();
+        sample.eventsPushed = m_pushed.load();
+        sample.lastSuccess100ns = m_lastSuccess100ns.load();
+        const auto replay = m_replay ? m_replay->GetStatus()
+                                     : EventLogBookmarkStore::Status{};
+        sample.replayState = m_replay
+            ? EventLogBookmarkStore::StateName(replay.state) : "disabled";
+        return sample;
+    }
+
 private:
     void PullLoop() {
+        m_pullActive.store(true);
+        struct ActivityGuard {
+            std::atomic<bool>& active;
+            ~ActivityGuard() { active.store(false); }
+        } activity{m_pullActive};
         constexpr DWORD kBatchSize = 16;
         EVT_HANDLE events[kBatchSize] = {};
         while (!m_stop.load()) {
             DWORD wait = WaitForSingleObject(m_signalEvent, 1000);
             if (m_stop.load()) break;
             if (wait != WAIT_OBJECT_0) {
-                if (wait == WAIT_FAILED) m_subscriptionErrors.fetch_add(1);
+                if (wait == WAIT_FAILED) {
+                    const DWORD error = GetLastError();
+                    m_subscriptionErrors.fetch_add(1);
+                    if (m_replay) m_replay->MarkSubscriptionError(error);
+                }
                 continue;
             }
             ResetEvent(m_signalEvent);
@@ -140,9 +190,10 @@ private:
                 if (subscription == nullptr ||
                     !EvtNext(subscription, kBatchSize, events, 0, 0, &returned)) {
                     DWORD error = GetLastError();
-                    if (error != ERROR_NO_MORE_ITEMS && error != ERROR_TIMEOUT &&
-                        !m_stop.load()) {
+                if (error != ERROR_NO_MORE_ITEMS && error != ERROR_TIMEOUT &&
+                    !m_stop.load()) {
                         m_subscriptionErrors.fetch_add(1);
+                    if (m_replay) m_replay->MarkSubscriptionError(error);
                         std::fprintf(stderr, "[edr-sysmon] EvtNext failed: %lu\n", error);
                     }
                     break;
@@ -157,20 +208,33 @@ private:
     }
 
     void RenderAndEnqueue(EVT_HANDLE handle) {
+        EventLogBookmarkStore::Token replayToken = 0;
+        if (m_replay) {
+            std::string error;
+            if (!m_replay->Capture(handle, replayToken, &error)) {
+                m_subscriptionErrors.fetch_add(1);
+                std::fprintf(stderr, "[edr-sysmon] bookmark capture failed: %s\n",
+                             error.c_str());
+                return;
+            }
+        }
         DWORD needed = 0, properties = 0;
         if (!EvtRender(nullptr, handle, EvtRenderEventXml, 0, nullptr,
                        &needed, &properties) && GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
             m_renderErrors.fetch_add(1);
+            if (m_replay) (void)m_replay->Complete(replayToken, false);
             return;
         }
         if (needed < sizeof(wchar_t) || needed > m_maxXmlBytes) {
             m_renderErrors.fetch_add(1);
+            if (m_replay) (void)m_replay->Complete(replayToken, false);
             return;
         }
         std::vector<wchar_t> buffer((needed + sizeof(wchar_t) - 1) / sizeof(wchar_t));
         if (!EvtRender(nullptr, handle, EvtRenderEventXml, needed, buffer.data(),
                        &needed, &properties)) {
             m_renderErrors.fetch_add(1);
+            if (m_replay) (void)m_replay->Complete(replayToken, false);
             return;
         }
         m_rendered.fetch_add(1);
@@ -179,9 +243,10 @@ private:
         std::unique_lock<std::mutex> lock(m_queueMutex, std::try_to_lock);
         if (!lock.owns_lock() || m_queue.size() >= m_queueCapacity || m_stop.load()) {
             m_queueDropped.fetch_add(1);
+            if (m_replay) (void)m_replay->Complete(replayToken, false);
             return;
         }
-        m_queue.push_back(std::move(xml));
+        m_queue.push_back(WorkItem{std::move(xml), replayToken});
         m_queued.fetch_add(1);
         lock.unlock();
         m_queueCv.notify_one();
@@ -189,7 +254,7 @@ private:
 
     void WorkerLoop() {
         for (;;) {
-            std::wstring xml;
+            WorkItem item;
             {
                 std::unique_lock<std::mutex> lock(m_queueMutex);
                 m_queueCv.wait(lock, [&] { return m_stop.load() || !m_queue.empty(); });
@@ -197,19 +262,36 @@ private:
                     if (m_stop.load()) return;
                     continue;
                 }
-                xml = std::move(m_queue.front());
+                item = std::move(m_queue.front());
                 m_queue.pop_front();
             }
             Event event;
-            if (!ParseSysmonXml(xml, event)) {
+            if (!ParseSysmonXml(item.xml, event)) {
                 m_parseErrors.fetch_add(1);
+                if (m_replay) (void)m_replay->Complete(item.token, false);
                 continue;
             }
             EnrichFileReputation(event);
             EventBus* bus = m_bus.load();
             if (bus != nullptr) {
-                if (!bus->Push(event)) m_busDropped.fetch_add(1);
+                if (m_replay) {
+                    const auto replay = m_replay;
+                    const auto token = item.token;
+                    event.onConsumed = [replay, token](bool accepted) {
+                        (void)replay->Complete(token, accepted);
+                    };
+                }
+                /* false reports that an older event was evicted; this event
+                 * was still accepted into the bounded bus. */
+                if (!bus->Push(event)) m_busOverflowObserved.fetch_add(1);
                 m_pushed.fetch_add(1);
+                FILETIME now = {};
+                GetSystemTimePreciseAsFileTime(&now);
+                m_lastSuccess100ns.store(
+                    (static_cast<uint64_t>(now.dwHighDateTime) << 32) |
+                    now.dwLowDateTime);
+            } else if (m_replay) {
+                (void)m_replay->Complete(item.token, false);
             }
         }
     }
@@ -307,6 +389,24 @@ private:
         m_workers.clear();
     }
 
+    bool PrepareReplay(DWORD& flags, EVT_HANDLE& bookmark) {
+        std::string error;
+        if (!m_replay->Open(&error) ||
+            !m_replay->PrepareSubscription(flags, bookmark)) {
+            m_subscriptionErrors.fetch_add(1);
+            if (error.empty()) error = m_replay->GetStatus().lastError;
+            std::fprintf(stderr, "[edr-sysmon] bookmark unavailable: %s\n",
+                         error.c_str());
+            return false;
+        }
+        return true;
+    }
+
+    struct WorkItem {
+        std::wstring xml;
+        EventLogBookmarkStore::Token token = 0;
+    };
+
     bool m_enableImageLoad;
     bool m_enableProcessAccess;
     bool m_enableRemoteThread;
@@ -314,15 +414,18 @@ private:
     size_t m_queueCapacity;
     uint32_t m_workerCount;
     DWORD m_maxXmlBytes;
+    std::shared_ptr<EventLogBookmarkStore> m_replay;
     FileReputationSettings m_reputation;
     std::atomic<EventBus*> m_bus{nullptr};
     std::atomic<bool> m_stop{false};
+    std::atomic<bool> m_pullActive{false};
+    std::atomic<uint64_t> m_lastSuccess100ns{0};
     EVT_HANDLE m_subscription = nullptr;
     HANDLE m_signalEvent = nullptr;
     std::thread m_pullThread;
-    std::mutex m_queueMutex;
+    mutable std::mutex m_queueMutex;
     std::condition_variable m_queueCv;
-    std::deque<std::wstring> m_queue;
+    std::deque<WorkItem> m_queue;
     std::vector<std::thread> m_workers;
     std::atomic<uint64_t> m_rendered{0};
     std::atomic<uint64_t> m_queued{0};
@@ -330,7 +433,7 @@ private:
     std::atomic<uint64_t> m_renderErrors{0};
     std::atomic<uint64_t> m_parseErrors{0};
     std::atomic<uint64_t> m_pushed{0};
-    std::atomic<uint64_t> m_busDropped{0};
+    std::atomic<uint64_t> m_busOverflowObserved{0};
     std::atomic<uint64_t> m_subscriptionErrors{0};
 };
 
@@ -339,10 +442,12 @@ ICollector* CreateSysmonCollector(bool enableImageLoad, bool enableProcessAccess
                                    uint32_t queueCapacity,
                                    uint32_t workers, uint32_t maxXmlBytes,
                                    bool reputationEnable, uint64_t reputationMaxBytes,
-                                   bool reputationCacheOnlyTrust) {
+                                   bool reputationCacheOnlyTrust,
+                                   EventLogReplayOptions replay) {
     return new SysmonCollector(enableImageLoad, enableProcessAccess,
         enableRemoteThread, enableNamedPipe, queueCapacity, workers, maxXmlBytes,
-        reputationEnable, reputationMaxBytes, reputationCacheOnlyTrust);
+        reputationEnable, reputationMaxBytes, reputationCacheOnlyTrust,
+        std::move(replay));
 }
 
 } // namespace edr

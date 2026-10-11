@@ -60,6 +60,46 @@ static void SetIdentity(Event& event, const DataMap& data) {
     }
 }
 
+/* Sysmon's process-create UtcTime is the process creation instant. Only map
+ * it to FILETIME when all seven fractional digits are present; accepting the
+ * common millisecond-only form would equate distinct sub-millisecond process
+ * instances with the same rounded timestamp. Event System/TimeCreated is the
+ * record timestamp and must never be used as a creation-time substitute. */
+static uint64_t ExactSysmonProcessStartTime(const std::wstring& value) {
+    if (value.size() == 28 && value[10] == L'T' && value[27] == L'Z')
+        return ParseSystemTime100ns(value);
+    if (value.size() != 27 || value[4] != L'-' || value[7] != L'-' ||
+        value[10] != L' ' || value[13] != L':' || value[16] != L':' ||
+        value[19] != L'.') return 0;
+
+    auto digits = [&](size_t offset, size_t count) -> int {
+        int result = 0;
+        for (size_t i = 0; i < count; ++i) {
+            const wchar_t ch = value[offset + i];
+            if (ch < L'0' || ch > L'9') return -1;
+            result = result * 10 + static_cast<int>(ch - L'0');
+        }
+        return result;
+    };
+    const int year = digits(0, 4), month = digits(5, 2), day = digits(8, 2);
+    const int hour = digits(11, 2), minute = digits(14, 2);
+    const int second = digits(17, 2), fraction = digits(20, 7);
+    if (year < 0 || month < 0 || day < 0 || hour < 0 || minute < 0 ||
+        second < 0 || fraction < 0) return 0;
+
+    SYSTEMTIME st = {};
+    st.wYear = static_cast<WORD>(year);
+    st.wMonth = static_cast<WORD>(month);
+    st.wDay = static_cast<WORD>(day);
+    st.wHour = static_cast<WORD>(hour);
+    st.wMinute = static_cast<WORD>(minute);
+    st.wSecond = static_cast<WORD>(second);
+    FILETIME ft = {};
+    if (!SystemTimeToFileTime(&st, &ft)) return 0;
+    return ((static_cast<uint64_t>(ft.dwHighDateTime) << 32) |
+            ft.dwLowDateTime) + static_cast<uint64_t>(fraction);
+}
+
 static void PutDriverSignature(Event& event, const DataMap& data) {
     Put(event, data, L"Signature", field::kSignerSubject);
 
@@ -321,6 +361,12 @@ bool ParseSysmonXml(const std::wstring& xml, Event& event) {
     event = Event{};
     DataMap data = EventData(xml);
     if (!MapEvent(id, data, event)) return false;
+    if (id == 1) {
+        auto utcTime = data.find(L"UtcTime");
+        if (utcTime != data.end())
+            event.processStartTime100ns =
+                ExactSysmonProcessStartTime(utcTime->second);
+    }
     event.source = "sysmon";
     event.fields[field::kSource] = event.source;
     event.fields[field::kType] = EventTypeName(event.type);

@@ -10,12 +10,14 @@
 #include <windows.h>
 
 #include <atomic>
+#include <cstddef>
 #include <cstdio>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "collector.h"
+#include "collector_runtime_health.h"
 #include "config.h"
 #include "edr_event.h"
 
@@ -34,8 +36,12 @@ public:
         }
         m_bus = bus;
         m_stop.store(false);
+        m_noActiveWatches.store(false);
+        m_watchSetupComplete.store(false);
+        m_activeWatches.store(0);
         m_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (m_stopEvent == nullptr) {
+            m_health.RecordSourceError();
             std::fprintf(stderr,
                          "EDR file collector: CreateEvent failed (%lu)\n",
                          GetLastError());
@@ -44,6 +50,7 @@ public:
         try {
             m_thread = std::thread(&FileFallbackCollector::Run, this);
         } catch (...) {
+            m_health.RecordSourceError();
             CloseHandle(m_stopEvent);
             m_stopEvent = nullptr;
             m_stop.store(true);
@@ -77,12 +84,18 @@ private:
     };
 
     void Run() {
+        m_health.WorkerStarted();
+        struct ActivityGuard {
+            CollectorRuntimeHealth& health;
+            ~ActivityGuard() { health.WorkerStopped(); }
+        } activity{m_health};
         std::vector<Watch> watches(m_dirs.size());
         std::vector<HANDLE> events{m_stopEvent};
         std::vector<Watch*> activeWatches; /* aligned with events[1..] */
 
         for (size_t i = 0; i < m_dirs.size(); i++) {
             if (events.size() == MAXIMUM_WAIT_OBJECTS) {
+                m_health.RecordSourceError();
                 std::fprintf(stderr,
                              "EDR file collector: too many watch directories; "
                              "maximum is %lu\n",
@@ -99,11 +112,13 @@ private:
                                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
                                 nullptr);
             if (w.dir == INVALID_HANDLE_VALUE) {
+                m_health.RecordSourceError();
                 w.dir = nullptr;
                 continue;
             }
             w.ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
             if (w.ov.hEvent == nullptr) {
+                m_health.RecordSourceError();
                 std::fprintf(stderr,
                              "EDR file collector: watch event creation "
                              "failed for %s (%lu)\n",
@@ -116,11 +131,23 @@ private:
             activeWatches.push_back(&w);
         }
 
-        for (auto& w : watches) {
-            if (w.dir != nullptr) {
-                w.pending = Arm(w);
+        for (size_t i = activeWatches.size(); i > 0; --i) {
+            Watch* watch = activeWatches[i - 1];
+            if (!Arm(*watch)) {
+                CloseHandle(watch->ov.hEvent);
+                CloseHandle(watch->dir);
+                watch->ov.hEvent = nullptr;
+                watch->dir = nullptr;
+                activeWatches.erase(activeWatches.begin() + (i - 1));
+                events.erase(events.begin() + i);
+            } else {
+                watch->pending = true;
             }
         }
+        m_activeWatches.store(activeWatches.size());
+        if (!activeWatches.empty()) m_health.RecordSnapshotSuccess();
+        if (activeWatches.empty()) m_noActiveWatches.store(true);
+        m_watchSetupComplete.store(true);
 
         while (!m_stop.load() && !activeWatches.empty()) {
             DWORD wait = WaitForMultipleObjects((DWORD)events.size(),
@@ -130,19 +157,38 @@ private:
             }
             if (wait < WAIT_OBJECT_0 + 1 ||
                 wait >= WAIT_OBJECT_0 + events.size()) {
-                continue;
+                m_health.RecordSourceError();
+                break;
             }
             size_t index = (size_t)(wait - WAIT_OBJECT_0 - 1);
             Watch& w = *activeWatches[index];
             DWORD bytes = 0;
-            if (GetOverlappedResult(w.dir, &w.ov, &bytes, FALSE) && bytes > 0) {
-                Drain(w, bytes);
+            if (GetOverlappedResult(w.dir, &w.ov, &bytes, FALSE)) {
+                if (bytes > 0) {
+                    m_health.RecordSnapshotSuccess();
+                    Drain(w, bytes);
+                }
+            } else if (GetLastError() != ERROR_OPERATION_ABORTED &&
+                       !m_stop.load()) {
+                m_health.RecordSourceError();
             }
             w.pending = false;
             if (!m_stop.load()) {
                 w.pending = Arm(w);
+                if (!w.pending) {
+                    CloseHandle(w.ov.hEvent);
+                    CloseHandle(w.dir);
+                    w.ov.hEvent = nullptr;
+                    w.dir = nullptr;
+                    activeWatches.erase(activeWatches.begin() + index);
+                    events.erase(events.begin() + index + 1);
+                    m_activeWatches.store(activeWatches.size());
+                }
             }
         }
+
+        m_activeWatches.store(0);
+        if (!m_stop.load()) m_noActiveWatches.store(true);
 
         for (auto& w : watches) {
             if (w.dir != nullptr) {
@@ -170,13 +216,21 @@ private:
                 FILE_NOTIFY_CHANGE_FILE_NAME, &bytes, &w.ov, nullptr)) {
             return true;
         }
-        return GetLastError() == ERROR_IO_PENDING;
+        if (GetLastError() == ERROR_IO_PENDING) return true;
+        m_health.RecordSourceError();
+        return false;
     }
 
     void Drain(Watch& w, DWORD bytes) {
         size_t off = 0;
         while (off + sizeof(FILE_NOTIFY_INFORMATION) <= bytes) {
             auto* info = (const FILE_NOTIFY_INFORMATION*)(w.buffer.data() + off);
+            const size_t filenameOffset = offsetof(FILE_NOTIFY_INFORMATION, FileName);
+            if (info->FileNameLength % sizeof(WCHAR) != 0 ||
+                info->FileNameLength > bytes - off - filenameOffset) {
+                m_health.RecordParseError();
+                return;
+            }
             if (info->Action == FILE_ACTION_ADDED) {
                 Event ev;
                 ev.type = EDR_EVT_FILE_CREATE;
@@ -195,17 +249,37 @@ private:
                 full.append(info->FileName, info->FileNameLength / sizeof(WCHAR));
                 ev.fields[field::kFilePath] = WideToUtf8(full.c_str());
                 if (m_bus != nullptr) {
-                    m_bus->Push(ev);
+                    m_health.RecordEventSubmitted(!m_bus->Push(ev));
                 }
             }
             if (info->NextEntryOffset == 0) {
                 break;
             }
+            if (info->NextEntryOffset < filenameOffset + info->FileNameLength ||
+                info->NextEntryOffset > bytes - off) {
+                m_health.RecordParseError();
+                return;
+            }
             off += info->NextEntryOffset;
         }
+        if (off != bytes && off + sizeof(FILE_NOTIFY_INFORMATION) > bytes)
+            m_health.RecordParseError();
     }
 
+public:
+    CollectorHealthSnapshot GetHealthSnapshot() const override {
+        const bool unavailable = m_noActiveWatches.load();
+        return m_health.Snapshot(unavailable ? "no_active_watches" : "stopped",
+                                 m_activeWatches.load(), true,
+                                 m_watchSetupComplete.load());
+    }
+
+private:
     std::vector<std::string> m_dirs;
+    CollectorRuntimeHealth m_health;
+    std::atomic<size_t> m_activeWatches{0};
+    std::atomic<bool> m_noActiveWatches{false};
+    std::atomic<bool> m_watchSetupComplete{false};
     EventBus* m_bus = nullptr;
     std::thread m_thread;
     std::atomic<bool> m_stop{false};

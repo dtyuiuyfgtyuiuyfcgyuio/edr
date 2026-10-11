@@ -13,7 +13,7 @@
  *   - Run / RunOnce startup-key write                 -> 30
  *   - WMI event subscription / persistence filter     -> 25
  *   - scheduled task register / delete                -> 20
- *   - >= 3 distinct mechanisms in the window          -> +20
+ *   - >= 4 distinct mechanisms in the window          -> +20
  *
  * 55+ SUSPICIOUS; 75+ MALICIOUS. The stamp re-emits when the windowed
  * weight grows, or after the dedup interval.

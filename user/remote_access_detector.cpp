@@ -110,6 +110,10 @@ uint32_t RemoteAccessDetector::PidOf(const Event& event) const {
 }
 
 uint32_t RemoteAccessDetector::ComputeScore(const ProcState& state) const {
+    /* A known remote-access tool was observed; the raw pre-breadth floor is
+     * deliberately below the 55 SUSPICIOUS bar and only a second corroborating
+     * signal (process start + service, pipe, or listener) lifts it above.
+     * WriteState drops anything that never got there. */
     uint32_t score = 45;
     if (state.toolViaProcess) score += 15;
     if (state.sawService) score += 15;
@@ -133,6 +137,11 @@ std::string RemoteAccessDetector::SignalList(const ProcState& state) const {
 
 void RemoteAccessDetector::WriteState(Event& event, const ProcState& state) {
     const uint32_t score = ComputeScore(state);
+    /* House scoring contract: below 55 there is no verdict, so stamping the
+     * score would publish a dead letter that no rule can consume. Analysis is
+     * still recorded (the envelope writer observes WriteState calls), the
+     * fields are simply withheld. */
+    if (Verdict(score).empty()) return;
     event.fields[field::kRemoteAccessScore] = std::to_string(score);
     event.fields[field::kRemoteAccessTool] = state.tool;
     event.fields[field::kRemoteAccessSignals] = SignalList(state);

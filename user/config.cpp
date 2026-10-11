@@ -99,6 +99,34 @@ static std::string String(const jsonlite::Value& value, const char* name) {
     return value.str;
 }
 
+static std::string ExpandedPath(const jsonlite::Value& value, const char* name) {
+    const auto raw = String(value, name);
+    if (raw.find('\0') != std::string::npos)
+        throw jsonlite::ParseError(std::string("config path '") + name + "' contains NUL");
+    return ExpandEnvStrings(raw);
+}
+
+static std::wstring SpoolDirectoryPath(const std::string& input) {
+    if (input.empty() || input.size() > 32760 || input.find('\0') != std::string::npos ||
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, input.data(),
+                           static_cast<int>(input.size()), nullptr, 0) <= 0)
+        throw jsonlite::ParseError("reporter spool directories must be valid absolute UTF-8 paths");
+    const auto path = Utf8ToWide(input);
+    if (path.size() < 4 || path[1] != L':' ||
+        (path[2] != L'\\' && path[2] != L'/') ||
+        !((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z')))
+        throw jsonlite::ParseError("reporter spool directories require an absolute drive path below the root");
+    const DWORD length = GetFullPathNameW(path.c_str(), 0, nullptr, nullptr);
+    if (!length || length > 32768) throw jsonlite::ParseError("invalid reporter spool directory");
+    std::wstring full(length, L'\0');
+    const DWORD written = GetFullPathNameW(path.c_str(), length, &full[0], nullptr);
+    if (!written || written >= length) throw jsonlite::ParseError("invalid reporter spool directory");
+    full.resize(written);
+    while (full.size() > 3 && (full.back() == L'\\' || full.back() == L'/')) full.pop_back();
+    if (full.size() <= 3) throw jsonlite::ParseError("reporter spool directory cannot be a drive root");
+    return full;
+}
+
 static std::string BrowserExtensionAllowlistEntry(
     const jsonlite::Value& value, const char* name) {
     const std::string entry = String(value, name);
@@ -137,6 +165,24 @@ static std::string BrowserExtensionAllowlistEntry(
 
 static void ApplyValue(const jsonlite::Value& root, Config& cfg) {
     using jsonlite::Value;
+    if (const Value* replay = root.find("event_log_replay")) {
+        if (replay->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError("event_log_replay must be an object");
+        for (const auto& item : replay->object)
+            if (item.first != "enable" && item.first != "checkpoint_directory" &&
+                item.first != "max_pending_records")
+                throw jsonlite::ParseError("unknown event_log_replay value '" + item.first + "'");
+        if (const Value* item = replay->find("enable"))
+            cfg.eventLogReplayEnable = Boolean(*item, "event_log_replay.enable");
+        if (const Value* item = replay->find("checkpoint_directory"))
+            cfg.eventLogReplayCheckpointDirectory = ExpandedPath(*item, "event_log_replay.checkpoint_directory");
+        if (const Value* item = replay->find("max_pending_records"))
+            cfg.eventLogReplayMaxPendingRecords = BoundedUInt(*item, "event_log_replay.max_pending_records", 0, 8200);
+        if (cfg.eventLogReplayEnable) {
+            const auto path = SpoolDirectoryPath(cfg.eventLogReplayCheckpointDirectory);
+            cfg.eventLogReplayCheckpointDirectory = WideToUtf8(path.c_str());
+        }
+    }
     if (const Value* v = root.find("enable_driver_collector")) {
         cfg.enableDriverCollector = Boolean(*v, "enable_driver_collector");
     }
@@ -1161,6 +1207,94 @@ static void ApplyValue(const jsonlite::Value& root, Config& cfg) {
             cfg.ppidSpoofStateCapacity = BoundedUInt(
                 *capacity, "ppid_spoof.state_capacity", 16, 65536);
     }
+    if (const Value* v = root.find("net_discovery")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError(
+                "config value 'net_discovery' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable" &&
+                item.first != "min_score" &&
+                item.first != "window_seconds" &&
+                item.first != "burst_threshold" &&
+                item.first != "dedup_window_seconds" &&
+                item.first != "state_capacity")
+                throw jsonlite::ParseError(
+                    "unknown net_discovery value '" + item.first + "'");
+        }
+        if (const Value* enabled = v->find("enable"))
+            cfg.netDiscoveryEnable = Boolean(*enabled, "net_discovery.enable");
+        if (const Value* minScore = v->find("min_score"))
+            cfg.netDiscoveryMinScore = BoundedUInt(
+                *minScore, "net_discovery.min_score", 10, 100);
+        if (const Value* window = v->find("window_seconds"))
+            cfg.netDiscoveryWindowSeconds = BoundedUInt(
+                *window, "net_discovery.window_seconds", 10, 86400);
+        if (const Value* burst = v->find("burst_threshold"))
+            cfg.netDiscoveryBurstThreshold = BoundedUInt(
+                *burst, "net_discovery.burst_threshold", 2, 1000);
+        if (const Value* dedup = v->find("dedup_window_seconds"))
+            cfg.netDiscoveryDedupWindowSeconds = BoundedUInt(
+                *dedup, "net_discovery.dedup_window_seconds", 0, 86400);
+        if (const Value* capacity = v->find("state_capacity"))
+            cfg.netDiscoveryStateCapacity = BoundedUInt(
+                *capacity, "net_discovery.state_capacity", 16, 65536);
+    }
+    if (const Value* v = root.find("host_profile")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError(
+                "config value 'host_profile' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable" &&
+                item.first != "min_score" &&
+                item.first != "window_seconds" &&
+                item.first != "min_categories" &&
+                item.first != "dedup_window_seconds" &&
+                item.first != "state_capacity")
+                throw jsonlite::ParseError(
+                    "unknown host_profile value '" + item.first + "'");
+        }
+        if (const Value* enabled = v->find("enable"))
+            cfg.hostProfileEnable = Boolean(*enabled, "host_profile.enable");
+        if (const Value* minScore = v->find("min_score"))
+            cfg.hostProfileMinScore = BoundedUInt(
+                *minScore, "host_profile.min_score", 10, 100);
+        if (const Value* window = v->find("window_seconds"))
+            cfg.hostProfileWindowSeconds = BoundedUInt(
+                *window, "host_profile.window_seconds", 10, 86400);
+        if (const Value* categories = v->find("min_categories"))
+            cfg.hostProfileMinCategories = BoundedUInt(
+                *categories, "host_profile.min_categories", 2, 7);
+        if (const Value* dedup = v->find("dedup_window_seconds"))
+            cfg.hostProfileDedupWindowSeconds = BoundedUInt(
+                *dedup, "host_profile.dedup_window_seconds", 0, 86400);
+        if (const Value* capacity = v->find("state_capacity"))
+            cfg.hostProfileStateCapacity = BoundedUInt(
+                *capacity, "host_profile.state_capacity", 16, 65536);
+    }
+    if (const Value* v = root.find("private_key")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError(
+                "config value 'private_key' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable" &&
+                item.first != "min_score" &&
+                item.first != "dedup_window_seconds" &&
+                item.first != "state_capacity")
+                throw jsonlite::ParseError(
+                    "unknown private_key value '" + item.first + "'");
+        }
+        if (const Value* enabled = v->find("enable"))
+            cfg.privateKeyEnable = Boolean(*enabled, "private_key.enable");
+        if (const Value* minScore = v->find("min_score"))
+            cfg.privateKeyMinScore = BoundedUInt(
+                *minScore, "private_key.min_score", 10, 100);
+        if (const Value* dedup = v->find("dedup_window_seconds"))
+            cfg.privateKeyDedupWindowSeconds = BoundedUInt(
+                *dedup, "private_key.dedup_window_seconds", 0, 86400);
+        if (const Value* capacity = v->find("state_capacity"))
+            cfg.privateKeyStateCapacity = BoundedUInt(
+                *capacity, "private_key.state_capacity", 16, 65536);
+    }
     if (const Value* v = root.find("av_tamper")) {
         if (v->type != jsonlite::Type::Object)
             throw jsonlite::ParseError(
@@ -1275,12 +1409,20 @@ static void ApplyValue(const jsonlite::Value& root, Config& cfg) {
         if (const Value* minScore = v->find("min_score"))
             cfg.accessibilityHijackMinScore = BoundedUInt(
                 *minScore, "accessibility_hijack.min_score", 10, 100);
-        if (const Value* dedup = v->find("dedup_window_seconds"))
+        if (const Value* dedup = v->find("dedup_window_seconds")) {
             cfg.accessibilityHijackDedupWindowSeconds = BoundedUInt(
                 *dedup, "accessibility_hijack.dedup_window_seconds", 0, 86400);
-        if (const Value* capacity = v->find("state_capacity"))
+            std::fprintf(stderr,
+                         "[edr-config] note: accessibility_hijack.dedup_window_seconds is accepted "
+                         "but not consumed (detector has built-in dedup, no window parameter)\n");
+        }
+        if (const Value* capacity = v->find("state_capacity")) {
             cfg.accessibilityHijackStateCapacity = static_cast<size_t>(BoundedUInt(
                 *capacity, "accessibility_hijack.state_capacity", 16, 65536));
+            std::fprintf(stderr,
+                         "[edr-config] note: accessibility_hijack.state_capacity is accepted "
+                         "but not consumed (detector uses a fixed state capacity)\n");
+        }
     }
     if (const Value* v = root.find("acl_abuse")) {
         if (v->type != jsonlite::Type::Object)
@@ -1871,6 +2013,512 @@ static void ApplyValue(const jsonlite::Value& root, Config& cfg) {
             cfg.mshtaAbuseStateCapacity = BoundedUInt(
                 *capacity, "mshta_abuse.state_capacity", 16, 65536);
     }
+    if (const Value* v = root.find("dotnet_proxy_exec")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError(
+                "config value 'dotnet_proxy_exec' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable" && item.first != "min_score" &&
+                item.first != "dedup_window_seconds" &&
+                item.first != "state_capacity")
+                throw jsonlite::ParseError(
+                    "unknown dotnet_proxy_exec value '" + item.first + "'");
+        }
+        if (const Value* enabled = v->find("enable"))
+            cfg.dotnetProxyExecEnable = Boolean(
+                *enabled, "dotnet_proxy_exec.enable");
+        if (const Value* minScore = v->find("min_score"))
+            cfg.dotnetProxyExecMinScore = BoundedUInt(
+                *minScore, "dotnet_proxy_exec.min_score", 10, 100);
+        if (const Value* dedup = v->find("dedup_window_seconds"))
+            cfg.dotnetProxyExecDedupWindowSeconds = BoundedUInt(
+                *dedup, "dotnet_proxy_exec.dedup_window_seconds", 0, 86400);
+        if (const Value* capacity = v->find("state_capacity"))
+            cfg.dotnetProxyExecStateCapacity = BoundedUInt(
+                *capacity, "dotnet_proxy_exec.state_capacity", 16, 65536);
+    }
+    if (const Value* v = root.find("wsl_abuse")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError(
+                "config value 'wsl_abuse' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable" && item.first != "min_score" &&
+                item.first != "dedup_window_seconds" &&
+                item.first != "state_capacity")
+                throw jsonlite::ParseError(
+                    "unknown wsl_abuse value '" + item.first + "'");
+        }
+        if (const Value* enabled = v->find("enable"))
+            cfg.wslAbuseEnable = Boolean(*enabled, "wsl_abuse.enable");
+        if (const Value* minScore = v->find("min_score"))
+            cfg.wslAbuseMinScore = BoundedUInt(
+                *minScore, "wsl_abuse.min_score", 10, 100);
+        if (const Value* dedup = v->find("dedup_window_seconds"))
+            cfg.wslAbuseDedupWindowSeconds = BoundedUInt(
+                *dedup, "wsl_abuse.dedup_window_seconds", 0, 86400);
+        if (const Value* capacity = v->find("state_capacity"))
+            cfg.wslAbuseStateCapacity = BoundedUInt(
+                *capacity, "wsl_abuse.state_capacity", 16, 65536);
+    }
+    if (const Value* v = root.find("software_discovery")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError(
+                "config value 'software_discovery' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable" && item.first != "min_score" &&
+                item.first != "window_seconds" &&
+                item.first != "min_categories" &&
+                item.first != "dedup_window_seconds" &&
+                item.first != "state_capacity")
+                throw jsonlite::ParseError(
+                    "unknown software_discovery value '" + item.first + "'");
+        }
+        if (const Value* enabled = v->find("enable"))
+            cfg.softwareDiscoveryEnable =
+                Boolean(*enabled, "software_discovery.enable");
+        if (const Value* minScore = v->find("min_score"))
+            cfg.softwareDiscoveryMinScore = BoundedUInt(
+                *minScore, "software_discovery.min_score", 10, 100);
+        if (const Value* window = v->find("window_seconds"))
+            cfg.softwareDiscoveryWindowSeconds = BoundedUInt(
+                *window, "software_discovery.window_seconds", 10, 86400);
+        if (const Value* minCategories = v->find("min_categories"))
+            cfg.softwareDiscoveryMinCategories = BoundedUInt(
+                *minCategories, "software_discovery.min_categories", 1, 16);
+        if (const Value* dedup = v->find("dedup_window_seconds"))
+            cfg.softwareDiscoveryDedupWindowSeconds = BoundedUInt(
+                *dedup, "software_discovery.dedup_window_seconds", 0, 86400);
+        if (const Value* capacity = v->find("state_capacity"))
+            cfg.softwareDiscoveryStateCapacity = BoundedUInt(
+                *capacity, "software_discovery.state_capacity", 16, 65536);
+    }
+    if (const Value* v = root.find("net_share_discovery")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError(
+                "config value 'net_share_discovery' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable" && item.first != "min_score" &&
+                item.first != "window_seconds" &&
+                item.first != "min_commands" &&
+                item.first != "dedup_window_seconds" &&
+                item.first != "state_capacity")
+                throw jsonlite::ParseError(
+                    "unknown net_share_discovery value '" + item.first + "'");
+        }
+        if (const Value* enabled = v->find("enable"))
+            cfg.netShareDiscoveryEnable =
+                Boolean(*enabled, "net_share_discovery.enable");
+        if (const Value* minScore = v->find("min_score"))
+            cfg.netShareDiscoveryMinScore = BoundedUInt(
+                *minScore, "net_share_discovery.min_score", 10, 100);
+        if (const Value* window = v->find("window_seconds"))
+            cfg.netShareDiscoveryWindowSeconds = BoundedUInt(
+                *window, "net_share_discovery.window_seconds", 10, 86400);
+        if (const Value* minCommands = v->find("min_commands"))
+            cfg.netShareDiscoveryMinCommands = BoundedUInt(
+                *minCommands, "net_share_discovery.min_commands", 1, 64);
+        if (const Value* dedup = v->find("dedup_window_seconds"))
+            cfg.netShareDiscoveryDedupWindowSeconds = BoundedUInt(
+                *dedup, "net_share_discovery.dedup_window_seconds", 0, 86400);
+        if (const Value* capacity = v->find("state_capacity"))
+            cfg.netShareDiscoveryStateCapacity = BoundedUInt(
+                *capacity, "net_share_discovery.state_capacity", 16, 65536);
+    }
+    if (const Value* v = root.find("nonstandard_port_egress")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError(
+                "config value 'nonstandard_port_egress' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable" && item.first != "min_score" &&
+                item.first != "window_seconds" &&
+                item.first != "dedup_window_seconds" &&
+                item.first != "state_capacity")
+                throw jsonlite::ParseError(
+                    "unknown nonstandard_port_egress value '" + item.first +
+                    "'");
+        }
+        if (const Value* enabled = v->find("enable"))
+            cfg.nonstandardPortEgressEnable =
+                Boolean(*enabled, "nonstandard_port_egress.enable");
+        if (const Value* minScore = v->find("min_score"))
+            cfg.nonstandardPortEgressMinScore = BoundedUInt(
+                *minScore, "nonstandard_port_egress.min_score", 10, 100);
+        if (const Value* window = v->find("window_seconds"))
+            cfg.nonstandardPortEgressWindowSeconds = BoundedUInt(
+                *window, "nonstandard_port_egress.window_seconds", 10, 86400);
+        if (const Value* dedup = v->find("dedup_window_seconds"))
+            cfg.nonstandardPortEgressDedupWindowSeconds = BoundedUInt(
+                *dedup, "nonstandard_port_egress.dedup_window_seconds", 0,
+                86400);
+        if (const Value* capacity = v->find("state_capacity"))
+            cfg.nonstandardPortEgressStateCapacity = BoundedUInt(
+                *capacity, "nonstandard_port_egress.state_capacity", 16, 65536);
+    }
+    if (const Value* v = root.find("msdt_abuse")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError(
+                "config value 'msdt_abuse' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable" && item.first != "min_score" &&
+                item.first != "dedup_window_seconds" &&
+                item.first != "state_capacity")
+                throw jsonlite::ParseError(
+                    "unknown msdt_abuse value '" + item.first + "'");
+        }
+        if (const Value* enabled = v->find("enable"))
+            cfg.msdtAbuseEnable = Boolean(*enabled, "msdt_abuse.enable");
+        if (const Value* minScore = v->find("min_score"))
+            cfg.msdtAbuseMinScore = BoundedUInt(
+                *minScore, "msdt_abuse.min_score", 10, 100);
+        if (const Value* dedup = v->find("dedup_window_seconds"))
+            cfg.msdtAbuseDedupWindowSeconds = BoundedUInt(
+                *dedup, "msdt_abuse.dedup_window_seconds", 0, 86400);
+        if (const Value* capacity = v->find("state_capacity"))
+            cfg.msdtAbuseStateCapacity = BoundedUInt(
+                *capacity, "msdt_abuse.state_capacity", 16, 65536);
+    }
+    if (const Value* v = root.find("iso_mount")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError(
+                "config value 'iso_mount' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable" && item.first != "min_score" &&
+                item.first != "dedup_window_seconds" &&
+                item.first != "state_capacity")
+                throw jsonlite::ParseError(
+                    "unknown iso_mount value '" + item.first + "'");
+        }
+        if (const Value* enabled = v->find("enable"))
+            cfg.isoMountEnable = Boolean(*enabled, "iso_mount.enable");
+        if (const Value* minScore = v->find("min_score"))
+            cfg.isoMountMinScore = BoundedUInt(
+                *minScore, "iso_mount.min_score", 10, 100);
+        if (const Value* dedup = v->find("dedup_window_seconds"))
+            cfg.isoMountDedupWindowSeconds = BoundedUInt(
+                *dedup, "iso_mount.dedup_window_seconds", 0, 86400);
+        if (const Value* capacity = v->find("state_capacity"))
+            cfg.isoMountStateCapacity = BoundedUInt(
+                *capacity, "iso_mount.state_capacity", 16, 65536);
+    }
+    if (const Value* v = root.find("mailbox_rule")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError(
+                "config value 'mailbox_rule' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable" && item.first != "min_score" &&
+                item.first != "dedup_window_seconds" &&
+                item.first != "state_capacity")
+                throw jsonlite::ParseError(
+                    "unknown mailbox_rule value '" + item.first + "'");
+        }
+        if (const Value* enabled = v->find("enable"))
+            cfg.mailboxRuleEnable = Boolean(*enabled, "mailbox_rule.enable");
+        if (const Value* minScore = v->find("min_score"))
+            cfg.mailboxRuleMinScore = BoundedUInt(
+                *minScore, "mailbox_rule.min_score", 10, 100);
+        if (const Value* dedup = v->find("dedup_window_seconds"))
+            cfg.mailboxRuleDedupWindowSeconds = BoundedUInt(
+                *dedup, "mailbox_rule.dedup_window_seconds", 0, 86400);
+        if (const Value* capacity = v->find("state_capacity"))
+            cfg.mailboxRuleStateCapacity = BoundedUInt(
+                *capacity, "mailbox_rule.state_capacity", 16, 65536);
+    }
+    if (const Value* v = root.find("mailbox_delegate")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError(
+                "config value 'mailbox_delegate' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable" && item.first != "min_score" &&
+                item.first != "dedup_window_seconds" &&
+                item.first != "state_capacity")
+                throw jsonlite::ParseError(
+                    "unknown mailbox_delegate value '" + item.first + "'");
+        }
+        if (const Value* enabled = v->find("enable"))
+            cfg.mailboxDelegateEnable =
+                Boolean(*enabled, "mailbox_delegate.enable");
+        if (const Value* minScore = v->find("min_score"))
+            cfg.mailboxDelegateMinScore = BoundedUInt(
+                *minScore, "mailbox_delegate.min_score", 10, 100);
+        if (const Value* dedup = v->find("dedup_window_seconds"))
+            cfg.mailboxDelegateDedupWindowSeconds = BoundedUInt(
+                *dedup, "mailbox_delegate.dedup_window_seconds", 0, 86400);
+        if (const Value* capacity = v->find("state_capacity"))
+            cfg.mailboxDelegateStateCapacity = BoundedUInt(
+                *capacity, "mailbox_delegate.state_capacity", 16, 65536);
+    }
+    if (const Value* v = root.find("llmnr_poison")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError(
+                "config value 'llmnr_poison' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable" && item.first != "min_score" &&
+                item.first != "dedup_window_seconds" &&
+                item.first != "state_capacity")
+                throw jsonlite::ParseError(
+                    "unknown llmnr_poison value '" + item.first + "'");
+        }
+        if (const Value* enabled = v->find("enable"))
+            cfg.llmnrPoisonEnable = Boolean(*enabled, "llmnr_poison.enable");
+        if (const Value* minScore = v->find("min_score"))
+            cfg.llmnrPoisonMinScore = BoundedUInt(
+                *minScore, "llmnr_poison.min_score", 10, 100);
+        if (const Value* dedup = v->find("dedup_window_seconds"))
+            cfg.llmnrPoisonDedupWindowSeconds = BoundedUInt(
+                *dedup, "llmnr_poison.dedup_window_seconds", 0, 86400);
+        if (const Value* capacity = v->find("state_capacity"))
+            cfg.llmnrPoisonStateCapacity = BoundedUInt(
+                *capacity, "llmnr_poison.state_capacity", 16, 65536);
+    }
+    if (const Value* v = root.find("netprovider_persist")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError(
+                "config value 'netprovider_persist' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable" && item.first != "min_score" &&
+                item.first != "dedup_window_seconds" &&
+                item.first != "state_capacity")
+                throw jsonlite::ParseError(
+                    "unknown netprovider_persist value '" + item.first +
+                    "'");
+        }
+        if (const Value* enabled = v->find("enable"))
+            cfg.netProviderPersistEnable =
+                Boolean(*enabled, "netprovider_persist.enable");
+        if (const Value* minScore = v->find("min_score"))
+            cfg.netProviderPersistMinScore = BoundedUInt(
+                *minScore, "netprovider_persist.min_score", 10, 100);
+        if (const Value* dedup = v->find("dedup_window_seconds"))
+            cfg.netProviderPersistDedupWindowSeconds = BoundedUInt(
+                *dedup, "netprovider_persist.dedup_window_seconds", 0, 86400);
+        if (const Value* capacity = v->find("state_capacity"))
+            cfg.netProviderPersistStateCapacity = BoundedUInt(
+                *capacity, "netprovider_persist.state_capacity", 16, 65536);
+    }
+    if (const Value* v = root.find("password_vault")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError(
+                "config value 'password_vault' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable" && item.first != "min_score" &&
+                item.first != "dedup_window_seconds" &&
+                item.first != "state_capacity")
+                throw jsonlite::ParseError(
+                    "unknown password_vault value '" + item.first + "'");
+        }
+        if (const Value* enabled = v->find("enable"))
+            cfg.passwordVaultEnable =
+                Boolean(*enabled, "password_vault.enable");
+        if (const Value* minScore = v->find("min_score"))
+            cfg.passwordVaultMinScore = BoundedUInt(
+                *minScore, "password_vault.min_score", 10, 100);
+        if (const Value* dedup = v->find("dedup_window_seconds"))
+            cfg.passwordVaultDedupWindowSeconds = BoundedUInt(
+                *dedup, "password_vault.dedup_window_seconds", 0, 86400);
+        if (const Value* capacity = v->find("state_capacity"))
+            cfg.passwordVaultStateCapacity = BoundedUInt(
+                *capacity, "password_vault.state_capacity", 16, 65536);
+    }
+    if (const Value* v = root.find("arp_poison")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError(
+                "config value 'arp_poison' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable" && item.first != "min_score" &&
+                item.first != "dedup_window_seconds" &&
+                item.first != "state_capacity")
+                throw jsonlite::ParseError(
+                    "unknown arp_poison value '" + item.first + "'");
+        }
+        if (const Value* enabled = v->find("enable"))
+            cfg.arpPoisonEnable =
+                Boolean(*enabled, "arp_poison.enable");
+        if (const Value* minScore = v->find("min_score"))
+            cfg.arpPoisonMinScore = BoundedUInt(
+                *minScore, "arp_poison.min_score", 10, 100);
+        if (const Value* dedup = v->find("dedup_window_seconds"))
+            cfg.arpPoisonDedupWindowSeconds = BoundedUInt(
+                *dedup, "arp_poison.dedup_window_seconds", 0, 86400);
+        if (const Value* capacity = v->find("state_capacity"))
+            cfg.arpPoisonStateCapacity = BoundedUInt(
+                *capacity, "arp_poison.state_capacity", 16, 65536);
+    }
+    if (const Value* v = root.find("cloud_metadata")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError(
+                "config value 'cloud_metadata' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable" && item.first != "min_score" &&
+                item.first != "dedup_window_seconds" &&
+                item.first != "state_capacity")
+                throw jsonlite::ParseError(
+                    "unknown cloud_metadata value '" + item.first + "'");
+        }
+        if (const Value* enabled = v->find("enable"))
+            cfg.cloudMetadataEnable =
+                Boolean(*enabled, "cloud_metadata.enable");
+        if (const Value* minScore = v->find("min_score"))
+            cfg.cloudMetadataMinScore = BoundedUInt(
+                *minScore, "cloud_metadata.min_score", 10, 100);
+        if (const Value* dedup = v->find("dedup_window_seconds"))
+            cfg.cloudMetadataDedupWindowSeconds = BoundedUInt(
+                *dedup, "cloud_metadata.dedup_window_seconds", 0, 86400);
+        if (const Value* capacity = v->find("state_capacity"))
+            cfg.cloudMetadataStateCapacity = BoundedUInt(
+                *capacity, "cloud_metadata.state_capacity", 16, 65536);
+    }
+    if (const Value* v = root.find("gpp_password")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError(
+                "config value 'gpp_password' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable" && item.first != "min_score" &&
+                item.first != "dedup_window_seconds" &&
+                item.first != "state_capacity")
+                throw jsonlite::ParseError(
+                    "unknown gpp_password value '" + item.first + "'");
+        }
+        if (const Value* enabled = v->find("enable"))
+            cfg.gppPasswordEnable =
+                Boolean(*enabled, "gpp_password.enable");
+        if (const Value* minScore = v->find("min_score"))
+            cfg.gppPasswordMinScore = BoundedUInt(
+                *minScore, "gpp_password.min_score", 10, 100);
+        if (const Value* dedup = v->find("dedup_window_seconds"))
+            cfg.gppPasswordDedupWindowSeconds = BoundedUInt(
+                *dedup, "gpp_password.dedup_window_seconds", 0, 86400);
+        if (const Value* capacity = v->find("state_capacity"))
+            cfg.gppPasswordStateCapacity = BoundedUInt(
+                *capacity, "gpp_password.state_capacity", 16, 65536);
+    }
+    if (const Value* v = root.find("control_panel_proxy")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError(
+                "config value 'control_panel_proxy' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable" && item.first != "min_score" &&
+                item.first != "dedup_window_seconds" &&
+                item.first != "state_capacity")
+                throw jsonlite::ParseError(
+                    "unknown control_panel_proxy value '" + item.first +
+                    "'");
+        }
+        if (const Value* enabled = v->find("enable"))
+            cfg.controlPanelProxyEnable =
+                Boolean(*enabled, "control_panel_proxy.enable");
+        if (const Value* minScore = v->find("min_score"))
+            cfg.controlPanelProxyMinScore = BoundedUInt(
+                *minScore, "control_panel_proxy.min_score", 10, 100);
+        if (const Value* dedup = v->find("dedup_window_seconds"))
+            cfg.controlPanelProxyDedupWindowSeconds = BoundedUInt(
+                *dedup, "control_panel_proxy.dedup_window_seconds", 0, 86400);
+        if (const Value* capacity = v->find("state_capacity"))
+            cfg.controlPanelProxyStateCapacity = BoundedUInt(
+                *capacity, "control_panel_proxy.state_capacity", 16, 65536);
+    }
+    if (const Value* v = root.find("hidden_user_account")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError(
+                "config value 'hidden_user_account' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable" && item.first != "min_score" &&
+                item.first != "dedup_window_seconds" &&
+                item.first != "state_capacity")
+                throw jsonlite::ParseError(
+                    "unknown hidden_user_account value '" + item.first +
+                    "'");
+        }
+        if (const Value* enabled = v->find("enable"))
+            cfg.hiddenUserAccountEnable =
+                Boolean(*enabled, "hidden_user_account.enable");
+        if (const Value* minScore = v->find("min_score"))
+            cfg.hiddenUserAccountMinScore = BoundedUInt(
+                *minScore, "hidden_user_account.min_score", 10, 100);
+        if (const Value* dedup = v->find("dedup_window_seconds"))
+            cfg.hiddenUserAccountDedupWindowSeconds = BoundedUInt(
+                *dedup, "hidden_user_account.dedup_window_seconds", 0, 86400);
+        if (const Value* capacity = v->find("state_capacity"))
+            cfg.hiddenUserAccountStateCapacity = BoundedUInt(
+                *capacity, "hidden_user_account.state_capacity", 16, 65536);
+    }
+    if (const Value* v = root.find("password_policy_discovery")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError(
+                "config value 'password_policy_discovery' must be an "
+                "object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable" && item.first != "min_score" &&
+                item.first != "dedup_window_seconds" &&
+                item.first != "state_capacity")
+                throw jsonlite::ParseError(
+                    "unknown password_policy_discovery value '" +
+                    item.first + "'");
+        }
+        if (const Value* enabled = v->find("enable"))
+            cfg.passwordPolicyDiscoveryEnable =
+                Boolean(*enabled, "password_policy_discovery.enable");
+        if (const Value* minScore = v->find("min_score"))
+            cfg.passwordPolicyDiscoveryMinScore = BoundedUInt(
+                *minScore, "password_policy_discovery.min_score", 10, 100);
+        if (const Value* dedup = v->find("dedup_window_seconds"))
+            cfg.passwordPolicyDiscoveryDedupWindowSeconds = BoundedUInt(
+                *dedup, "password_policy_discovery.dedup_window_seconds",
+                0, 86400);
+        if (const Value* capacity = v->find("state_capacity"))
+            cfg.passwordPolicyDiscoveryStateCapacity = BoundedUInt(
+                *capacity, "password_policy_discovery.state_capacity",
+                16, 65536);
+    }
+    if (const Value* v = root.find("msi_package_install")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError(
+                "config value 'msi_package_install' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable" && item.first != "min_score" &&
+                item.first != "dedup_window_seconds" &&
+                item.first != "state_capacity")
+                throw jsonlite::ParseError(
+                    "unknown msi_package_install value '" + item.first +
+                    "'");
+        }
+        if (const Value* enabled = v->find("enable"))
+            cfg.msiPackageInstallEnable =
+                Boolean(*enabled, "msi_package_install.enable");
+        if (const Value* minScore = v->find("min_score"))
+            cfg.msiPackageInstallMinScore = BoundedUInt(
+                *minScore, "msi_package_install.min_score", 10, 100);
+        if (const Value* dedup = v->find("dedup_window_seconds"))
+            cfg.msiPackageInstallDedupWindowSeconds = BoundedUInt(
+                *dedup, "msi_package_install.dedup_window_seconds",
+                0, 86400);
+        if (const Value* capacity = v->find("state_capacity"))
+            cfg.msiPackageInstallStateCapacity = BoundedUInt(
+                *capacity, "msi_package_install.state_capacity", 16, 65536);
+    }
+    if (const Value* v = root.find("log_enumeration")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError(
+                "config value 'log_enumeration' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable" && item.first != "min_score" &&
+                item.first != "dedup_window_seconds" &&
+                item.first != "state_capacity")
+                throw jsonlite::ParseError(
+                    "unknown log_enumeration value '" + item.first + "'");
+        }
+        if (const Value* enabled = v->find("enable"))
+            cfg.logEnumerationEnable =
+                Boolean(*enabled, "log_enumeration.enable");
+        if (const Value* minScore = v->find("min_score"))
+            cfg.logEnumerationMinScore = BoundedUInt(
+                *minScore, "log_enumeration.min_score", 10, 100);
+        if (const Value* dedup = v->find("dedup_window_seconds"))
+            cfg.logEnumerationDedupWindowSeconds = BoundedUInt(
+                *dedup, "log_enumeration.dedup_window_seconds", 0, 86400);
+        if (const Value* capacity = v->find("state_capacity"))
+            cfg.logEnumerationStateCapacity = BoundedUInt(
+                *capacity, "log_enumeration.state_capacity", 16, 65536);
+    }
     if (const Value* v = root.find("ps_profile")) {
         if (v->type != jsonlite::Type::Object)
             throw jsonlite::ParseError(
@@ -2015,10 +2663,18 @@ static void ApplyValue(const jsonlite::Value& root, Config& cfg) {
         }
         if (const Value* enabled = v->find("enable"))
             cfg.goldenTicketEnable = Boolean(*enabled, "golden_ticket.enable");
-        if (const Value* minScore = v->find("min_score"))
+        if (const Value* minScore = v->find("min_score")) {
             cfg.goldenTicketMinScore = BoundedUInt(*minScore, "golden_ticket.min_score", 10, 100);
-        if (const Value* dedup = v->find("dedup_window_seconds"))
+            std::fprintf(stderr,
+                         "[edr-config] note: golden_ticket.min_score is accepted but not consumed "
+                         "(detector ctor has no min_score gating; the 55+ house band applies)\n");
+        }
+        if (const Value* dedup = v->find("dedup_window_seconds")) {
             cfg.goldenTicketDedupWindowSeconds = BoundedUInt(*dedup, "golden_ticket.dedup_window_seconds", 0, 86400);
+            std::fprintf(stderr,
+                         "[edr-config] note: golden_ticket.dedup_window_seconds is accepted but not "
+                         "consumed; use window_seconds which feeds the detector\n");
+        }
         if (const Value* capacity = v->find("state_capacity"))
             cfg.goldenTicketStateCapacity = BoundedUInt(*capacity, "golden_ticket.state_capacity", 16, 65536);
         if (const Value* w = v->find("window_seconds"))
@@ -2062,10 +2718,18 @@ static void ApplyValue(const jsonlite::Value& root, Config& cfg) {
         }
         if (const Value* enabled = v->find("enable"))
             cfg.hiddenArtifactsEnable = Boolean(*enabled, "hidden_artifacts.enable");
-        if (const Value* minScore = v->find("min_score"))
+        if (const Value* minScore = v->find("min_score")) {
             cfg.hiddenArtifactsMinScore = BoundedUInt(*minScore, "hidden_artifacts.min_score", 10, 100);
-        if (const Value* dedup = v->find("dedup_window_seconds"))
+            std::fprintf(stderr,
+                         "[edr-config] note: hidden_artifacts.min_score is accepted but not consumed "
+                         "(detector ctor has no min_score gating; the 55+ house band applies)\n");
+        }
+        if (const Value* dedup = v->find("dedup_window_seconds")) {
             cfg.hiddenArtifactsDedupWindowSeconds = BoundedUInt(*dedup, "hidden_artifacts.dedup_window_seconds", 0, 86400);
+            std::fprintf(stderr,
+                         "[edr-config] note: hidden_artifacts.dedup_window_seconds is accepted but not "
+                         "consumed; use window_seconds which feeds the detector\n");
+        }
         if (const Value* capacity = v->find("state_capacity"))
             cfg.hiddenArtifactsStateCapacity = BoundedUInt(*capacity, "hidden_artifacts.state_capacity", 16, 65536);
         if (const Value* w = v->find("window_seconds"))
@@ -2171,10 +2835,18 @@ static void ApplyValue(const jsonlite::Value& root, Config& cfg) {
         }
         if (const Value* enabled = v->find("enable"))
             cfg.inputSimulationEnable = Boolean(*enabled, "input_simulation.enable");
-        if (const Value* minScore = v->find("min_score"))
+        if (const Value* minScore = v->find("min_score")) {
             cfg.inputSimulationMinScore = BoundedUInt(*minScore, "input_simulation.min_score", 10, 100);
-        if (const Value* dedup = v->find("dedup_window_seconds"))
+            std::fprintf(stderr,
+                         "[edr-config] note: input_simulation.min_score is accepted but not consumed "
+                         "(detector ctor has no min_score gating; the 55+ house band applies)\n");
+        }
+        if (const Value* dedup = v->find("dedup_window_seconds")) {
             cfg.inputSimulationDedupWindowSeconds = BoundedUInt(*dedup, "input_simulation.dedup_window_seconds", 0, 86400);
+            std::fprintf(stderr,
+                         "[edr-config] note: input_simulation.dedup_window_seconds is accepted but not "
+                         "consumed; use window_seconds which feeds the detector\n");
+        }
         if (const Value* capacity = v->find("state_capacity"))
             cfg.inputSimulationStateCapacity = BoundedUInt(*capacity, "input_simulation.state_capacity", 16, 65536);
         if (const Value* w = v->find("window_seconds"))
@@ -2713,10 +3385,18 @@ static void ApplyValue(const jsonlite::Value& root, Config& cfg) {
         }
         if (const Value* enabled = v->find("enable"))
             cfg.wifiCredTheftEnable = Boolean(*enabled, "wifi_cred_theft.enable");
-        if (const Value* minScore = v->find("min_score"))
+        if (const Value* minScore = v->find("min_score")) {
             cfg.wifiCredTheftMinScore = BoundedUInt(*minScore, "wifi_cred_theft.min_score", 10, 100);
-        if (const Value* dedup = v->find("dedup_window_seconds"))
+            std::fprintf(stderr,
+                         "[edr-config] note: wifi_cred_theft.min_score is accepted but not consumed "
+                         "(detector ctor has no min_score gating; the 55+ house band applies)\n");
+        }
+        if (const Value* dedup = v->find("dedup_window_seconds")) {
             cfg.wifiCredTheftDedupWindowSeconds = BoundedUInt(*dedup, "wifi_cred_theft.dedup_window_seconds", 0, 86400);
+            std::fprintf(stderr,
+                         "[edr-config] note: wifi_cred_theft.dedup_window_seconds is accepted but not "
+                         "consumed; use window_seconds which feeds the detector\n");
+        }
         if (const Value* capacity = v->find("state_capacity"))
             cfg.wifiCredTheftStateCapacity = BoundedUInt(*capacity, "wifi_cred_theft.state_capacity", 16, 65536);
         if (const Value* w = v->find("window_seconds"))
@@ -2792,7 +3472,8 @@ static void ApplyValue(const jsonlite::Value& root, Config& cfg) {
             throw jsonlite::ParseError(
                 "config value 'health' must be an object");
         for (const auto& item : v->object) {
-            if (item.first != "enable" && item.first != "poll_seconds")
+            if (item.first != "enable" && item.first != "poll_seconds" &&
+                item.first != "dispatch_timing")
                 throw jsonlite::ParseError(
                     "unknown health value '" + item.first + "'");
         }
@@ -2801,6 +3482,26 @@ static void ApplyValue(const jsonlite::Value& root, Config& cfg) {
         if (const Value* poll = v->find("poll_seconds"))
             cfg.healthPollSeconds = BoundedUInt(
                 *poll, "health.poll_seconds", 30, 86400);
+        if (const Value* timing = v->find("dispatch_timing")) {
+            if (timing->type != jsonlite::Type::Object)
+                throw jsonlite::ParseError(
+                    "config value 'health.dispatch_timing' must be an object");
+            for (const auto& item : timing->object) {
+                if (item.first != "enable" && item.first != "slow_warn_us" &&
+                    item.first != "warn_cooldown_seconds")
+                    throw jsonlite::ParseError(
+                        "unknown health.dispatch_timing value '" + item.first + "'");
+            }
+            if (const Value* enabled = timing->find("enable"))
+                cfg.healthDispatchTimingEnable = Boolean(
+                    *enabled, "health.dispatch_timing.enable");
+            if (const Value* threshold = timing->find("slow_warn_us"))
+                cfg.healthDispatchSlowWarnUs = BoundedUInt(
+                    *threshold, "health.dispatch_timing.slow_warn_us", 0, 60000000);
+            if (const Value* cooldown = timing->find("warn_cooldown_seconds"))
+                cfg.healthDispatchWarnCooldownSeconds = BoundedUInt(
+                    *cooldown, "health.dispatch_timing.warn_cooldown_seconds", 0, 86400);
+        }
     }
     if (const Value* v = root.find("fileless_attack")) {
         if (v->type != jsonlite::Type::Object)
@@ -3529,6 +4230,103 @@ static void ApplyValue(const jsonlite::Value& root, Config& cfg) {
         if (const Value* enabled = v->find("enable"))
             cfg.localAccountEnable = Boolean(*enabled, "local_account.enable");
     }
+    if (const Value* v = root.find("reg_modify")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError(
+                "config value 'reg_modify' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable" &&
+                item.first != "min_score" &&
+                item.first != "dedup_window_seconds" &&
+                item.first != "state_capacity")
+                throw jsonlite::ParseError(
+                    "unknown reg_modify value '" + item.first + "'");
+        }
+        if (const Value* enabled = v->find("enable"))
+            cfg.regModifyEnable = Boolean(*enabled, "reg_modify.enable");
+        if (const Value* minScore = v->find("min_score"))
+            cfg.regModifyMinScore = BoundedUInt(
+                *minScore, "reg_modify.min_score", 10, 100);
+        if (const Value* dedup = v->find("dedup_window_seconds"))
+            cfg.regModifyDedupWindowSeconds = BoundedUInt(
+                *dedup, "reg_modify.dedup_window_seconds", 0, 86400);
+        if (const Value* capacity = v->find("state_capacity"))
+            cfg.regModifyStateCapacity = BoundedUInt(
+                *capacity, "reg_modify.state_capacity", 16, 65536);
+    }
+    if (const Value* v = root.find("wmi_exec")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError(
+                "config value 'wmi_exec' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable" &&
+                item.first != "min_score" &&
+                item.first != "dedup_window_seconds" &&
+                item.first != "state_capacity")
+                throw jsonlite::ParseError(
+                    "unknown wmi_exec value '" + item.first + "'");
+        }
+        if (const Value* enabled = v->find("enable"))
+            cfg.wmiExecEnable = Boolean(*enabled, "wmi_exec.enable");
+        if (const Value* minScore = v->find("min_score"))
+            cfg.wmiExecMinScore = BoundedUInt(
+                *minScore, "wmi_exec.min_score", 10, 100);
+        if (const Value* dedup = v->find("dedup_window_seconds"))
+            cfg.wmiExecDedupWindowSeconds = BoundedUInt(
+                *dedup, "wmi_exec.dedup_window_seconds", 0, 86400);
+        if (const Value* capacity = v->find("state_capacity"))
+            cfg.wmiExecStateCapacity = BoundedUInt(
+                *capacity, "wmi_exec.state_capacity", 16, 65536);
+    }
+    if (const Value* v = root.find("local_collect")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError(
+                "config value 'local_collect' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable" &&
+                item.first != "min_score" &&
+                item.first != "dedup_window_seconds" &&
+                item.first != "state_capacity")
+                throw jsonlite::ParseError(
+                    "unknown local_collect value '" + item.first + "'");
+        }
+        if (const Value* enabled = v->find("enable"))
+            cfg.localCollectEnable = Boolean(*enabled, "local_collect.enable");
+        if (const Value* minScore = v->find("min_score"))
+            cfg.localCollectMinScore = BoundedUInt(
+                *minScore, "local_collect.min_score", 10, 100);
+        if (const Value* dedup = v->find("dedup_window_seconds"))
+            cfg.localCollectDedupWindowSeconds = BoundedUInt(
+                *dedup, "local_collect.dedup_window_seconds", 0, 86400);
+        if (const Value* capacity = v->find("state_capacity"))
+            cfg.localCollectStateCapacity = BoundedUInt(
+                *capacity, "local_collect.state_capacity", 16, 65536);
+    }
+    if (const Value* v = root.find("lateral_transfer")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError(
+                "config value 'lateral_transfer' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable" &&
+                item.first != "min_score" &&
+                item.first != "dedup_window_seconds" &&
+                item.first != "state_capacity")
+                throw jsonlite::ParseError(
+                    "unknown lateral_transfer value '" + item.first + "'");
+        }
+        if (const Value* enabled = v->find("enable"))
+            cfg.lateralTransferEnable =
+                Boolean(*enabled, "lateral_transfer.enable");
+        if (const Value* minScore = v->find("min_score"))
+            cfg.lateralTransferMinScore = BoundedUInt(
+                *minScore, "lateral_transfer.min_score", 10, 100);
+        if (const Value* dedup = v->find("dedup_window_seconds"))
+            cfg.lateralTransferDedupWindowSeconds = BoundedUInt(
+                *dedup, "lateral_transfer.dedup_window_seconds", 0, 86400);
+        if (const Value* capacity = v->find("state_capacity"))
+            cfg.lateralTransferStateCapacity = BoundedUInt(
+                *capacity, "lateral_transfer.state_capacity", 16, 65536);
+    }
     if (const Value* v = root.find("defense_evasion")) {
         if (v->type != jsonlite::Type::Object)
             throw jsonlite::ParseError(
@@ -3844,6 +4642,171 @@ static void ApplyValue(const jsonlite::Value& root, Config& cfg) {
     if (const Value* v = root.find("rules_path")) {
         cfg.rulesPath = String(*v, "rules_path");
     }
+    if (const Value* v = root.find("rule_reload")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError(
+                "config value 'rule_reload' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable" && item.first != "poll_seconds")
+                throw jsonlite::ParseError(
+                    "unknown rule_reload value '" + item.first + "'");
+        }
+        if (const Value* enabled = v->find("enable"))
+            cfg.ruleReloadEnable = Boolean(*enabled, "rule_reload.enable");
+        if (const Value* poll = v->find("poll_seconds"))
+            cfg.ruleReloadPollSeconds = BoundedUInt(
+                *poll, "rule_reload.poll_seconds", 1, 86400);
+    }
+    if (const Value* v = root.find("threat_intel")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError(
+                "config value 'threat_intel' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable" && item.first != "feed_path" &&
+                item.first != "min_score" && item.first != "dedup_window_seconds" &&
+                item.first != "state_capacity" && item.first != "reload_poll_seconds")
+                throw jsonlite::ParseError(
+                    "unknown threat_intel value '" + item.first + "'");
+        }
+        if (const Value* value = v->find("enable"))
+            cfg.threatIntelEnable = Boolean(*value, "threat_intel.enable");
+        if (const Value* value = v->find("feed_path"))
+            cfg.threatIntelFeedPath = String(*value, "threat_intel.feed_path");
+        if (const Value* value = v->find("min_score"))
+            cfg.threatIntelMinScore = BoundedUInt(*value,
+                "threat_intel.min_score", 1, 100);
+        if (const Value* value = v->find("dedup_window_seconds"))
+            cfg.threatIntelDedupWindowSeconds = BoundedUInt(*value,
+                "threat_intel.dedup_window_seconds", 0, 86400);
+        if (const Value* value = v->find("state_capacity"))
+            cfg.threatIntelStateCapacity = BoundedUInt(*value,
+                "threat_intel.state_capacity", 16, 65536);
+        if (const Value* value = v->find("reload_poll_seconds"))
+            cfg.threatIntelReloadPollSeconds = BoundedUInt(*value,
+                "threat_intel.reload_poll_seconds", 0, 86400);
+    }
+    if (const Value* v = root.find("lateral_chain")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError(
+                "config value 'lateral_chain' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable" && item.first != "min_score" &&
+                item.first != "window_seconds" &&
+                item.first != "dedup_window_seconds" &&
+                item.first != "state_capacity")
+                throw jsonlite::ParseError(
+                    "unknown lateral_chain value '" + item.first + "'");
+        }
+        if (const Value* value = v->find("enable"))
+            cfg.lateralChainEnable = Boolean(*value, "lateral_chain.enable");
+        if (const Value* value = v->find("min_score"))
+            cfg.lateralChainMinScore = BoundedUInt(*value,
+                "lateral_chain.min_score", 1, 100);
+        if (const Value* value = v->find("window_seconds"))
+            cfg.lateralChainWindowSeconds = BoundedUInt(*value,
+                "lateral_chain.window_seconds", 1, 86400);
+        if (const Value* value = v->find("dedup_window_seconds"))
+            cfg.lateralChainDedupWindowSeconds = BoundedUInt(*value,
+                "lateral_chain.dedup_window_seconds", 0, 86400);
+        if (const Value* value = v->find("state_capacity"))
+            cfg.lateralChainStateCapacity = BoundedUInt(*value,
+                "lateral_chain.state_capacity", 16, 65536);
+    }
+    if (const Value* v = root.find("correlation")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError(
+                "config value 'correlation' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable" && item.first != "window_seconds" &&
+                item.first != "state_capacity" &&
+                item.first != "min_alerts_to_close" &&
+                item.first != "incident_path" &&
+                item.first != "max_records" &&
+                item.first != "rollup_enable" &&
+                item.first != "rollup_min_stage_count" &&
+                item.first != "rollup_min_score" &&
+                item.first != "rollup_state_capacity")
+                throw jsonlite::ParseError(
+                    "unknown correlation value '" + item.first + "'");
+        }
+        if (const Value* value = v->find("enable"))
+            cfg.correlationEnable = Boolean(*value, "correlation.enable");
+        if (const Value* value = v->find("window_seconds"))
+            cfg.correlationWindowSeconds = BoundedUInt(*value,
+                "correlation.window_seconds", 1, 86400);
+        if (const Value* value = v->find("state_capacity"))
+            cfg.correlationStateCapacity = BoundedUInt(*value,
+                "correlation.state_capacity", 16, 65536);
+        if (const Value* value = v->find("min_alerts_to_close"))
+            cfg.correlationMinAlertsToClose = BoundedUInt(*value,
+                "correlation.min_alerts_to_close", 1, 1000);
+        if (const Value* value = v->find("incident_path"))
+            cfg.correlationIncidentPath =
+                String(*value, "correlation.incident_path");
+        if (const Value* value = v->find("max_records"))
+            cfg.correlationMaxRecords = BoundedUInt(*value,
+                "correlation.max_records", 1, 100000000);
+        if (const Value* value = v->find("rollup_enable"))
+            cfg.correlationRollupEnable =
+                Boolean(*value, "correlation.rollup_enable");
+        if (const Value* value = v->find("rollup_min_stage_count"))
+            cfg.correlationRollupMinStageCount = BoundedUInt(*value,
+                "correlation.rollup_min_stage_count", 2, 64);
+        if (const Value* value = v->find("rollup_min_score"))
+            cfg.correlationRollupMinScore = BoundedUInt(*value,
+                "correlation.rollup_min_score", 0, 100);
+        if (const Value* value = v->find("rollup_state_capacity"))
+            cfg.correlationRollupStateCapacity = BoundedUInt(*value,
+                "correlation.rollup_state_capacity", 16, 65536);
+    }
+    if (const Value* v = root.find("eventlog_tamper")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError(
+                "config value 'eventlog_tamper' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable" &&
+                item.first != "min_score" &&
+                item.first != "dedup_window_seconds" &&
+                item.first != "state_capacity")
+                throw jsonlite::ParseError(
+                    "unknown eventlog_tamper value '" + item.first + "'");
+        }
+        if (const Value* enabled = v->find("enable"))
+            cfg.eventlogTamperEnable = Boolean(*enabled, "eventlog_tamper.enable");
+        if (const Value* minScore = v->find("min_score"))
+            cfg.eventlogTamperMinScore = BoundedUInt(
+                *minScore, "eventlog_tamper.min_score", 10, 100);
+        if (const Value* dedup = v->find("dedup_window_seconds"))
+            cfg.eventlogTamperDedupWindowSeconds = BoundedUInt(
+                *dedup, "eventlog_tamper.dedup_window_seconds", 0, 86400);
+        if (const Value* capacity = v->find("state_capacity"))
+            cfg.eventlogTamperStateCapacity = BoundedUInt(
+                *capacity, "eventlog_tamper.state_capacity", 16, 65536);
+    }
+    if (const Value* v = root.find("ssh_abuse")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError(
+                "config value 'ssh_abuse' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable" &&
+                item.first != "min_score" &&
+                item.first != "dedup_window_seconds" &&
+                item.first != "state_capacity")
+                throw jsonlite::ParseError(
+                    "unknown ssh_abuse value '" + item.first + "'");
+        }
+        if (const Value* enabled = v->find("enable"))
+            cfg.sshAbuseEnable = Boolean(*enabled, "ssh_abuse.enable");
+        if (const Value* minScore = v->find("min_score"))
+            cfg.sshAbuseMinScore = BoundedUInt(
+                *minScore, "ssh_abuse.min_score", 10, 100);
+        if (const Value* dedup = v->find("dedup_window_seconds"))
+            cfg.sshAbuseDedupWindowSeconds = BoundedUInt(
+                *dedup, "ssh_abuse.dedup_window_seconds", 0, 86400);
+        if (const Value* capacity = v->find("state_capacity"))
+            cfg.sshAbuseStateCapacity = BoundedUInt(
+                *capacity, "ssh_abuse.state_capacity", 16, 65536);
+    }
     if (const Value* v = root.find("reporter")) {
         if (v->type == jsonlite::Type::Object) {
             if (const Value* e = v->find("enable")) {
@@ -3852,8 +4815,48 @@ static void ApplyValue(const jsonlite::Value& root, Config& cfg) {
             if (const Value* u = v->find("url")) {
                 cfg.reporterUrl = String(*u, "reporter.url");
             }
+            if (cfg.reporterUrl.find('\0') != std::string::npos ||
+                cfg.reporterUrl.find('#') != std::string::npos ||
+                (cfg.reporterEnable && cfg.reporterUrl.empty())) {
+                throw jsonlite::ParseError(
+                    "enabled reporter requires a nonempty URL without NUL or fragment");
+            }
             if (const Value* k = v->find("api_key")) {
                 cfg.reporterApiKey = String(*k, "reporter.api_key");
+            }
+            if (const Value* spool = v->find("spool")) {
+                if (spool->type != jsonlite::Type::Object)
+                    throw jsonlite::ParseError("reporter.spool must be an object");
+                for (const auto& item : spool->object) {
+                    if (item.first != "enable" && item.first != "directory" &&
+                        item.first != "event_directory" && item.first != "max_records" &&
+                        item.first != "max_bytes" && item.first != "max_item_bytes")
+                        throw jsonlite::ParseError("unknown reporter.spool value '" + item.first + "'");
+                }
+                if (const Value* item = spool->find("enable"))
+                    cfg.reporterSpoolEnable = Boolean(*item, "reporter.spool.enable");
+                if (const Value* item = spool->find("directory"))
+                    cfg.reporterSpoolDirectory = ExpandedPath(*item, "reporter.spool.directory");
+                if (const Value* item = spool->find("event_directory"))
+                    cfg.reporterEventSpoolDirectory = ExpandedPath(*item, "reporter.spool.event_directory");
+                if (const Value* item = spool->find("max_records"))
+                    cfg.reporterSpoolMaxRecords = BoundedUInt(*item, "reporter.spool.max_records", 1, 1000);
+                if (const Value* item = spool->find("max_bytes"))
+                    cfg.reporterSpoolMaxBytes = BoundedUInt64(*item, "reporter.spool.max_bytes", 1, 64u * 1024u * 1024u);
+                if (const Value* item = spool->find("max_item_bytes"))
+                    cfg.reporterSpoolMaxItemBytes = BoundedUInt64(*item, "reporter.spool.max_item_bytes", 1, 4u * 1024u * 1024u);
+                if (cfg.reporterSpoolMaxItemBytes > cfg.reporterSpoolMaxBytes)
+                    throw jsonlite::ParseError("reporter spool item limit exceeds total bytes");
+                if (cfg.reporterSpoolEnable) {
+                    if (!cfg.reporterEnable || cfg.reporterUrl.empty())
+                        throw jsonlite::ParseError("durable reporter requires reporter.enable and url");
+                    const auto alertPath = SpoolDirectoryPath(cfg.reporterSpoolDirectory);
+                    const auto eventPath = SpoolDirectoryPath(cfg.reporterEventSpoolDirectory);
+                    if (CompareStringOrdinal(alertPath.c_str(), -1, eventPath.c_str(), -1, TRUE) == CSTR_EQUAL)
+                        throw jsonlite::ParseError("alert and event spool directories must differ");
+                    cfg.reporterSpoolDirectory = WideToUtf8(alertPath.c_str());
+                    cfg.reporterEventSpoolDirectory = WideToUtf8(eventPath.c_str());
+                }
             }
         } else {
             throw jsonlite::ParseError("config value 'reporter' must be an object");
@@ -3890,6 +4893,31 @@ static void ApplyValue(const jsonlite::Value& root, Config& cfg) {
             throw jsonlite::ParseError("syslog.enable requires syslog.host");
         }
     }
+    if (const Value* v = root.find("webhook")) {
+        if (v->type != jsonlite::Type::Object) {
+            throw jsonlite::ParseError("config value 'webhook' must be an object");
+        }
+        for (const auto& item : v->object) {
+            if (item.first != "enable" && item.first != "url" &&
+                item.first != "timeout_seconds" &&
+                item.first != "queue_capacity")
+                throw jsonlite::ParseError(
+                    "unknown webhook value '" + item.first + "'");
+        }
+        if (const Value* e = v->find("enable")) {
+            cfg.webhookEnable = Boolean(*e, "webhook.enable");
+        }
+        if (const Value* u = v->find("url")) {
+            cfg.webhookUrl = String(*u, "webhook.url");
+        }
+        if (const Value* t = v->find("timeout_seconds")) {
+            cfg.webhookTimeoutSeconds = BoundedUInt(*t, "webhook.timeout_seconds", 1, 60);
+        }
+        if (const Value* q = v->find("queue_capacity")) {
+            cfg.webhookQueueCapacity = static_cast<size_t>(
+                BoundedUInt(*q, "webhook.queue_capacity", 16, 65536));
+        }
+    }
     if (const Value* v = root.find("response_channel")) {
         if (v->type != jsonlite::Type::Object) {
             throw jsonlite::ParseError(
@@ -3900,6 +4928,8 @@ static void ApplyValue(const jsonlite::Value& root, Config& cfg) {
                 item.first != "enable_process_termination" &&
                 item.first != "enable_quarantine" &&
                 item.first != "enable_delete_file" &&
+                item.first != "enable_process_suspend" &&
+                item.first != "enable_process_resume" &&
                 item.first != "quarantine_dir" &&
                 item.first != "quarantine_max_file_bytes" &&
                 item.first != "command_key_file" &&
@@ -3920,6 +4950,12 @@ static void ApplyValue(const jsonlite::Value& root, Config& cfg) {
         if (const Value* e = v->find("enable_delete_file"))
             cfg.responseEnableDeleteFile = Boolean(
                 *e, "response_channel.enable_delete_file");
+        if (const Value* e = v->find("enable_process_suspend"))
+            cfg.responseEnableProcessSuspend = Boolean(
+                *e, "response_channel.enable_process_suspend");
+        if (const Value* e = v->find("enable_process_resume"))
+            cfg.responseEnableProcessResume = Boolean(
+                *e, "response_channel.enable_process_resume");
         if (const Value* q = v->find("quarantine_dir"))
             cfg.responseQuarantineDir = ExpandEnvStrings(
                 String(*q, "response_channel.quarantine_dir"));
@@ -3990,8 +5026,12 @@ static void ApplyValue(const jsonlite::Value& root, Config& cfg) {
                 cfg.autoResponseParentWhitelist.push_back(item.str);
             }
         }
-        if (const Value* k = v->find("enable_kill"))
+        if (const Value* k = v->find("enable_kill")) {
             cfg.autoResponseEnableKill = Boolean(*k, "auto_response.enable_kill");
+            std::fprintf(stderr,
+                         "[edr-config] note: auto_response.enable_kill is accepted but not consumed; "
+                         "auto-response kill is gated by response_channel.enable_process_termination\n");
+        }
         if (const Value* d = v->find("enable_delete_file"))
             cfg.autoResponseEnableDeleteFile = Boolean(
                 *d, "auto_response.enable_delete_file");

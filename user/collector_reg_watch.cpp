@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstring>
 #include <map>
 #include <string>
 #include <thread>
@@ -15,6 +16,35 @@ namespace edr {
 
 namespace {
 constexpr DWORD kMaxRegistryTelemetryBytes = 32 * 1024;
+/* ExtensionSettings is one JSON value covering every managed extension. Keep
+ * the normal registry telemetry budget for all other values, but allow this
+ * specific browser-policy value to remain parseable at a bounded size. */
+constexpr DWORD kMaxBrowserExtensionSettingsBytes = 256 * 1024;
+
+bool HasBrowserPolicyRoot(const std::string& prefix) {
+    static const char* const kBrowserPolicyRoots[] = {
+        "\\SOFTWARE\\Policies\\Google\\Chrome",
+        "\\SOFTWARE\\Policies\\Microsoft\\Edge",
+    };
+    for (const char* root : kBrowserPolicyRoots) {
+        const size_t rootLen = std::strlen(root);
+        for (size_t offset = 0; offset + rootLen <= prefix.size(); ++offset) {
+            if (_strnicmp(prefix.c_str() + offset, root, rootLen) != 0)
+                continue;
+            const size_t suffix = offset + rootLen;
+            if (suffix == prefix.size() || prefix[suffix] == '\\') return true;
+        }
+    }
+    return false;
+}
+
+DWORD RegistryTelemetryBudget(const std::string& prefix, const wchar_t* name) {
+    if (_wcsicmp(name, L"ExtensionSettings") == 0 &&
+        HasBrowserPolicyRoot(prefix)) {
+        return kMaxBrowserExtensionSettingsBytes;
+    }
+    return kMaxRegistryTelemetryBytes;
+}
 
 bool ValueAccepted(const std::vector<std::wstring>& filter,
                    const wchar_t* name) {
@@ -49,10 +79,14 @@ void ReadRegistrySnapshotValues(HKEY key, const std::string& prefix,
         name[nameLen] = L'\0';
         if (!ValueAccepted(valueFilter, name.data())) continue;
         std::string id = prefix + "\\" + WideToUtf8(name.data(), nameLen);
-        if (dataLen > kMaxRegistryTelemetryBytes) {
+        const DWORD budget = RegistryTelemetryBudget(prefix, name.data());
+        if (dataLen > budget) {
             out[id] = "<truncated:" + std::to_string(type) + ":" +
                 std::to_string(dataLen) + ">";
             continue;
+        }
+        if (data.size() < static_cast<size_t>(dataLen) + sizeof(wchar_t)) {
+            data.resize(static_cast<size_t>(dataLen) + sizeof(wchar_t));
         }
         DWORD queried = dataLen;
         std::fill(data.begin(), data.end(), static_cast<BYTE>(0));

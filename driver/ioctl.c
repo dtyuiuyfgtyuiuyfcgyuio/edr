@@ -159,14 +159,15 @@ NTSTATUS EdrDispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject,
     case IOCTL_EDR_KILL_PROCESS: {
         const VOID* input = Irp->AssociatedIrp.SystemBuffer;
         ULONG size = stack->Parameters.DeviceIoControl.InputBufferLength;
+        UINT32 pid = 0;
 
         if (EdrGetLifecycleState() != EDR_STATE_RUNNING) {
             status = STATUS_DEVICE_NOT_READY;
-        } else if (input == NULL || size != sizeof(HANDLE)) {
+        } else if (!EdrDecodeKillProcessRequest(input, size, &pid)) {
             status = STATUS_INVALID_PARAMETER;
         } else {
             status = EdrKillProcessForResponse(
-                *(const HANDLE*)input,
+                (HANDLE)(ULONG_PTR)pid,
                 PsGetCurrentProcessId());
         }
         break;

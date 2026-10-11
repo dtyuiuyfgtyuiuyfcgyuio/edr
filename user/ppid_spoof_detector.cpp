@@ -59,15 +59,6 @@ PpidSpoofDetector::PpidSpoofDetector(bool enabled, uint32_t minScore,
 
     auto& winlogonParents = m_expectedParents["winlogon.exe"];
     winlogonParents.insert("services.exe");
-
-    /* Shells / interpreters / LOLBins that should not be direct parents
-     * of protected system binaries. */
-    for (const char* shell : {
-             "cmd.exe", "powershell.exe", "pwsh.exe", "wscript.exe",
-             "cscript.exe", "mshta.exe", "rundll32.exe", "regsvr32.exe",
-             "certutil.exe", "bitsadmin.exe", "msbuild.exe",
-             "installutil.exe", "wmic.exe"})
-        m_shellBinaries.insert(shell);
 }
 
 /* static */
@@ -91,22 +82,6 @@ bool PpidSpoofDetector::Analyze(const std::string& rawParent,
             }
         }
 
-        /* Signal 2: shell/LOLBin spawning a protected system binary. */
-        if (!rawParent.empty()) {
-            const std::string parentBase = LowerAscii(Basename(rawParent));
-            if (m_shellBinaries.count(parentBase) != 0 &&
-                expectedIt != m_expectedParents.end()) {
-                /* Already scored 90 above if in expectedParents with wrong
-                 * parent; this catches shells spawning any system binary. */
-                if (expectedIt == m_expectedParents.end() ||
-                    expectedIt->second.count(
-                        LowerAscii(Basename(rawParent))) == 0) {
-                    *out = Finding{80,
-                        "shell interpreter spawning protected process"};
-                    return true;
-                }
-            }
-        }
     }
 
     /* Signal 3: user-mode process claiming PID 0 or PID 4 as parent. */

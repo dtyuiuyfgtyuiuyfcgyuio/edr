@@ -1,6 +1,16 @@
 #include "event_bus.h"
+#include <cstdio>
+#include <optional>
 
 namespace edr {
+
+static void AcknowledgeConsumption(const Event& event, bool accepted) noexcept {
+    if (!event.onConsumed) return;
+    try { event.onConsumed(accepted); }
+    catch (...) {
+        std::fprintf(stderr, "[edr-bus] consumption acknowledgment failed\n");
+    }
+}
 
 static void AppendField(std::string& key, const Event& ev, const char* name) {
     auto it = ev.fields.find(name);
@@ -9,15 +19,49 @@ static void AppendField(std::string& key, const Event& ev, const char* name) {
     }
 }
 
-bool SemanticDeduplicator::IsDuplicate(const Event& ev) {
-    std::string identity = ev.processIdentity;
-    if (identity.empty() && ev.pid != 0 && ev.processStartTime100ns != 0) {
-        identity = std::to_string(ev.pid) + "@" +
-                   std::to_string(ev.processStartTime100ns);
+static std::string LowerAscii(std::string value) {
+    for (char& ch : value) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
     }
-    if (identity.empty()) return false;
+    return value;
+}
 
-    std::string key = std::to_string(ev.type) + "|process=" + identity;
+static bool IsBarePidIdentity(const std::string& identity) {
+    const std::string lower = LowerAscii(identity);
+    if (lower.rfind("pid:", 0) == 0) return true;
+    if (lower.empty()) return false;
+    for (unsigned char ch : lower) {
+        if (ch < '0' || ch > '9') return false;
+    }
+    return true;
+}
+
+static std::string FieldValue(const Event& ev, const char* name) {
+    auto it = ev.fields.find(name);
+    return it == ev.fields.end() ? std::string() : it->second;
+}
+
+static std::string SemanticKey(const Event& ev) {
+    std::string identity;
+    if (ev.pid != 0 && ev.processStartTime100ns != 0) {
+        /* This provider-neutral identity makes Sysmon GUIDs and ETW's
+         * sequence/PID identities converge only on exact instance evidence. */
+        identity = "pid:" + std::to_string(ev.pid) + "@" +
+                   std::to_string(ev.processStartTime100ns);
+    } else if (!ev.processIdentity.empty() &&
+               !IsBarePidIdentity(ev.processIdentity)) {
+        /* Provider-scoped opaque identity is a fallback. Only exact
+         * PID+creation time above can canonicalize across providers. */
+        std::string source = ev.source;
+        if (source.empty()) source = FieldValue(ev, field::kSource);
+        identity = "opaque:" + LowerAscii(source) + ":" +
+                   ev.processIdentity;
+    }
+    if (identity.empty()) return {};
+
+    std::string key = std::to_string(ev.type) + "|endpoint=" +
+                      LowerAscii(FieldValue(ev, field::kEndpointId)) +
+                      "|process=" + identity;
     size_t semanticLength = key.size();
     switch (ev.type) {
     case 1:
@@ -189,7 +233,17 @@ bool SemanticDeduplicator::IsDuplicate(const Event& ev) {
         AppendField(key, ev, field::kAccountType);
         break;
     }
-    if (key.size() == semanticLength) return false;
+    return key.size() == semanticLength ? std::string() : key;
+}
+
+void SemanticDeduplicator::Forget(const Event& ev) {
+    const auto key = SemanticKey(ev);
+    if (!key.empty()) m_seen.erase(key);
+}
+
+bool SemanticDeduplicator::IsDuplicate(const Event& ev) {
+    const auto key = SemanticKey(ev);
+    if (key.empty()) return false;
 
     constexpr uint64_t kWindow = 2ULL * 10000000ULL;
     constexpr size_t kMaxEntries = 4096;
@@ -223,13 +277,18 @@ void EventBus::Start(ISink* sink) {
 }
 
 void EventBus::Stop() {
+    std::deque<QueuedEvent> abandoned;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (!m_thread.joinable()) {
-            return;
+            abandoned.swap(m_queue);
+            m_stats.abandoned += abandoned.size();
+            m_dropped.fetch_add(abandoned.size());
+        } else {
+            m_stop.store(true);
         }
-        m_stop.store(true);
     }
+    for (const auto& item : abandoned) AcknowledgeConsumption(item.event, false);
     m_cv.notify_all();
     if (m_thread.joinable()) {
         m_thread.join();
@@ -238,22 +297,49 @@ void EventBus::Stop() {
 
 bool EventBus::Push(const Event& ev) {
     bool dropped = false;
+    std::optional<Event> evicted;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (m_queue.size() >= m_capacity) {
-            m_queue.pop_front();
+        if (m_capacity == 0) {
             m_dropped.fetch_add(1);
+            ++m_stats.overflowDropped;
             dropped = true;
+            evicted = ev;
+        } else {
+            if (m_queue.size() >= m_capacity) {
+                evicted = std::move(m_queue.front().event);
+                m_queue.pop_front();
+                m_dropped.fetch_add(1);
+                ++m_stats.overflowDropped;
+                dropped = true;
+            }
+            m_queue.push_back({ev, std::chrono::steady_clock::now()});
+            if (m_queue.size() > m_stats.highWatermark)
+                m_stats.highWatermark = m_queue.size();
         }
-        m_queue.push_back(ev);
     }
+    if (evicted) AcknowledgeConsumption(*evicted, false);
     m_cv.notify_one();
     return !dropped;
 }
 
 size_t EventBus::Pending() const {
-    std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(m_mutex));
+    std::lock_guard<std::mutex> lock(m_mutex);
     return m_queue.size();
+}
+
+EventBusStats EventBus::SnapshotStats() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    EventBusStats sample = m_stats;
+    sample.capacity = m_capacity;
+    sample.pending = m_queue.size();
+    sample.dropped = m_dropped.load();
+    if (!m_queue.empty()) {
+        const auto age = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - m_queue.front().enqueued).count();
+        sample.oldestPendingMs = age > 0 ? static_cast<uint64_t>(age) : 0;
+    }
+    return sample;
 }
 
 void EventBus::ConsumerLoop() {
@@ -265,15 +351,40 @@ void EventBus::ConsumerLoop() {
             if (m_stop.load() && m_queue.empty()) {
                 return;
             }
-            ev = std::move(m_queue.front());
+            ev = std::move(m_queue.front().event);
             m_queue.pop_front();
+            m_stats.inFlight = 1;
         }
         if (m_deduplicator.IsDuplicate(ev)) {
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                m_stats.inFlight = 0;
+                ++m_stats.consumed;
+                ++m_stats.deduplicated;
+            }
+            AcknowledgeConsumption(ev, true);
             continue;
         }
-        if (m_sink != nullptr) {
-            m_sink->OnEvent(ev);
+        bool consumed = false;
+        try {
+            if (m_sink != nullptr) {
+                m_sink->OnEvent(ev);
+                consumed = true;
+            }
+        } catch (...) {
+            std::fprintf(stderr, "[edr-bus] consumer failed; event not acknowledged\n");
         }
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_stats.inFlight = 0;
+            if (consumed) ++m_stats.consumed;
+            else {
+                ++m_stats.consumerFailed;
+                m_dropped.fetch_add(1);
+            }
+        }
+        if (!consumed) m_deduplicator.Forget(ev);
+        AcknowledgeConsumption(ev, consumed);
     }
 }
 
@@ -336,6 +447,7 @@ const char* EventTypeName(uint16_t type) {
     case 55: return "ETW_TAMPER";
     case 56: return "RAT_ANALYZER";
     case 57: return "RDP_SESSION";
+    case 58: return "INCIDENT_CORRELATED";
     default: return "UNKNOWN";
     }
 }

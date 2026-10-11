@@ -97,19 +97,22 @@ void TestChainScoreChromePowerShell() {
 void TestRarePairAndWhitelist() {
     edr::BehaviorEnricher enricher(8192, 300, 60, 4194304);
 
-    /* Rare pair (notepad -> app.exe) scores 25 + 10 on first sighting. */
+    /* Rare pair (notepad -> app.exe) scores 25 + 10 on first sighting. That
+     * is 35 - below the 55 SUSPICIOUS bar - so the enricher withholds the
+     * field entirely; a sub-55 chain is telemetry, not a detection, and no
+     * rule reads it (EDR-081 needs >=60, EDR-135 needs >=55). */
     edr::Event rare1 = ProcessStart(2001, 900,
         "C:\\Program Files\\Legit\\app.exe",
         "C:\\Windows\\System32\\notepad.exe", 1000);
     enricher.Enrich(rare1);
-    BE_CHECK(rare1.fields.at(edr::field::kChainScore) == "35");
+    BE_CHECK(rare1.fields.find(edr::field::kChainScore) ==
+             rare1.fields.end());
     edr::Event rare2 = rare1;
     rare2.pid = 2002;
     rare2.ts100ns = 2000;
     enricher.Enrich(rare2);
-    BE_CHECK(rare2.fields.at(edr::field::kChainScore) == "25");
-    BE_CHECK(rare2.fields.at(edr::field::kChainReasons) ==
-             "rare_parent_child");
+    BE_CHECK(rare2.fields.find(edr::field::kChainScore) ==
+             rare2.fields.end());
 
     /* Whitelisted pairs contribute nothing. */
     edr::Event svc = ProcessStart(2003, 400,
@@ -142,14 +145,14 @@ void TestRarePairAndWhitelist() {
     BE_CHECK(chrome2.fields.find(edr::field::kChainScore) ==
              chrome2.fields.end());
 
-    /* User-writable launch adds +15 even for a whitelisted pair. */
+    /* User-writable launch adds +15 even for a whitelisted pair - still 15,
+     * so still below the bar and still withheld. */
     edr::Event userWritable = ProcessStart(2008, 2005,
         "C:\\Users\\alice\\AppData\\Local\\Vendor\\app.exe",
         "C:\\Windows\\explorer.exe", 8000);
     enricher.Enrich(userWritable);
-    BE_CHECK(userWritable.fields.at(edr::field::kChainScore) == "15");
-    BE_CHECK(userWritable.fields.at(edr::field::kChainReasons) ==
-             "user_writable_dir");
+    BE_CHECK(userWritable.fields.find(edr::field::kChainScore) ==
+             userWritable.fields.end());
 }
 
 void TestLruEviction() {
@@ -166,11 +169,14 @@ void TestLruEviction() {
     BE_CHECK(enricher.ParentChildCount() == 2);
 
     /* The oldest pair (par -> one) was evicted, so its first_seen bonus
-     * applies again when it reappears. */
+     * applies again when it reappears. The resulting 35 is still below the
+     * 55 bar, so the field stays withheld - the eviction is observable via
+     * the pair count alone. */
     edr::Event reFirst = ProcessStart(3004, 1,
         "C:\\Tools\\one.exe", "C:\\Tools\\par.exe", 4000);
     enricher.Enrich(reFirst);
-    BE_CHECK(reFirst.fields.at(edr::field::kChainScore) == "35");
+    BE_CHECK(reFirst.fields.find(edr::field::kChainScore) ==
+             reFirst.fields.end());
 }
 
 void TestLsassReadBurst() {
@@ -280,11 +286,12 @@ void TestUserWritablePathSystemExclusion() {
              sysTemp.fields.end());
 
     /* A genuinely user-writable temp location still scores (+15 for a
-     * whitelisted ppid=4 pair). */
+     * whitelisted ppid=4 pair) - but 15 is below the 55 bar, so withheld. */
     edr::Event userTemp = ProcessStart(4302, 4,
         "C:\\Users\\alice\\AppData\\Local\\Temp\\setup.exe", "", 2000);
     enricher.Enrich(userTemp);
-    BE_CHECK(userTemp.fields.at(edr::field::kChainScore) == "15");
+    BE_CHECK(userTemp.fields.find(edr::field::kChainScore) ==
+             userTemp.fields.end());
 }
 
 void TestBehaviorEnrichConfigStrictAtomic() {
@@ -363,13 +370,15 @@ void TestEdr081EnricherPipeline() {
     engine.OnEvent(negative);
     BE_CHECK(!Has(hits, "EDR-081"));
 
-    /* Negative: low score stays below the threshold. */
+    /* Negative: low score is withheld by the enricher, so there is no field
+     * for the engine to read at all. */
     hits.clear();
     edr::Event low = ProcessStart(5003, 300,
         "C:\\Program Files\\Legit\\app.exe",
         "C:\\Windows\\System32\\notepad.exe", 3000);
     enricher.Enrich(low);
-    BE_CHECK(low.fields.at(edr::field::kChainScore) == "35");
+    BE_CHECK(low.fields.find(edr::field::kChainScore) ==
+             low.fields.end());
     engine.OnEvent(low);
     BE_CHECK(!Has(hits, "EDR-081"));
 
@@ -379,6 +388,10 @@ void TestEdr081EnricherPipeline() {
     direct.type = EDR_EVT_PROCESS_START;
     direct.fields[edr::field::kType] = "PROCESS_START";
     direct.fields[edr::field::kChainScore] = "45";
+    engine.OnEvent(direct);
+    BE_CHECK(!Has(hits, "EDR-081"));
+    hits.clear();
+    direct.fields[edr::field::kChainScore] = "54";
     engine.OnEvent(direct);
     BE_CHECK(!Has(hits, "EDR-081"));
     hits.clear();

@@ -73,7 +73,9 @@ private:
     void ProcessAlert(const Alert& alert);
     void EmitFollowUp(const Alert& alert, const std::string& status,
                       const std::string& requestId,
-                      const std::string& evidencePath = {});
+                      const std::string& evidencePath = {},
+                      const std::string& actionStatus = {},
+                      const std::string& auditWritten = {});
 
     ExecuteFn m_executeFn;
     DeleteFileExecuteFn m_deleteFileFn;

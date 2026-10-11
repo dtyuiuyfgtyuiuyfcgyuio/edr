@@ -23,7 +23,7 @@ namespace edr {
 constexpr uint32_t kResponseMaxPayload = 16 * 1024;
 
 struct ResponseRequest {
-    enum class Kind { Readiness, Terminate, Quarantine, Isolation, IsolationStatus, DeleteFile } kind = Kind::Readiness;
+    enum class Kind { Readiness, Terminate, Quarantine, RestoreQuarantine, Isolation, IsolationStatus, DeleteFile, Suspend, Resume } kind = Kind::Readiness;
     std::string requestId;
     std::string timestamp;
     std::string reason;
@@ -31,6 +31,7 @@ struct ResponseRequest {
     std::string createTime100ns;
     std::string path;
     std::string sha256Hex;
+    std::string sourceRequestId;
     uint32_t maxTreeSize = 0;
     bool suspendBeforeTerminate = false;
     uint32_t maxTreeDepth = 0;
@@ -59,6 +60,12 @@ using IsolationHandler = std::function<ResponseIsolationResult(
     const std::string& allowedPorts)>;
 using IsolationStatusHandler = std::function<HostIsolationStatus()>;
 
+struct ResponseAuditState {
+    bool available = false;
+    bool pending = false;
+    bool writable = false;
+};
+
 bool LoadResponseCommandKey(const std::string& path,
                             std::vector<unsigned char>& key,
                             std::string& error);
@@ -75,7 +82,9 @@ bool ParseResponseRequest(const std::string& payload, uint64_t nowFileTime,
 
 class ResponseAuditLedger : public IResponseActionAudit, public IQuarantineAudit {
 public:
-    ResponseAuditLedger();
+    using WriteFn = std::function<bool(HANDLE, const std::string&)>;
+
+    explicit ResponseAuditLedger(WriteFn writeFn = {});
     ~ResponseAuditLedger();
     bool Open(const std::string& path, std::string& error);
     bool AcceptDryRun(const ResponseRequest& request, const std::string& action,
@@ -87,12 +96,27 @@ public:
                  std::string& error) override;
     bool Outcome(const ResponseActionResult& result,
                  std::string& error) override;
+    bool AttemptAction(const ResponseActionRequest& request,
+                       const char* action,
+                       std::string& error) override;
+    bool OutcomeAction(const ResponseActionResult& result,
+                       const char* action,
+                       std::string& error) override;
     bool AttemptQuarantine(const QuarantineRequest& request,
                            const std::string& sha256,
                            std::string& error) override;
     bool OutcomeQuarantine(const QuarantineRequest& request,
                            const QuarantineResult& result,
                            std::string& error) override;
+    bool AttemptRestore(const QuarantineRestoreRequest& request,
+                        const std::string& originalPath,
+                        const std::string& quarantinePath,
+                        const std::string& sha256,
+                        const std::string& sidecarSha256,
+                        std::string& error) override;
+    bool OutcomeRestore(const QuarantineRestoreRequest& request,
+                        const QuarantineRestoreResult& result,
+                        std::string& error) override;
     bool AttemptIsolation(const ResponseRequest& request, std::string& error);
     bool OutcomeIsolation(const ResponseRequest& request,
                           const ResponseIsolationResult& result,
@@ -102,14 +126,23 @@ public:
     bool OutcomeDeleteFile(const DeleteFileResult& result,
                            std::string& error) override;
     bool Contains(const std::string& requestId) const;
+    ResponseAuditState State() const;
     void Close();
 
 private:
+    bool AppendLine(const std::string& line);
+    void CloseLocked();
     HANDLE file_;
+    WriteFn writeFn_;
     mutable std::mutex mutex_;
     std::unordered_set<std::string> ids_;
     std::deque<std::string> recentIds_;
     bool pendingAttempt_ = false;
+    bool writeFailed_ = false;
+    std::string pendingRequestId_;
+    std::string pendingAction_;
+    uint64_t auditChainSeq_ = 0;
+    std::string auditChainPrev_ = std::string(64,'0');
 };
 
 class ResponseServer {
@@ -122,7 +155,9 @@ public:
                const std::string& quarantineDir = "",
                uint64_t quarantineMaxFileBytes = 268435456ULL,
                uint32_t maxTreeSize = 32,
-               bool enableDeleteFile = false);
+               bool enableDeleteFile = false,
+               bool enableProcessSuspend = false,
+               bool enableProcessResume = false);
     void Stop();
 
     /* Synchronous in-process terminate (auto-response). False (result
@@ -136,6 +171,11 @@ public:
      * untouched) when real file deletion is unavailable. */
     bool ExecuteDeleteFile(const DeleteFileRequest& request,
                            DeleteFileResult& result);
+
+    bool ExecuteSuspend(const ResponseActionRequest& request,
+                        ResponseActionResult& result);
+    bool ExecuteResume(const ResponseActionRequest& request,
+                       ResponseActionResult& result);
 
     /* Register a handler for host isolation commands received via the
      * response channel.  The handler is called with (enable, managementIp,

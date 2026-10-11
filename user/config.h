@@ -12,6 +12,10 @@
 namespace edr {
 
 struct Config {
+    /* Opt-in Event Log replay; default retains future-only subscriptions. */
+    bool eventLogReplayEnable = false;
+    std::string eventLogReplayCheckpointDirectory;
+    uint32_t eventLogReplayMaxPendingRecords = 0;
     /* Sources */
     bool enableDriverCollector = true;
     bool enableFileFallback = true;
@@ -113,6 +117,26 @@ struct Config {
     uint32_t ppidSpoofMinScore = 55;
     uint32_t ppidSpoofDedupWindowSeconds = 300;
     size_t ppidSpoofStateCapacity = 2048;
+    /* Network discovery burst detector (T1018/T1049; opt-in). */
+    bool netDiscoveryEnable = false;
+    uint32_t netDiscoveryMinScore = 55;
+    uint32_t netDiscoveryWindowSeconds = 300;
+    uint32_t netDiscoveryBurstThreshold = 4;
+    uint32_t netDiscoveryDedupWindowSeconds = 300;
+    size_t netDiscoveryStateCapacity = 1024;
+    /* Per-actor host profiling breadth detector (T1007/T1012/T1016/T1018/
+     * T1069/T1082/T1087; opt-in). */
+    bool hostProfileEnable = false;
+    uint32_t hostProfileMinScore = 55;
+    uint32_t hostProfileWindowSeconds = 300;
+    uint32_t hostProfileMinCategories = 3;
+    uint32_t hostProfileDedupWindowSeconds = 300;
+    size_t hostProfileStateCapacity = 1024;
+    /* Private key theft detector (T1552.004; opt-in). */
+    bool privateKeyEnable = false;
+    uint32_t privateKeyMinScore = 55;
+    uint32_t privateKeyDedupWindowSeconds = 300;
+    size_t privateKeyStateCapacity = 1024;
     /* AV / EDR tampering detector (T1562.001; opt-in). */
     bool avTamperEnable = false;
     uint32_t avTamperMinScore = 55;
@@ -196,6 +220,10 @@ struct Config {
     /* Agent health heartbeat (observability only; opt-in). */
     bool healthEnable = false;
     uint32_t healthPollSeconds = 300;
+    /* Effective only with healthEnable; defaults preserve existing timing. */
+    bool healthDispatchTimingEnable = true;
+    uint32_t healthDispatchSlowWarnUs = 50000;
+    uint32_t healthDispatchWarnCooldownSeconds = 30;
     /* Fileless attack detector (PS/WMI in-memory techniques; opt-in). */
     bool filelessEnable = false;
     uint32_t filelessMinScore = 55;
@@ -334,6 +362,46 @@ struct Config {
     uint32_t mshtaAbuseMinScore = 55;
     uint32_t mshtaAbuseDedupWindowSeconds = 300;
     size_t mshtaAbuseStateCapacity = 1024;
+    /* .NET registration proxy execution detector (T1218.009; opt-in). */
+    bool dotnetProxyExecEnable = false;
+    uint32_t dotnetProxyExecMinScore = 55;
+    uint32_t dotnetProxyExecDedupWindowSeconds = 300;
+    size_t dotnetProxyExecStateCapacity = 1024;
+    /* WslAbuseDetector (T1202; opt-in). */
+    bool wslAbuseEnable = false;
+    uint32_t wslAbuseMinScore = 55;
+    uint32_t wslAbuseDedupWindowSeconds = 300;
+    size_t wslAbuseStateCapacity = 1024;
+    /* SoftwareDiscoveryDetector (T1518/T1518.001; opt-in). */
+    bool softwareDiscoveryEnable = false;
+    uint32_t softwareDiscoveryMinScore = 55;
+    uint32_t softwareDiscoveryWindowSeconds = 300;
+    uint32_t softwareDiscoveryMinCategories = 2;
+    uint32_t softwareDiscoveryDedupWindowSeconds = 300;
+    size_t softwareDiscoveryStateCapacity = 1024;
+    /* NetShareDiscoveryDetector (T1135; opt-in). */
+    bool netShareDiscoveryEnable = false;
+    uint32_t netShareDiscoveryMinScore = 55;
+    uint32_t netShareDiscoveryWindowSeconds = 300;
+    uint32_t netShareDiscoveryMinCommands = 3;
+    uint32_t netShareDiscoveryDedupWindowSeconds = 300;
+    size_t netShareDiscoveryStateCapacity = 1024;
+    /* NonstandardPortEgressDetector (T1095/T1571; opt-in). */
+    bool nonstandardPortEgressEnable = false;
+    uint32_t nonstandardPortEgressMinScore = 55;
+    uint32_t nonstandardPortEgressWindowSeconds = 300;
+    uint32_t nonstandardPortEgressDedupWindowSeconds = 300;
+    size_t nonstandardPortEgressStateCapacity = 1024;
+    /* MsdtAbuseDetector (T1203; opt-in). */
+    bool msdtAbuseEnable = false;
+    uint32_t msdtAbuseMinScore = 55;
+    uint32_t msdtAbuseDedupWindowSeconds = 300;
+    size_t msdtAbuseStateCapacity = 1024;
+    /* IsoMountDetector (T1553.005; opt-in). */
+    bool isoMountEnable = false;
+    uint32_t isoMountMinScore = 55;
+    uint32_t isoMountDedupWindowSeconds = 300;
+    size_t isoMountStateCapacity = 1024;
     bool psProfileEnable = false;
     uint32_t psProfileMinScore = 55;
     uint32_t psProfileDedupWindowSeconds = 300;
@@ -596,6 +664,34 @@ struct Config {
     bool shareChangeEnable = false;
     /* Local account detector (T1136.001 / T1098.001; opt-in). */
     bool localAccountEnable = false;
+    /* Security-control registry tamper detector (T1112; opt-in).
+     * UAC / LSA / SMB signing / machine PowerShell policy / SmartScreen
+     * downgrades, with same-host multi-key breadth escalation. */
+    bool regModifyEnable = false;
+    uint32_t regModifyMinScore = 55;
+    uint32_t regModifyDedupWindowSeconds = 300;
+    size_t regModifyStateCapacity = 1024;
+    /* WMI/CIM execution detector (T1047; opt-in).
+     * wmic process call create, /node: remote execution, PowerShell
+     * Invoke-CimMethod/Invoke-WmiMethod Create and Win32_Process.Create. */
+    bool wmiExecEnable = false;
+    uint32_t wmiExecMinScore = 55;
+    uint32_t wmiExecDedupWindowSeconds = 300;
+    size_t wmiExecStateCapacity = 1024;
+    /* Local bulk collection / staging detector (T1005; opt-in).
+     * Profile-directory enumeration + copy to a staging path, profile
+     * packaging, and short-window document READ bursts. */
+    bool localCollectEnable = false;
+    uint32_t localCollectMinScore = 55;
+    uint32_t localCollectDedupWindowSeconds = 300;
+    size_t localCollectStateCapacity = 1024;
+    /* Lateral tool transfer detector (T1570; opt-in).
+     * Remote-share tool pull/push, remote payload execution, esentutl UNC
+     * copies and PowerShell -FromSession transfers. */
+    bool lateralTransferEnable = false;
+    uint32_t lateralTransferMinScore = 55;
+    uint32_t lateralTransferDedupWindowSeconds = 300;
+    size_t lateralTransferStateCapacity = 1024;
     /* Behavior enrichment (chain scoring + LSASS read bursts; opt-in). */
     bool behaviorEnrichEnable = false;
     uint32_t behaviorEnrichStateCapacity = 8192;
@@ -842,6 +938,12 @@ struct Config {
     bool reporterEnable = false;
     std::string reporterUrl; /* e.g. http://127.0.0.1:8080/ingest */
     std::string reporterApiKey; /* optional API key for auth */
+    bool reporterSpoolEnable = false;
+    std::string reporterSpoolDirectory;
+    std::string reporterEventSpoolDirectory;
+    uint32_t reporterSpoolMaxRecords = 1000;
+    uint64_t reporterSpoolMaxBytes = 16u * 1024u * 1024u;
+    uint64_t reporterSpoolMaxItemBytes = 1024u * 1024u;
 
     /* Syslog forwarder (off by default). RFC 5424 over UDP. */
     bool syslogEnable = false;
@@ -850,11 +952,19 @@ struct Config {
     uint8_t syslogFacility = 16; /* local0 (0..23) */
     std::string syslogHostname;  /* empty: use computer name */
 
+    /* Alert webhook (off by default). POSTs each alert envelope to a SOAR/SIEM. */
+    bool webhookEnable = false;
+    std::string webhookUrl;            /* e.g. http://127.0.0.1:9000/alerts */
+    uint32_t webhookTimeoutSeconds = 5;
+    size_t webhookQueueCapacity = 256;
+
     /* Authenticated local response channel (both switches default off). */
     bool responseChannelEnable = false;
     bool responseEnableProcessTermination = false;
     bool responseEnableQuarantine = false;
     bool responseEnableDeleteFile = false;
+    bool responseEnableProcessSuspend = false;
+    bool responseEnableProcessResume = false;
     std::string responseQuarantineDir;
     uint64_t responseQuarantineMaxFileBytes = 268435456ULL;
     std::string responsePipeName = R"(\\.\pipe\edr-response-v1)";
@@ -882,9 +992,124 @@ struct Config {
     bool procEtwUserSid = false;
     bool enableSysmonNamedPipe = false;
 
+    /* Threat intelligence feed matching (opt-in; operator-supplied IoCs). */
+    bool threatIntelEnable = false;
+    std::string threatIntelFeedPath = "rules\\threat_intel.json";
+    uint32_t threatIntelMinScore = 55;
+    uint32_t threatIntelDedupWindowSeconds = 300;
+    size_t threatIntelStateCapacity = 4096;
+    uint32_t threatIntelReloadPollSeconds = 0; // 0 disables event-driven feed polling
+
+    /* Lateral movement chain correlator (multi-vector; opt-in). */
+    bool lateralChainEnable = false;
+    uint32_t lateralChainMinScore = 55;
+    uint32_t lateralChainWindowSeconds = 600;
+    uint32_t lateralChainDedupWindowSeconds = 300;
+    size_t lateralChainStateCapacity = 4096;
+
+    /* Alert correlation into incidents + kill-chain graph (opt-in). Purely
+     * additive: it groups alerts and never triggers response actions. */
+    bool correlationEnable = false;
+    uint32_t correlationWindowSeconds = 1800;
+    uint32_t correlationStateCapacity = 2048;
+    uint32_t correlationMinAlertsToClose = 2;
+    /* Kill-chain roll-up: republish an incident onto the bus once it crosses
+     * the campaign band so a rule (EDR-443) can alert on the campaign, not
+     * just its parts. Keep rollup_min_* aligned with that rule's thresholds -
+     * lowering the rule below these values has no effect, because no
+     * roll-up event is published for a smaller incident. */
+    bool correlationRollupEnable = true;
+    uint32_t correlationRollupMinStageCount = 4;
+    uint32_t correlationRollupMinScore = 85;
+    size_t correlationRollupStateCapacity = 1024;
+    /* Durable incident records. Empty disables persistence; only meaningful
+     * when correlationEnable is on, since incidents come from the correlator. */
+    std::string correlationIncidentPath = "incidents.jsonl";
+    uint32_t correlationMaxRecords = 100000;
+
+    /* Eventlog tamper detector (T1070.001/T1562.002; opt-in). */
+    bool eventlogTamperEnable = false;
+    uint32_t eventlogTamperMinScore = 55;
+    uint32_t eventlogTamperDedupWindowSeconds = 300;
+    size_t eventlogTamperStateCapacity = 1024;
+    /* SSH abuse detector (T1021.004; opt-in). */
+    bool sshAbuseEnable = false;
+    uint32_t sshAbuseMinScore = 55;
+    uint32_t sshAbuseDedupWindowSeconds = 300;
+    size_t sshAbuseStateCapacity = 1024;
+    /* Mailbox rule forwarding detector (T1114.003; opt-in). */
+    bool mailboxRuleEnable = false;
+    uint32_t mailboxRuleMinScore = 55;
+    uint32_t mailboxRuleDedupWindowSeconds = 300;
+    size_t mailboxRuleStateCapacity = 1024;
+    /* LLMNR/NBT-NS/mDNS poisoning detector (T1557.001; opt-in). */
+    bool llmnrPoisonEnable = false;
+    uint32_t llmnrPoisonMinScore = 55;
+    uint32_t llmnrPoisonDedupWindowSeconds = 300;
+    size_t llmnrPoisonStateCapacity = 1024;
+    /* Network Provider DLL persistence detector (T1556.008; opt-in). */
+    bool netProviderPersistEnable = false;
+    uint32_t netProviderPersistMinScore = 55;
+    uint32_t netProviderPersistDedupWindowSeconds = 300;
+    size_t netProviderPersistStateCapacity = 1024;
+    /* Password vault access detector (T1555.005; opt-in). */
+    bool passwordVaultEnable = false;
+    uint32_t passwordVaultMinScore = 55;
+    uint32_t passwordVaultDedupWindowSeconds = 300;
+    size_t passwordVaultStateCapacity = 1024;
+    /* ARP cache poisoning detector (T1557.002; opt-in). */
+    bool arpPoisonEnable = false;
+    uint32_t arpPoisonMinScore = 55;
+    uint32_t arpPoisonDedupWindowSeconds = 300;
+    size_t arpPoisonStateCapacity = 1024;
+    /* Cloud instance metadata API detector (T1552.005; opt-in). */
+    bool cloudMetadataEnable = false;
+    uint32_t cloudMetadataMinScore = 55;
+    uint32_t cloudMetadataDedupWindowSeconds = 300;
+    size_t cloudMetadataStateCapacity = 1024;
+    /* Group Policy Preferences credential theft detector (T1552.006;
+     * opt-in). */
+    bool gppPasswordEnable = false;
+    uint32_t gppPasswordMinScore = 55;
+    uint32_t gppPasswordDedupWindowSeconds = 300;
+    size_t gppPasswordStateCapacity = 1024;
+    /* Control Panel proxy execution detector (T1218.002; opt-in). */
+    bool controlPanelProxyEnable = false;
+    uint32_t controlPanelProxyMinScore = 55;
+    uint32_t controlPanelProxyDedupWindowSeconds = 300;
+    size_t controlPanelProxyStateCapacity = 1024;
+    /* Hidden local account detector (T1564.002; opt-in). */
+    bool hiddenUserAccountEnable = false;
+    uint32_t hiddenUserAccountMinScore = 55;
+    uint32_t hiddenUserAccountDedupWindowSeconds = 300;
+    size_t hiddenUserAccountStateCapacity = 1024;
+    /* Password policy discovery detector (T1201; opt-in). */
+    bool passwordPolicyDiscoveryEnable = false;
+    uint32_t passwordPolicyDiscoveryMinScore = 55;
+    uint32_t passwordPolicyDiscoveryDedupWindowSeconds = 300;
+    size_t passwordPolicyDiscoveryStateCapacity = 1024;
+    /* MSI package install abuse detector (T1546.016; opt-in). */
+    bool msiPackageInstallEnable = false;
+    uint32_t msiPackageInstallMinScore = 55;
+    uint32_t msiPackageInstallDedupWindowSeconds = 300;
+    size_t msiPackageInstallStateCapacity = 1024;
+    /* Event log enumeration detector (T1654; opt-in). */
+    bool logEnumerationEnable = false;
+    uint32_t logEnumerationMinScore = 55;
+    uint32_t logEnumerationDedupWindowSeconds = 300;
+    size_t logEnumerationStateCapacity = 1024;
+    /* Mailbox delegate permission grants detector (T1098.002; opt-in). */
+    bool mailboxDelegateEnable = false;
+    uint32_t mailboxDelegateMinScore = 55;
+    uint32_t mailboxDelegateDedupWindowSeconds = 300;
+    size_t mailboxDelegateStateCapacity = 1024;
+
     /* Rules */
     std::string rulesPath = "rules\\rules.json";
-
+    /* Rules hot reload (RuleEngine::MaybeReload; off by default). On config
+     * or rules parse failure the previous rule set keeps serving. */
+    bool ruleReloadEnable = false;
+    uint32_t ruleReloadPollSeconds = 30;
     /* Runtime */
     bool runAsService = false;
     bool console = true;

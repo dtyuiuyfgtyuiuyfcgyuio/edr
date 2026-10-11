@@ -13,6 +13,8 @@ const CONSOLE_RESPONSE_STATUSES = Object.freeze([
     'native_unavailable',
     'native_dry_run_accepted',
     'outcome_unknown',
+    'planned',
+    'target_invalid',
     /* Readiness may appear in legacy audit exports. */
     'ready',
 ]);
@@ -36,8 +38,12 @@ const TERMINATE_NATIVE_STATUSES = Object.freeze([
     'replay',
     'audit_failed',
     'tree_terminated',
+    'tree_truncated',
     'partial_tree',
     'child_terminate_failed',
+    'suspend_failed',
+    'isolation_failed',
+    'snapshot_failed',
     /* Legacy console audit vocabulary retained for durable records. */
     'timeout',
     'failed',
@@ -52,6 +58,7 @@ const QUARANTINE_NATIVE_STATUSES = Object.freeze([
     'policy_rejected',
     'acl_failed',
     'acl_restore_failed',
+    'metadata_seal_failed',
     'sidecar_failed',
     'rollback_conflict',
     'rollback_failed',
@@ -68,6 +75,29 @@ const QUARANTINE_NATIVE_STATUSES = Object.freeze([
     'audit_failed',
     /* Legacy console audit vocabulary retained for durable records. */
     'failed',
+]);
+
+const RESTORE_QUARANTINE_NATIVE_STATUSES = Object.freeze([
+    'accepted',
+    'rejected',
+    'policy_rejected',
+    'not_restorable',
+    'metadata_invalid',
+    'quarantine_setup_failed',
+    'quarantine_file_missing',
+    'identity_check_failed',
+    'identity_changed',
+    'content_mismatch',
+    'file_too_large',
+    'hash_failed',
+    'path_resolution_failed',
+    'destination_exists',
+    'move_failed',
+    'restore_acl_failed',
+    'restored',
+    'unavailable',
+    'replay',
+    'audit_failed',
 ]);
 
 const ISOLATE_NATIVE_STATUSES = Object.freeze([
@@ -101,6 +131,42 @@ const DELETE_FILE_NATIVE_STATUSES = Object.freeze([
     'audit_failed',
 ]);
 
+const SUSPEND_NATIVE_STATUSES = Object.freeze([
+    'accepted',
+    'rejected',
+    'suspended',
+    'suspend_failed',
+    'policy_rejected',
+    'identity_mismatch',
+    'identity_changed',
+    'identity_check_failed',
+    'critical_check_failed',
+    'protection_check_failed',
+    'session_check_failed',
+    'token_check_failed',
+    'open_failed',
+    'replay',
+    'audit_failed',
+]);
+
+const RESUME_NATIVE_STATUSES = Object.freeze([
+    'accepted',
+    'rejected',
+    'resumed',
+    'resume_failed',
+    'policy_rejected',
+    'identity_mismatch',
+    'identity_changed',
+    'identity_check_failed',
+    'critical_check_failed',
+    'protection_check_failed',
+    'session_check_failed',
+    'token_check_failed',
+    'open_failed',
+    'replay',
+    'audit_failed',
+]);
+
 function combined(...groups) {
     return Object.freeze([...new Set(groups.flat())].sort());
 }
@@ -108,9 +174,12 @@ function combined(...groups) {
 const RESPONSE_AUDIT_STATUSES_BY_ACTION = Object.freeze({
     terminate: combined(CONSOLE_RESPONSE_STATUSES, TERMINATE_NATIVE_STATUSES),
     quarantine: combined(CONSOLE_RESPONSE_STATUSES, QUARANTINE_NATIVE_STATUSES),
+    restore_quarantine: combined(CONSOLE_RESPONSE_STATUSES, RESTORE_QUARANTINE_NATIVE_STATUSES),
     isolate: combined(CONSOLE_RESPONSE_STATUSES, ISOLATE_NATIVE_STATUSES),
     unisolate: combined(CONSOLE_RESPONSE_STATUSES, UNISOLATE_NATIVE_STATUSES),
     delete_file: combined(CONSOLE_RESPONSE_STATUSES, DELETE_FILE_NATIVE_STATUSES),
+    suspend: combined(CONSOLE_RESPONSE_STATUSES, SUSPEND_NATIVE_STATUSES),
+    resume: combined(CONSOLE_RESPONSE_STATUSES, RESUME_NATIVE_STATUSES),
 });
 
 const RESPONSE_AUDIT_STATUSES = combined(
@@ -134,8 +203,11 @@ module.exports = {
     DELETE_FILE_NATIVE_STATUSES,
     ISOLATE_NATIVE_STATUSES,
     QUARANTINE_NATIVE_STATUSES,
+    RESTORE_QUARANTINE_NATIVE_STATUSES,
     RESPONSE_AUDIT_STATUSES,
     RESPONSE_AUDIT_STATUSES_BY_ACTION,
+    RESUME_NATIVE_STATUSES,
+    SUSPEND_NATIVE_STATUSES,
     TERMINATE_NATIVE_STATUSES,
     UNISOLATE_NATIVE_STATUSES,
     responseAuditStatusSupported,

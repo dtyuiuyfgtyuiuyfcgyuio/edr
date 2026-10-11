@@ -5,10 +5,12 @@
 #define EDR_EVENT_BUS_H
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
@@ -24,6 +26,7 @@ enum class EventDisposition {
 namespace field {
 constexpr const char* kType = "type";
 constexpr const char* kSource = "source";
+constexpr const char* kEndpointId = "endpoint_id";
 constexpr const char* kTimestampProvenance = "timestamp_provenance";
 constexpr const char* kPid = "pid";
 constexpr const char* kPpid = "ppid";
@@ -271,6 +274,9 @@ constexpr const char* kDnsBeaconScore = "dns_beacon_score";
 constexpr const char* kDnsBeaconQueryCount = "dns_beacon_query_count";
 constexpr const char* kDnsBeaconHighEntropyCount = "dns_beacon_high_entropy_count";
 constexpr const char* kDnsBeaconWindowSeconds = "dns_beacon_window_seconds";
+constexpr const char* kDnsDgaScore = "dns_dga_score";
+constexpr const char* kDnsDgaSignals = "dns_dga_signals";
+constexpr const char* kDnsDgaLabel = "dns_dga_label";
 constexpr const char* kC2BeaconScore = "c2_beacon_score";
 constexpr const char* kC2BeaconRepeatConnections = "c2_beacon_repeat_connections";
 constexpr const char* kC2BeaconDestinations = "c2_beacon_destinations";
@@ -433,6 +439,8 @@ constexpr const char* kSilverFoxIocTypes = "silverfox_ioc_types";
 constexpr const char* kSilverFoxIocSources = "silverfox_ioc_sources";
 constexpr const char* kSilverFoxIocConfidence = "silverfox_ioc_confidence";
 constexpr const char* kAutoResponseStatus = "auto_response_status";
+constexpr const char* kAutoResponseActionStatus = "auto_response_action_status";
+constexpr const char* kAutoResponseAuditWritten = "auto_response_audit_written";
 constexpr const char* kAutoResponseRequestId = "auto_response_request_id";
 constexpr const char* kAutoResponseMode = "auto_response_mode";
 constexpr const char* kAutoResponseEvidencePath = "auto_response_evidence_path";
@@ -657,6 +665,14 @@ constexpr const char* kMasqueradeImage = "masquerade_image";
 constexpr const char* kPpidSpoofScore = "ppid_spoof_score";
 constexpr const char* kPpidSpoofVerdict = "ppid_spoof_verdict";
 constexpr const char* kPpidSpoofSignals = "ppid_spoof_signals";
+/* Network discovery burst detector (T1018 / T1049) */
+constexpr const char* kNetDiscoveryScore = "net_discovery_score";
+constexpr const char* kNetDiscoveryVerdict = "net_discovery_verdict";
+constexpr const char* kNetDiscoverySignals = "net_discovery_signals";
+/* Private key theft detector (T1552.004) */
+constexpr const char* kPrivateKeyScore = "private_key_score";
+constexpr const char* kPrivateKeyVerdict = "private_key_verdict";
+constexpr const char* kPrivateKeySignals = "private_key_signals";
 /* AV tampering detector (T1562.001) */
 constexpr const char* kAvTamperScore = "av_tamper_score";
 constexpr const char* kAvTamperVerdict = "av_tamper_verdict";
@@ -809,6 +825,21 @@ constexpr const char* kMshtaAbuseScore = "mshta_abuse_score";
 constexpr const char* kMshtaAbuseVerdict = "mshta_abuse_verdict";
 constexpr const char* kMshtaAbuseSignals = "mshta_abuse_signals";
 constexpr const char* kMshtaAbuseText = "mshta_abuse_text";
+/* WSL abuse detector (T1202) */
+constexpr const char* kWslAbuseScore = "wsl_abuse_score";
+constexpr const char* kWslAbuseVerdict = "wsl_abuse_verdict";
+constexpr const char* kWslAbuseSignals = "wsl_abuse_signals";
+constexpr const char* kWslAbuseText = "wsl_abuse_text";
+/* MSDT / ms-msdt abuse detector (T1203) */
+constexpr const char* kMsdtAbuseScore = "msdt_abuse_score";
+constexpr const char* kMsdtAbuseVerdict = "msdt_abuse_verdict";
+constexpr const char* kMsdtAbuseSignals = "msdt_abuse_signals";
+constexpr const char* kMsdtAbuseText = "msdt_abuse_text";
+/* Disk-image mount abuse detector (T1553.005) */
+constexpr const char* kIsoMountScore = "iso_mount_score";
+constexpr const char* kIsoMountVerdict = "iso_mount_verdict";
+constexpr const char* kIsoMountSignals = "iso_mount_signals";
+constexpr const char* kIsoMountText = "iso_mount_text";
 constexpr const char* kPsProfileScore = "ps_profile_score";
 constexpr const char* kPsProfileVerdict = "ps_profile_verdict";
 constexpr const char* kPsProfileSignals = "ps_profile_signals";
@@ -1033,6 +1064,182 @@ constexpr const char* kObfuscationScore = "obfuscation_score";
 constexpr const char* kObfuscationVerdict = "obfuscation_verdict";
 constexpr const char* kObfuscationSignals = "obfuscation_signals";
 constexpr const char* kObfuscationText = "obfuscation_text";
+constexpr const char* kObfuscationHardSignal = "obfuscation_hard_signal";
+/* RegModifyDetector (T1112) */
+constexpr const char* kRegModifyScore = "reg_modify_score";
+constexpr const char* kRegModifyVerdict = "reg_modify_verdict";
+constexpr const char* kRegModifySignals = "reg_modify_signals";
+constexpr const char* kRegModifyTechniques = "reg_modify_techniques";
+/* WmiExecDetector (T1047) */
+constexpr const char* kWmiExecScore = "wmi_exec_score";
+constexpr const char* kWmiExecVerdict = "wmi_exec_verdict";
+constexpr const char* kWmiExecSignals = "wmi_exec_signals";
+constexpr const char* kWmiExecTechniques = "wmi_exec_techniques";
+/* LocalCollectDetector (T1005) */
+constexpr const char* kLocalCollectScore = "local_collect_score";
+constexpr const char* kLocalCollectVerdict = "local_collect_verdict";
+constexpr const char* kLocalCollectSignals = "local_collect_signals";
+constexpr const char* kLocalCollectTechniques = "local_collect_techniques";
+/* LateralTransferDetector (T1570) */
+constexpr const char* kLateralTransferScore = "lateral_transfer_score";
+constexpr const char* kLateralTransferVerdict = "lateral_transfer_verdict";
+constexpr const char* kLateralTransferSignals = "lateral_transfer_signals";
+constexpr const char* kLateralTransferTechniques = "lateral_transfer_techniques";
+/* ThreatIntelDetector (operator-supplied IoC feed; T1071/T1105/T1587) */
+constexpr const char* kThreatIntelScore = "threat_intel_score";
+constexpr const char* kThreatIntelVerdict = "threat_intel_verdict";
+constexpr const char* kThreatIntelSignals = "threat_intel_signals";
+constexpr const char* kThreatIntelIocIds = "threat_intel_ioc_ids";
+constexpr const char* kThreatIntelIocTypes = "threat_intel_ioc_types";
+constexpr const char* kThreatIntelIocSources = "threat_intel_ioc_sources";
+constexpr const char* kThreatIntelIocConfidence = "threat_intel_ioc_confidence";
+constexpr const char* kThreatIntelIocCount = "threat_intel_ioc_count";
+constexpr const char* kThreatIntelFeed = "threat_intel_feed";
+/* LateralChainDetector (multi-vector lateral movement; T1021/T1570/T1569.002) */
+constexpr const char* kLateralChainScore = "lateral_chain_score";
+constexpr const char* kLateralChainVerdict = "lateral_chain_verdict";
+constexpr const char* kLateralChainSignals = "lateral_chain_signals";
+constexpr const char* kLateralChainVectorCount = "lateral_chain_vector_count";
+constexpr const char* kLateralChainEvidence = "lateral_chain_evidence";
+constexpr const char* kLateralChainRemoteHost = "lateral_chain_remote_host";
+constexpr const char* kLateralChainWindowSeconds =
+    "lateral_chain_window_seconds";
+/* CorrelationEngine (incident roll-up + kill-chain graph) */
+constexpr const char* kCorrelatedIncidentId = "correlated_incident_id";
+constexpr const char* kCorrelatedStage = "correlated_stage";
+constexpr const char* kCorrelatedTactics = "correlated_tactics";
+constexpr const char* kCorrelatedScore = "correlated_score";
+constexpr const char* kCorrelatedAlertCount = "correlated_alert_count";
+constexpr const char* kCorrelatedStageCount = "correlated_stage_count";
+/* HostProfileDetector (per-actor discovery breadth; T1007/T1012/T1016/T1018/
+ * T1069/T1087/T1082) */
+constexpr const char* kHostProfileScore = "host_profile_score";
+constexpr const char* kHostProfileVerdict = "host_profile_verdict";
+constexpr const char* kHostProfileSignals = "host_profile_signals";
+constexpr const char* kHostProfileCategories = "host_profile_categories";
+constexpr const char* kHostProfileCategoryCount = "host_profile_category_count";
+constexpr const char* kHostProfileWindowSeconds = "host_profile_window_seconds";
+constexpr const char* kHostProfilePrivileged = "host_profile_privileged";
+
+/* EventlogTamperDetector (clear/disable Windows event logs; T1070.001 / T1562.002) */
+constexpr const char* kEventlogTamperScore = "eventlog_tamper_score";
+constexpr const char* kEventlogTamperVerdict = "eventlog_tamper_verdict";
+constexpr const char* kEventlogTamperSignals = "eventlog_tamper_signals";
+constexpr const char* kEventlogTamperText = "eventlog_tamper_text";
+/* SshAbuseDetector (SSH remote execution with suspicious options; T1021.004) */
+constexpr const char* kSshAbuseScore = "ssh_abuse_score";
+constexpr const char* kSshAbuseVerdict = "ssh_abuse_verdict";
+constexpr const char* kSshAbuseSignals = "ssh_abuse_signals";
+constexpr const char* kSshAbuseText = "ssh_abuse_text";
+
+/* SoftwareDiscoveryDetector (per-actor software census breadth; T1518/T1518.001) */
+constexpr const char* kSoftwareDiscoveryScore = "software_discovery_score";
+constexpr const char* kSoftwareDiscoveryVerdict = "software_discovery_verdict";
+constexpr const char* kSoftwareDiscoverySignals = "software_discovery_signals";
+constexpr const char* kSoftwareDiscoveryCategories = "software_discovery_categories";
+constexpr const char* kSoftwareDiscoveryCategoryCount = "software_discovery_category_count";
+
+/* NetShareDiscoveryDetector (share-discovery burst; T1135) */
+constexpr const char* kNetShareDiscoveryScore = "net_share_discovery_score";
+constexpr const char* kNetShareDiscoveryVerdict = "net_share_discovery_verdict";
+constexpr const char* kNetShareDiscoverySignals = "net_share_discovery_signals";
+constexpr const char* kNetShareDiscoveryTargets = "net_share_discovery_targets";
+constexpr const char* kNetShareDiscoveryCommandCount = "net_share_discovery_command_count";
+
+/* NonstandardPortEgressDetector (outbound connection shape; T1095/T1571) */
+constexpr const char* kNonstandardPortScore = "nonstandard_port_score";
+constexpr const char* kNonstandardPortVerdict = "nonstandard_port_verdict";
+constexpr const char* kNonstandardPortSignals = "nonstandard_port_signals";
+constexpr const char* kNonstandardPortHostCount = "nonstandard_port_host_count";
+constexpr const char* kNonstandardPortPortCount = "nonstandard_port_port_count";
+constexpr const char* kNonstandardPortConnectionCount = "nonstandard_port_connection_count";
+
+/* MailboxRuleDetector (mailbox rule forwarding; T1114.003) */
+constexpr const char* kMailboxRuleScore = "mailbox_rule_score";
+constexpr const char* kMailboxRuleVerdict = "mailbox_rule_verdict";
+constexpr const char* kMailboxRuleSignals = "mailbox_rule_signals";
+constexpr const char* kMailboxRuleCmdlets = "mailbox_rule_cmdlets";
+constexpr const char* kMailboxRuleTargets = "mailbox_rule_targets";
+
+/* LlmnrPoisonDetector (LLMNR/NBT-NS/mDNS poisoning; T1557.001) */
+constexpr const char* kLlmnrPoisonScore = "llmnr_poison_score";
+constexpr const char* kLlmnrPoisonVerdict = "llmnr_poison_verdict";
+constexpr const char* kLlmnrPoisonSignals = "llmnr_poison_signals";
+constexpr const char* kLlmnrPoisonPorts = "llmnr_poison_ports";
+constexpr const char* kLlmnrPoisonTools = "llmnr_poison_tools";
+
+/* NetProviderPersistDetector (NetworkProvider DLL persistence; T1556.008) */
+constexpr const char* kNetProviderPersistScore = "netprovider_persist_score";
+constexpr const char* kNetProviderPersistVerdict = "netprovider_persist_verdict";
+constexpr const char* kNetProviderPersistSignals = "netprovider_persist_signals";
+constexpr const char* kNetProviderPersistKeys = "netprovider_persist_keys";
+
+/* PasswordVaultDetector (password manager vault access; T1555.005) */
+constexpr const char* kPasswordVaultScore = "password_vault_score";
+constexpr const char* kPasswordVaultVerdict = "password_vault_verdict";
+constexpr const char* kPasswordVaultSignals = "password_vault_signals";
+constexpr const char* kPasswordVaultTools = "password_vault_tools";
+
+/* ArpPoisonDetector (ARP cache poisoning / MITM pre-positioning; T1557.002) */
+constexpr const char* kArpPoisonScore = "arp_poison_score";
+constexpr const char* kArpPoisonVerdict = "arp_poison_verdict";
+constexpr const char* kArpPoisonSignals = "arp_poison_signals";
+constexpr const char* kArpPoisonTools = "arp_poison_tools";
+
+/* CloudMetadataDetector (cloud instance metadata API credential theft;
+ * T1552.005) */
+constexpr const char* kCloudMetadataScore = "cloud_metadata_score";
+constexpr const char* kCloudMetadataVerdict = "cloud_metadata_verdict";
+constexpr const char* kCloudMetadataSignals = "cloud_metadata_signals";
+constexpr const char* kCloudMetadataIndicator = "cloud_metadata_indicator";
+
+/* GppPasswordDetector (Group Policy Preferences credential theft;
+ * T1552.006) */
+constexpr const char* kGppPasswordScore = "gpp_password_score";
+constexpr const char* kGppPasswordVerdict = "gpp_password_verdict";
+constexpr const char* kGppPasswordSignals = "gpp_password_signals";
+constexpr const char* kGppPasswordTools = "gpp_password_tools";
+
+/* ControlPanelProxyDetector (control.exe proxy execution; T1218.002) */
+constexpr const char* kControlPanelScore = "control_panel_score";
+constexpr const char* kControlPanelVerdict = "control_panel_verdict";
+constexpr const char* kControlPanelSignals = "control_panel_signals";
+constexpr const char* kControlPanelFiles = "control_panel_files";
+
+/* HiddenUserAccountDetector (SpecialAccounts\UserList concealment;
+ * T1564.002) */
+constexpr const char* kHiddenUserScore = "hidden_user_score";
+constexpr const char* kHiddenUserVerdict = "hidden_user_verdict";
+constexpr const char* kHiddenUserSignals = "hidden_user_signals";
+constexpr const char* kHiddenUserAccounts = "hidden_user_accounts";
+
+/* PasswordPolicyDiscoveryDetector (password policy enumeration; T1201) */
+constexpr const char* kPasswordPolicyScore = "password_policy_score";
+constexpr const char* kPasswordPolicyVerdict = "password_policy_verdict";
+constexpr const char* kPasswordPolicySignals = "password_policy_signals";
+constexpr const char* kPasswordPolicyTools = "password_policy_tools";
+
+/* MsiPackageInstallDetector (msiexec installer package abuse;
+ * T1546.016) */
+constexpr const char* kMsiPackageScore = "msi_package_score";
+constexpr const char* kMsiPackageVerdict = "msi_package_verdict";
+constexpr const char* kMsiPackageSignals = "msi_package_signals";
+constexpr const char* kMsiPackageFiles = "msi_package_files";
+constexpr const char* kMsiPackageSources = "msi_package_sources";
+
+/* LogEnumerationDetector (event log enumeration; T1654) */
+constexpr const char* kLogEnumerationScore = "log_enumeration_score";
+constexpr const char* kLogEnumerationVerdict = "log_enumeration_verdict";
+constexpr const char* kLogEnumerationSignals = "log_enumeration_signals";
+constexpr const char* kLogEnumerationTools = "log_enumeration_tools";
+constexpr const char* kLogEnumerationChannels = "log_enumeration_channels";
+
+/* MailboxDelegateDetector (mailbox delegate permission grants; T1098.002) */
+constexpr const char* kMailboxDelegateScore = "mailbox_delegate_score";
+constexpr const char* kMailboxDelegateVerdict = "mailbox_delegate_verdict";
+constexpr const char* kMailboxDelegateSignals = "mailbox_delegate_signals";
+constexpr const char* kMailboxDelegateCmdlets = "mailbox_delegate_cmdlets";
+constexpr const char* kMailboxDelegateTargets = "mailbox_delegate_targets";
 
 constexpr const char* kMitreAttack = "mitre_attack";
 constexpr const char* kMitreTactic = "mitre_tactic";
@@ -1051,6 +1258,9 @@ struct Event {
     std::string parentProcessIdentity;
     uint64_t processStartTime100ns = 0;
     std::map<std::string, std::string> fields;
+    /* Local consumption receipt; never serialized. True means the sink has
+     * returned (or semantic duplicate consumed), not remote delivery. */
+    std::function<void(bool)> onConsumed;
 };
 
 class ISink {
@@ -1062,9 +1272,29 @@ public:
 class SemanticDeduplicator {
 public:
     bool IsDuplicate(const Event& ev);
+    // Failed delivery must not make a later retry look consumed.
+    void Forget(const Event& ev);
 
 private:
     std::unordered_map<std::string, uint64_t> m_seen;
+};
+
+/* A coherent local delivery sample. consumed includes semantic duplicates;
+ * dropped is overflowDropped + consumerFailed + abandoned. Pending excludes
+ * the one in-flight event. Backlog age uses monotonic enqueue time, not ETW
+ * or replay timestamps. All counters are cumulative over this bus lifetime. */
+struct EventBusStats {
+    size_t capacity = 0;
+    size_t pending = 0;
+    size_t highWatermark = 0;
+    size_t inFlight = 0;
+    uint64_t dropped = 0;
+    uint64_t overflowDropped = 0;
+    uint64_t consumerFailed = 0;
+    uint64_t abandoned = 0;
+    uint64_t consumed = 0;
+    uint64_t deduplicated = 0;
+    uint64_t oldestPendingMs = 0;
 };
 
 class EventBus {
@@ -1080,15 +1310,21 @@ public:
     bool Push(const Event& ev);
     uint64_t DroppedCount() const { return m_dropped.load(); }
     size_t Pending() const;
+    EventBusStats SnapshotStats() const;
 
 private:
     void ConsumerLoop();
 
     size_t m_capacity;
     ISink* m_sink = nullptr;
-    std::mutex m_mutex;
+    mutable std::mutex m_mutex;
     std::condition_variable m_cv;
-    std::deque<Event> m_queue;
+    struct QueuedEvent {
+        Event event;
+        std::chrono::steady_clock::time_point enqueued;
+    };
+    std::deque<QueuedEvent> m_queue;
+    EventBusStats m_stats; // Protected by m_mutex, including completion counters.
     std::thread m_thread;
     std::atomic<bool> m_stop{false};
     std::atomic<uint64_t> m_dropped{0};

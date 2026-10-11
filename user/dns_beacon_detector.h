@@ -1,14 +1,20 @@
 /*
  * dns_beacon_detector.h - DNS beaconing / DGA domain enrichment detector.
  *
- * Correlates DNS_QUERY events per attribution key into a rolling window.
+ * Also emits dns_dga_score/signals/label for multiple lexical anomalies in
+ * the apparent registrable label (55+). DGA scores are soft evidence only,
+ * independent of attribution and volume; production EDR-514 logs 60+.
+ * DNS validation excludes malformed names, IPs, reverse lookup and punycode
+ * labels. Common country suffix handling is a heuristic, not a complete PSL.
+ * No broad CDN suffix allowlist is used; random subdomain labels are ignored.
+ *
+ * Correlates DNS_QUERY events per attribution key until an inactivity expiry.
  * When at least minQueryCount queries are observed AND at least
- * minHighEntropyCount of them carry a dns_entropy value above
+ * minHighEntropyCount of them carry a finite, fully parsed dns_entropy above
  * kHighEntropyThreshold (3.5 bits), the current event is stamped with
  * dns_beacon_score / dns_beacon_query_count / dns_beacon_high_entropy_count /
- * dns_beacon_window_seconds. A high-entropy fraction indicates DGA activity
- * or DNS tunnelling; high raw query count alone indicates rapid domain
- * cycling or beaconing.
+ * dns_beacon_window_seconds. Volume and entropy are heuristic evidence;
+ * this legacy accumulator does not implement a strict sliding window.
  *
  * Attribution: events with a pid and image are keyed as
  * "pid:<pid>@<image basename>"; events with an image but no pid fall back to

@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstdio>
 #include <string>
 
@@ -58,6 +59,39 @@ std::string BaseName(const std::string& value) {
     size_t slash = value.find_last_of("\\/");
     return LowerAscii(slash == std::string::npos ? value
                                                  : value.substr(slash + 1));
+}
+
+std::string InstanceKey(const Event& event) {
+    const std::string endpoint = LowerAscii(FieldValue(event, field::kEndpointId));
+    const std::string scope = std::to_string(endpoint.size()) + ":" + endpoint;
+    if (event.pid != 0 && event.processStartTime100ns != 0)
+        return scope + "|pid:" + std::to_string(event.pid) + "@" +
+               std::to_string(event.processStartTime100ns);
+    const std::string identity = LowerAscii(event.processIdentity);
+    if (identity.empty() || identity.size() > 256 ||
+        identity.rfind("pid:", 0) == 0 || identity.rfind("wmi/", 0) == 0 ||
+        identity.find_first_not_of("0123456789") == std::string::npos) return {};
+    const size_t at = identity.find('@');
+    if (at != std::string::npos && at != 0 &&
+        identity.substr(0, at).find_first_not_of("0123456789") == std::string::npos) {
+        uint32_t pid = 0;
+        uint64_t creation = 0;
+        const char* begin = identity.data();
+        const auto parsedPid = std::from_chars(begin, begin + at, pid);
+        const auto parsedTime = std::from_chars(begin + at + 1,
+                                                begin + identity.size(), creation);
+        if (parsedPid.ec != std::errc{} || parsedPid.ptr != begin + at ||
+            parsedTime.ec != std::errc{} || parsedTime.ptr != begin + identity.size() ||
+            pid == 0 || creation == 0 || pid != event.pid) return {};
+        return scope + "|pid:" + std::to_string(pid) + "@" + std::to_string(creation);
+    }
+    std::string source = event.source;
+    if (source.empty()) source = FieldValue(event, field::kSource);
+    if (source.empty()) return {};
+    source = LowerAscii(source);
+    if (source != "sysmon" && source != "etw") return {};
+    return scope + "|source:" + std::to_string(source.size()) + ":" + source +
+           "|pid:" + std::to_string(event.pid) + "|opaque:" + identity;
 }
 
 uint64_t EventTime(const Event& event) {
@@ -128,6 +162,7 @@ AttackChainDetector::AttackChainDetector(size_t stateCapacity,
 bool AttackChainDetector::Inspects(uint16_t type) {
     switch (type) {
     case EDR_EVT_PROCESS_START:
+    case EDR_EVT_PROCESS_STOP:
     case EDR_EVT_REG_WRITE:
     case EDR_EVT_FILE_CREATE:
     case EDR_EVT_NET_CONNECT:
@@ -243,8 +278,8 @@ uint8_t AttackChainDetector::TacticFor(const Event& event) {
 
 void AttackChainDetector::PurgeExpired(uint64_t now100ns) {
     if (m_lastPurge100ns != 0 &&
-        now100ns >= m_lastPurge100ns &&
-        now100ns - m_lastPurge100ns <= m_window100ns)
+        (now100ns <= m_lastPurge100ns ||
+         now100ns - m_lastPurge100ns <= m_window100ns))
         return;
     m_lastPurge100ns = now100ns;
     for (auto it = m_states.begin(); it != m_states.end();) {
@@ -257,6 +292,19 @@ void AttackChainDetector::PurgeExpired(uint64_t now100ns) {
 }
 
 void AttackChainDetector::WriteState(Event& event, const PidState& state) {
+    /* Score is purely a function of how many distinct tactics this pid has
+     * accumulated: 15 per stage, plus 10 for the execution+persistence combo
+     * without defense evasion. One or two stages land at 15/30/40 - below the
+     * 55 SUSPICIOUS bar - so they must not be published: EDR-134 requires 60+
+     * (four stages) and a sub-55 score field is a dead letter no rule reads.
+     * The stages/tactics fields are stamped at the same time as the score, so
+     * gating here keeps the event shape consistent. */
+    const int raw = static_cast<int>(state.order.size()) * 15 +
+                    (((state.mask & TacticExecution) &&
+                      (state.mask & TacticPersistence) &&
+                      !(state.mask & TacticDefenseEvasion)) ? 10 : 0);
+    if (raw < 55) return;
+
     std::string stages;
     std::string tactics;
     for (size_t i = 0; i < state.order.size(); ++i) {
@@ -267,29 +315,55 @@ void AttackChainDetector::WriteState(Event& event, const PidState& state) {
         stages += kStageNames[state.order[i]];
         tactics += kTacticNames[state.order[i]];
     }
-    int score = static_cast<int>(state.order.size()) * 15;
-    const bool combo = (state.mask & TacticExecution) &&
-                       (state.mask & TacticPersistence) &&
-                       !(state.mask & TacticDefenseEvasion);
-    if (combo) score += 10;
     event.fields[field::kAttackChainStages] = stages;
     event.fields[field::kAttackChainStageCount] =
         std::to_string(state.order.size());
     event.fields[field::kAttackChainTactics] = tactics;
     event.fields[field::kAttackChainScore] =
-        std::to_string(std::min(100, score));
+        std::to_string(std::min(100, raw));
 }
 
 void AttackChainDetector::Enrich(Event& event) {
+    if (!Inspects(event.type)) return;
     const uint64_t now = EventTime(event);
     PurgeExpired(now);
     if (event.pid == 0) return;
 
+    const std::string key = InstanceKey(event);
+    auto existing = m_states.find(key);
+    if (existing != m_states.end()) {
+        const uint64_t last = existing->second.lastSeen100ns;
+        if (now < last && last - now > m_window100ns) return;
+        // Lazy global sweeps must not extend the accessed instance's window.
+        if (now >= last && now - last > m_window100ns) {
+            m_states.erase(existing);
+            existing = m_states.end();
+        }
+    }
+    if (event.type == EDR_EVT_PROCESS_STOP) {
+        if (!key.empty()) m_states.erase(key);
+        return;
+    }
+    if (key.empty()) {
+        if (event.type == EDR_EVT_PROCESS_START) {
+            const std::string endpoint = LowerAscii(FieldValue(event, field::kEndpointId));
+            for (auto it = m_states.begin(); it != m_states.end();) {
+                if (it->second.pid == event.pid && it->second.endpoint == endpoint &&
+                    now >= it->second.lastSeen100ns)
+                    it = m_states.erase(it);
+                else ++it;
+            }
+        }
+        // Weak events may describe a stage, but never join a prior instance.
+        return;
+    }
+
     const uint8_t add = TacticFor(event);
-    auto existing = m_states.find(event.pid);
     if (existing == m_states.end()) {
         if (add == 0) return;
         PidState state;
+        state.pid = event.pid;
+        state.endpoint = LowerAscii(FieldValue(event, field::kEndpointId));
         state.lastSeen100ns = now;
         state.mask = add;
         for (size_t i = 0; i < kTacticCount; ++i) {
@@ -297,13 +371,13 @@ void AttackChainDetector::Enrich(Event& event) {
                 state.order.push_back(static_cast<uint8_t>(i));
         }
         WriteState(event, state);
-        m_states.emplace(event.pid, state);
+        m_states.emplace(key, state);
         EvictOldest(m_states, m_stateCapacity);
         return;
     }
 
     PidState& state = existing->second;
-    state.lastSeen100ns = now;
+    state.lastSeen100ns = std::max(state.lastSeen100ns, now);
     for (size_t i = 0; i < kTacticCount; ++i) {
         const uint8_t bit = static_cast<uint8_t>(1u << i);
         if ((add & bit) && !(state.mask & bit)) {

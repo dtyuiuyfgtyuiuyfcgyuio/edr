@@ -1,11 +1,13 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const { LIMITS, createRuntime, readJsonLinesTail } = require('./server');
 const { frame, parseFrame } = require('./response_client');
 const { RESPONSE_AUDIT_STATUSES_BY_ACTION } = require('./response_statuses');
+const { appendChainedRecord } = require('./audit_chain');
 
 const quietLogger = { log() {}, warn() {}, error() {} };
 
@@ -38,6 +40,112 @@ async function fixture(t, env = {}, options = {}) {
     });
     return { ...runtime, base, dataDir, send };
 }
+
+test('incident queries fail closed after chained record tampering and retain read role', async t => {
+    const runtime = await fixture(t, { EDR_READ_API_KEY: 'reader', EDR_INGEST_API_KEY: 'writer' });
+    const file = path.join(runtime.dataDir, 'incidents.jsonl');
+    const record = { id: 'INC-1', kind: 'open', severity: 'high', host: 'host-a', score: 80 };
+    appendChainedRecord(file, record);
+    const routes = ['/api/incidents', '/api/incidents/summary', '/api/incidents/INC-1', '/api/incidents/INC-1/graph'];
+    assert.equal((await runtime.send(routes[0], { key: 'writer' })).status, 401);
+    assert.equal((await runtime.send(routes[0], { key: 'reader' })).status, 200);
+    fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('host-a', 'host-b'));
+    for (const route of routes) {
+        const response = await runtime.send(route, { key: 'reader' });
+        assert.equal(response.status, 503, route);
+        const body = await response.json();
+        assert.equal(body.integrity.status, 'broken');
+        assert.equal(JSON.stringify(body).includes('host-b'), false);
+    }
+});
+
+test('incident queries expose missing and legacy integrity states', async t => {
+    const runtime = await fixture(t, { EDR_READ_API_KEY: 'reader' });
+    const file = path.join(runtime.dataDir, 'incidents.jsonl');
+    const missing = await (await runtime.send('/api/incidents', { key: 'reader' })).json();
+    assert.equal(missing.integrity.status, 'missing');
+    assert.deepEqual(missing.incidents, []);
+    fs.writeFileSync(file, `${JSON.stringify({ id: 'INC-OLD', kind: 'open', host: 'legacy-host' })}\n`);
+    const legacy = await (await runtime.send('/api/incidents', { key: 'reader' })).json();
+    assert.equal(legacy.integrity.status, 'legacy');
+    assert.equal(legacy.integrity.legacyPrefix, 1);
+    assert.equal(legacy.incidents[0].host, 'legacy-host');
+    appendChainedRecord(file, { id: 'INC-NEW', kind: 'open', host: 'new-host' });
+    const mixed = await (await runtime.send('/api/incidents', { key: 'reader' })).json();
+    assert.equal(mixed.integrity.status, 'mixed');
+    assert.equal(mixed.integrity.legacyPrefix, 1);
+    assert.equal(mixed.incidents.length, 2);
+    assert.equal((await runtime.send('/api/incidents/INC-OLD', { key: 'reader' })).status, 200);
+    assert.equal((await runtime.send('/api/incidents/INC-NEW', { key: 'reader' })).status, 200);
+});
+
+test('incident queries reject a parseable unfinished append', async t => {
+    const runtime = await fixture(t, { EDR_READ_API_KEY: 'reader' });
+    const file = path.join(runtime.dataDir, 'incidents.jsonl');
+    appendChainedRecord(file, { id: 'INC-1', kind: 'open', host: 'host-a' });
+    fs.appendFileSync(file, JSON.stringify({ id: 'INC-2', kind: 'open', host: 'uncommitted' }));
+    const response = await runtime.send('/api/incidents', { key: 'reader' });
+    assert.equal(response.status, 503);
+    const body = await response.json();
+    assert.equal(body.integrity.status, 'broken');
+    assert.equal(JSON.stringify(body).includes('uncommitted'), false);
+});
+
+test('incident routes preserve the unreadable ledger response', async t => {
+    const runtime = await fixture(t, { EDR_READ_API_KEY: 'reader' });
+    fs.mkdirSync(path.join(runtime.dataDir, 'incidents.jsonl'));
+    const response = await runtime.send('/api/incidents/summary', { key: 'reader' });
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), {
+        error: 'incident ledger unavailable',
+        integrity: { status: 'unreadable' },
+    });
+});
+
+test('incident list pagination returns newest records first and keeps reader authorization', async t => {
+    const runtime = await fixture(t, { EDR_READ_API_KEY: 'reader', EDR_INGEST_API_KEY: 'writer' });
+    const file = path.join(runtime.dataDir, 'incidents.jsonl');
+    fs.writeFileSync(file, [
+        JSON.stringify({ id: 'oldest', kind: 'open', lastSeen100ns: 1 }),
+        JSON.stringify({ id: 'middle', kind: 'open', lastSeen100ns: 2 }),
+        JSON.stringify({ id: 'newest', kind: 'open', lastSeen100ns: 3 }),
+    ].join('\n') + '\n');
+
+    assert.equal((await runtime.send('/api/incidents?limit=1&offset=0', { key: 'writer' })).status, 401);
+    const newest = await (await runtime.send('/api/incidents?limit=1&offset=0', { key: 'reader' })).json();
+    const next = await (await runtime.send('/api/incidents?limit=1&offset=1', { key: 'reader' })).json();
+    assert.equal(newest.incidents[0].id, 'newest');
+    assert.equal(next.incidents[0].id, 'middle');
+    assert.equal(newest.total, 3);
+});
+
+test('all incident routes fail closed when replay crosses the record ceiling', async t => {
+    const runtime = await fixture(t, { EDR_READ_API_KEY: 'reader' });
+    const { MAX_RECORDS_SCANNED } = require('./incidents');
+    const file = path.join(runtime.dataDir, 'incidents.jsonl');
+    const rows = [JSON.stringify({ id: 'known', kind: 'open', host: 'private-host' })];
+    for (let index = 1; index < MAX_RECORDS_SCANNED; index += 1)
+        rows.push(JSON.stringify({ id: `noise-${index}`, kind: 'open', lastSeen100ns: index }));
+    rows.push(JSON.stringify({ id: 'known', kind: 'incident', host: 'private-host', lastSeen100ns: 200001 }));
+    fs.writeFileSync(file, rows.join('\n') + '\n');
+
+    const routes = ['/api/incidents', '/api/incidents/summary', '/api/incidents/known', '/api/incidents/known/graph'];
+    for (const route of routes) {
+        const response = await runtime.send(route, { key: 'reader' });
+        assert.equal(response.status, 503, route);
+        const body = await response.json();
+        assert.deepEqual(Object.keys(body).sort(), ['completeness', 'error', 'integrity']);
+        assert.equal(body.error, 'incident replay incomplete');
+        assert.deepEqual(body.completeness, {
+            status: 'limit_exceeded', scanned: MAX_RECORDS_SCANNED,
+            limit: MAX_RECORDS_SCANNED, reason: 'record_count',
+        });
+        assert.deepEqual(body.integrity, { status: 'unavailable', reason: 'record_count' });
+        assert.equal(JSON.stringify(body).includes('private-host'), false);
+        assert.equal(Object.hasOwn(body, 'incidents'), false);
+        assert.equal(Object.hasOwn(body, 'summary'), false);
+    }
+});
 
 test('role keys are separate, legacy fallback works, and query keys are rejected', async t => {
     const runtime = await fixture(t, {
@@ -507,7 +615,8 @@ test('real transport loss after dispatch is outcome unknown', async t => {
         EDR_ADMIN_API_KEY: 'admin-secret', EDR_RESPONSE_CHANNEL_ENABLE: 'true',
         EDR_ENABLE_PROCESS_TERMINATION: 'true',
     }, { responseClient: {
-        async readiness() { return { ok: true, effective_mode: 'real', status: 'ready' }; },
+        async readiness() { return { ok: true, effective_mode: 'real', status: 'ready',
+            audit: { available: true, pending: false, writable: true } }; },
         async terminate() { throw error; },
     } });
     const response = await runtime.send('/api/response/terminate', {
@@ -526,7 +635,7 @@ test('real quarantine and host isolation require capabilities and dispatch exact
         async readiness() {
             return { ok: true, effective_mode: 'dry_run', status: 'ready', capabilities: {
                 terminate: 'dry_run', quarantine: 'real', host_isolation: 'real', isolation_status: 'real',
-            } };
+            }, audit: { available: true, pending: false, writable: true } };
         },
         async quarantine(value) {
             calls.push(['quarantine', value]);
@@ -576,6 +685,55 @@ test('real quarantine and host isolation require capabilities and dispatch exact
         managementIp: '192.0.2.10', allowedPorts: '443' }]);
     assert.deepEqual(calls[2], ['unisolate', { reason: 'restore host',
         managementIp: '192.0.2.10', allowedPorts: '443' }]);
+});
+
+test('real response mutations require writable audit readiness while isolation status stays read-only', async t => {
+    const states = [
+        { available: true, pending: true, writable: false },
+        { available: false, pending: false, writable: false },
+        undefined,
+    ];
+    let readinessCalls = 0;
+    const mutationCalls = [];
+    const fake = {
+        async readiness() {
+            const audit = states[readinessCalls++ % states.length];
+            return { ok: true, effective_mode: 'real', status: 'ready', audit,
+                capabilities: { terminate: 'real', quarantine: 'real', delete_file: 'real',
+                    suspend: 'real', resume: 'real', host_isolation: 'real', isolation_status: 'real' } };
+        },
+    };
+    for (const method of ['terminate', 'quarantine', 'deleteFile', 'suspend', 'resume', 'isolate', 'unisolate']) {
+        fake[method] = async () => { mutationCalls.push(method); return { ok: true, status: 'done', effective_mode: 'real' }; };
+    }
+    fake.isolationStatus = async () => ({ ok: true, status: 'ready', isolated: false });
+    const runtime = await fixture(t, {
+        EDR_ADMIN_API_KEY: 'admin-secret', EDR_RESPONSE_CHANNEL_ENABLE: 'true',
+        EDR_ENABLE_PROCESS_TERMINATION: 'true', EDR_ENABLE_QUARANTINE: 'true',
+        EDR_ENABLE_DELETE_FILE: 'true', EDR_ENABLE_PROCESS_SUSPEND: 'true',
+        EDR_ENABLE_PROCESS_RESUME: 'true', EDR_ENABLE_HOST_ISOLATION: 'true',
+        EDR_HOST_ISOLATION_MANAGEMENT_IP: '192.0.2.10',
+    }, { responseClient: fake });
+    const hash = 'a'.repeat(64);
+    const requests = [
+        ['/api/response/terminate', { reason: 'test', target: { pid: 1234, createTime100ns: '123' } }],
+        ['/api/response/quarantine', { reason: 'test', target: { path: 'C:\\sample.exe', sha256: hash } }],
+        ['/api/response/delete_file', { reason: 'test', target: { path: 'C:\\sample.exe', sha256: hash } }],
+        ['/api/response/suspend', { reason: 'test', target: { pid: 1234, createTime100ns: '123' } }],
+        ['/api/response/resume', { reason: 'test', target: { pid: 1234, createTime100ns: '123' } }],
+        ['/api/response/isolate', { reason: 'test' }],
+        ['/api/response/unisolate', { reason: 'test' }],
+    ];
+    for (const [url, body] of requests) {
+        const response = await runtime.send(url, { method: 'POST', key: 'admin-secret', body });
+        assert.equal(response.status, 503, url);
+        assert.equal((await response.json()).status, 'audit_failed', url);
+    }
+    assert.deepEqual(mutationCalls, []);
+    const isolationStatus = await runtime.send('/api/response/isolation/status', { key: 'admin-secret' });
+    assert.equal(isolationStatus.status, 200);
+    assert.equal((await isolationStatus.json()).isolated, false);
+    assert.deepEqual(mutationCalls, []);
 });
 
 test('new response actions remain disabled and reject caller-supplied isolation policy', async t => {
@@ -680,8 +838,22 @@ test('response audit is admin-only, filtered, paginated, newest-first, durable, 
     t.after(() => first.server.listening
         ? new Promise(resolve => first.server.close(resolve)) : undefined);
     const base = `http://127.0.0.1:${first.server.address().port}`;
-    const get = (query = '', key = 'admin-key') => fetch(`${base}/api/response/audit${query}`, {
-        headers: { 'x-api-key': key },
+    /* Undici intentionally refuses a few well-known HTTP ports. Windows may
+     * allocate one of them for listen(0), so use node:http for this local
+     * server test rather than making the test depend on the fetch port list. */
+    const get = (query = '', key = 'admin-key') => new Promise((resolve, reject) => {
+        const request = http.get(`${base}/api/response/audit${query}`, {
+            headers: { 'x-api-key': key },
+        }, response => {
+            const chunks = [];
+            response.on('data', chunk => chunks.push(chunk));
+            response.on('end', () => {
+                const body = Buffer.concat(chunks).toString('utf8');
+                resolve({ status: response.statusCode,
+                    json: async () => JSON.parse(body) });
+            });
+        });
+        request.on('error', reject);
     });
 
     assert.equal((await get('', 'read-key')).status, 401);
@@ -722,8 +894,19 @@ test('response audit is admin-only, filtered, paginated, newest-first, durable, 
     const second = createRuntime({ dataDir, env, logger: quietLogger });
     await second.start(0, '127.0.0.1');
     t.after(() => new Promise(resolve => second.server.close(resolve)));
-    const restarted = await fetch(`http://127.0.0.1:${second.server.address().port}/api/response/audit`, {
-        headers: { 'x-api-key': 'admin-key' },
+    const restarted = await new Promise((resolve, reject) => {
+        const request = http.get(`http://127.0.0.1:${second.server.address().port}/api/response/audit`, {
+            headers: { 'x-api-key': 'admin-key' },
+        }, response => {
+            const chunks = [];
+            response.on('data', chunk => chunks.push(chunk));
+            response.on('end', () => {
+                const body = Buffer.concat(chunks).toString('utf8');
+                resolve({ status: response.statusCode,
+                    json: async () => JSON.parse(body) });
+            });
+        });
+        request.on('error', reject);
     });
     assert.equal(restarted.status, 200);
     assert.equal((await restarted.json()).total, 3);

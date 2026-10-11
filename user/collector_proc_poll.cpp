@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include "collector.h"
+#include "collector_runtime_health.h"
 #include "config.h"
 #include "edr_event.h"
 #include "event_bus.h"
@@ -60,7 +61,7 @@ public:
         m_bus = bus;
         m_stop.store(false);
         try { m_thread = std::thread(&ProcPollCollector::Run, this); }
-        catch (...) { return false; }
+        catch (...) { m_health.RecordSourceError(); return false; }
         return true;
     }
 
@@ -71,16 +72,32 @@ public:
 
 private:
     void Run() {
+        m_health.WorkerStarted();
+        struct ActivityGuard {
+            CollectorRuntimeHealth& health;
+            ~ActivityGuard() { health.WorkerStopped(); }
+        } activity{m_health};
         std::unordered_set<DWORD> known;
         bool firstPass = true;
 
         while (!m_stop.load()) {
             HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-            if (snap == INVALID_HANDLE_VALUE) { Sleep(500); continue; }
+            if (snap == INVALID_HANDLE_VALUE) {
+                m_health.RecordSourceError();
+                Sleep(500);
+                continue;
+            }
             PROCESSENTRY32W pe;
             pe.dwSize = sizeof(pe);
-            if (!Process32FirstW(snap, &pe)) { CloseHandle(snap); Sleep(500); continue; }
-            do {
+            if (!Process32FirstW(snap, &pe)) {
+                const DWORD error = GetLastError();
+                if (error != ERROR_NO_MORE_FILES) m_health.RecordSourceError();
+                CloseHandle(snap);
+                Sleep(500);
+                continue;
+            }
+            bool complete = true;
+            for (;;) {
                 if (known.find(pe.th32ProcessID) == known.end()) {
                     known.insert(pe.th32ProcessID);
                     if (!firstPass) {
@@ -113,18 +130,45 @@ private:
                         if (!cmdline.empty()) {
                             ev.fields["command_line"] = cmdline;
                         }
-                        if (m_bus) m_bus->Push(ev);
+                        if (m_bus)
+                            m_health.RecordEventSubmitted(!m_bus->Push(ev));
                     }
                 }
-            } while (Process32NextW(snap, &pe) && !m_stop.load());
+                if (m_stop.load()) {
+                    complete = false;
+                    break;
+                }
+                SetLastError(ERROR_SUCCESS);
+                if (!Process32NextW(snap, &pe)) {
+                    const DWORD error = GetLastError();
+                    if (error != ERROR_NO_MORE_FILES) {
+                        m_health.RecordSourceError();
+                        complete = false;
+                    }
+                    break;
+                }
+            }
             CloseHandle(snap);
+            if (!complete) {
+                for (int i = 0; i < 8 && !m_stop.load(); i++) Sleep(250 / 8);
+                continue;
+            }
+            m_health.RecordSnapshotSuccess();
             firstPass = false;
 
             for (auto it = known.begin(); it != known.end(); ) {
                 HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, *it);
                 if (h == NULL) {
-                    m_pathCache.Erase(*it);
-                    it = known.erase(it);
+                    const DWORD error = GetLastError();
+                    if (error == ERROR_INVALID_PARAMETER) {
+                        m_pathCache.Erase(*it);
+                        it = known.erase(it);
+                    } else if (error == ERROR_ACCESS_DENIED) {
+                        ++it; /* protected processes are an expected blind spot */
+                    } else {
+                        m_health.RecordSourceError();
+                        ++it;
+                    }
                 } else {
                     CloseHandle(h);
                     ++it;
@@ -136,10 +180,16 @@ private:
     }
 
     EventBus* m_bus = nullptr;
+    CollectorRuntimeHealth m_health;
     bool m_fullImage = true;
     std::thread m_thread;
     std::atomic<bool> m_stop{false};
     PollImagePathCache m_pathCache;
+
+public:
+    CollectorHealthSnapshot GetHealthSnapshot() const override {
+        return m_health.Snapshot();
+    }
 };
 
 ICollector* CreateProcPollCollector(bool fullImage) {

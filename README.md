@@ -466,3 +466,5 @@ IOC 测试夹具增加独占的进程临时目录及同名文件清理隔离回�
 发布源码同时包含托盘启动脚本，并排除本地签名私钥、环境凭据、测试响应密钥、Python 缓存和托盘构建输出；测试密钥文件由用例自行生成，不作为项目配置分发。
 
 _README 生成日期：2026-10-11，基于当前工作目录源码整理。_
+
+GitLab source snapshots: use `-DEDR_IMONITOR=OFF` without the external SDK. To enable iMonitor, clone `https://github.com/wecooperate/iMonitorSDK.git` into `iMonitorSDK` and check out `3f3d8774808c16bb066aea0201f4bed3fb71ae07`. Source snapshots published through the GitLab API do not preserve local Git history or submodule entries.

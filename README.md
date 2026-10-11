@@ -235,7 +235,7 @@ Reporter 未确认队列容量包含单个 in-flight 项；成功只确认所发
 
 ### 事实快照
 
-最后核对：2026-10-09（由 `node scripts\readme_sync_check.js --fix` 生成）
+最后核对：2026-10-11（由 `node scripts\readme_sync_check.js --fix` 生成）
 
 | 项目 | 实际值 |
 | ---- | ------ |

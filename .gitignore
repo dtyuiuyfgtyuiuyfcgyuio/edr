@@ -50,9 +50,11 @@ build*.cmd
 
 # Node artifacts
 node_modules/
-package-lock.json
 console/node_modules/
 console/tray/node_modules/
+# 应用 lock 文件必须入库（依赖修复可审计、安装可复现），请勿恢复全局忽略
+# 仅忽略仓库根目录的工具残留 lock（无对应 package.json）
+/package-lock.json
 
 # Local run/debug outputs
 /run/

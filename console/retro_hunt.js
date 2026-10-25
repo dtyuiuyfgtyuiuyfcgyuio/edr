@@ -563,6 +563,7 @@ async function runRetroHunt(options = {}) {
   let truncated = false;
   let stoppedReason = null;
   const startedMs = Date.now();
+  let linesSinceYield = 0;
   /* Readline keeps the scan asynchronous (the event loop is never blocked
    * by a bulk read) and delivers decoded complete lines. */
   const stream = fs.createReadStream(eventsPath, { encoding: 'utf8' });
@@ -579,6 +580,18 @@ async function runRetroHunt(options = {}) {
         truncated = true;
         stoppedReason = 'byte_cap';
         break;
+      }
+      /* readline may deliver buffered lines through microtasks. A large
+       * chunk can otherwise monopolize the event loop and delay other hunt
+       * admissions and health/API requests. */
+      if (++linesSinceYield >= 4096) {
+        linesSinceYield = 0;
+        await new Promise(resolve => setImmediate(resolve));
+        if (Date.now() - startedMs >= maxScanMs) {
+          truncated = true;
+          stoppedReason = 'timeout';
+          break;
+        }
       }
       result.scanned_bytes += lineBytes;
       result.scanned_lines += 1;

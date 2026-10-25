@@ -758,6 +758,39 @@ if(BUILD_TESTING)
     target_link_libraries(edr_behavior_contract_tests PRIVATE bcrypt advapi32)
     add_test(NAME edr_behavior_contract_tests COMMAND edr_behavior_contract_tests)
 
+    add_executable(edr_detection_window_identity_tests
+        tests/detection_window_identity_test_main.cpp
+        tests/port_scan_detector_tests.cpp tests/powershell_download_execute_detector_tests.cpp
+        user/port_scan_detector.cpp user/powershell_download_execute_detector.cpp
+        user/rule_engine.cpp user/rule_lint.cpp)
+    target_include_directories(edr_detection_window_identity_tests PRIVATE user common tests)
+    target_compile_definitions(edr_detection_window_identity_tests PRIVATE
+        UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+    if(MSVC)
+        target_compile_options(edr_detection_window_identity_tests PRIVATE /W4 /utf-8 /EHsc)
+        target_link_options(edr_detection_window_identity_tests PRIVATE /NODEFAULTLIB:OLDNAMES.lib)
+    endif()
+    target_link_libraries(edr_detection_window_identity_tests PRIVATE bcrypt)
+    add_test(NAME edr_detection_window_identity_tests COMMAND edr_detection_window_identity_tests)
+    set_tests_properties(edr_detection_window_identity_tests PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
+    add_executable(edr_detection_delivery_pipeline_tests
+        tests/detection_delivery_pipeline_tests.cpp
+        user/port_scan_detector.cpp user/powershell_download_execute_detector.cpp
+        user/sysmon_parser.cpp user/config.cpp user/event_bus.cpp
+        user/rule_engine.cpp user/rule_lint.cpp)
+    target_include_directories(edr_detection_delivery_pipeline_tests PRIVATE user common)
+    target_compile_definitions(edr_detection_delivery_pipeline_tests PRIVATE
+        UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+    if(MSVC)
+        target_compile_options(edr_detection_delivery_pipeline_tests PRIVATE /W4 /utf-8 /EHsc)
+        target_link_options(edr_detection_delivery_pipeline_tests PRIVATE /NODEFAULTLIB:OLDNAMES.lib)
+    endif()
+    target_link_libraries(edr_detection_delivery_pipeline_tests PRIVATE bcrypt advapi32)
+    add_test(NAME edr_detection_delivery_pipeline_tests COMMAND edr_detection_delivery_pipeline_tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/rules/rules.json")
+
     add_executable(edr_telemetry_contract_unit_tests
         tests/telemetry_contract_test_main.cpp tests/telemetry_contract_tests.cpp
         user/dns_etw_parser.cpp user/security_log_parser.cpp
@@ -1004,6 +1037,19 @@ if(BUILD_TESTING)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/sysmon_raw_access_product_tests.py" "$<TARGET_FILE:edr>")
         add_test(NAME edr_sigma_pipeline_product_tests COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/sigma_pipeline_tests.py" "$<TARGET_FILE:edr_rule_lint>")
+    endif()
+
+    # Real-agent response-channel integration test: spawns the built edr.exe
+    # and drives the read-only triage actions over the authenticated pipe.
+    # Skips cleanly when node or the binary is unavailable (the pipe DACL
+    # admits only elevated clients, so unprivileged runs skip after probing).
+    find_program(NODE_EXECUTABLE NAMES node node.exe QUIET)
+    if(NODE_EXECUTABLE)
+        add_test(NAME edr_response_channel_integration_tests
+            COMMAND "${NODE_EXECUTABLE}" --test
+                    "${CMAKE_CURRENT_SOURCE_DIR}/console/response_channel.integration.test.js")
+        set_tests_properties(edr_response_channel_integration_tests PROPERTIES
+            ENVIRONMENT "EDR_BIN=$<TARGET_FILE:edr>")
     endif()
 
     add_executable(edr_dispatch_timing_tests

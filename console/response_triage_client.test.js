@@ -157,3 +157,74 @@ test('triage file client requires the complete snapshot metadata and expected-ha
         /native triage_file result was inconsistent/,
     );
 });
+
+test('triage file client sends validated patterns lowercased and validates hits', async t => {
+    const seen = [];
+    const client = triageClient(t, request => {
+        seen.push(request);
+        return fileReply(request, { pattern_hits: [{ index: 0, hits: 2 }] });
+    });
+    const result = await client.triageFile(
+        { path: 'C:\\safe\\sample.bin', patterns: ['4D4152', '6b6b'] });
+    assert.deepEqual(seen[0].target.patterns, ['4d4152', '6b6b']);
+    assert.equal(result.pattern_hits[0].hits, 2);
+});
+
+test('triage file client rejects invalid patterns before sending', async t => {
+    let sent = 0;
+    const client = triageClient(t, request => {
+        ++sent;
+        return fileReply(request);
+    });
+    const badSets = [
+        [], ['414'], ['41g2'], [''], [5], ['a'.repeat(131)],
+        new Array(9).fill('4d'),
+    ];
+    for (const patterns of badSets) {
+        await assert.rejects(
+            client.triageFile({ path: 'C:\\safe\\sample.bin', patterns }),
+            TypeError);
+    }
+    assert.equal(sent, 0);
+});
+
+test('triage file client validates native pattern result shapes', async t => {
+    const eight = ['4d', '6b', '7a', '71', '72', '73', '74', '75'];
+    const malformed = [
+        { pattern_hits: [{ index: 0, hits: 0 }] },
+        { pattern_hits: [{ index: 0, hits: 1001 }] },
+        { pattern_hits: [{ index: 8, hits: 1 }] },
+        { pattern_hits: [{ index: 0 }] },
+        { pattern_hits: 'nope' },
+        { pattern_scan_failed: 'yes' },
+    ];
+    for (const overrides of malformed) {
+        const client = triageClient(t, request =>
+            fileReply(request, overrides));
+        await assert.rejects(
+            client.triageFile({ path: 'C:\\safe\\sample.bin', patterns: eight }),
+            /native triage_file result was invalid/);
+    }
+});
+
+test('triage file client requires pattern fields exactly when patterns were sent', async t => {
+    const silent = triageClient(t, request => fileReply(request));
+    await assert.rejects(
+        silent.triageFile({ path: 'C:\\safe\\sample.bin', patterns: ['4d'] }),
+        /native triage_file result was invalid/);
+
+    const unsolicited = triageClient(t, request =>
+        fileReply(request, { pattern_hits: [{ index: 0, hits: 1 }] }));
+    await assert.rejects(
+        unsolicited.triageFile({ path: 'C:\\safe\\sample.bin' }),
+        /native triage_file result was invalid/);
+});
+
+test('triage file client accepts pattern_scan_failed with no hits', async t => {
+    const client = triageClient(t, request =>
+        fileReply(request, { pattern_scan_failed: true, pattern_hits: [] }));
+    const result = await client.triageFile(
+        { path: 'C:\\safe\\sample.bin', patterns: ['4d'] });
+    assert.equal(result.pattern_scan_failed, true);
+    assert.deepEqual(result.pattern_hits, []);
+});

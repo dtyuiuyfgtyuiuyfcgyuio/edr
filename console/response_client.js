@@ -428,15 +428,33 @@ class ResponseClient {
         return result;
     }
 
-    async triageFile({ path, sha256 } = {}) {
+    async triageFile({ path, sha256, patterns } = {}) {
         if (typeof path !== 'string' || !path.length)
             throw new Error('native triage_file path is required');
         if (sha256 !== undefined &&
             (typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(sha256)))
             throw new Error('native triage_file sha256 must be 64 hex characters');
+        /* Optional content patterns: 1..8 even-length hex strings of 2..128
+         * chars, validated client-side before anything is sent. */
+        if (patterns !== undefined) {
+            if (!Array.isArray(patterns) || patterns.length < 1 ||
+                patterns.length > 8)
+                throw new TypeError(
+                    'native triage_file patterns must be 1..8 hex strings');
+            for (const pattern of patterns) {
+                if (typeof pattern !== 'string' ||
+                    pattern.length % 2 !== 0 || pattern.length < 2 ||
+                    pattern.length > 128 || !/^[0-9a-fA-F]+$/.test(pattern))
+                    throw new TypeError(
+                        'native triage_file patterns entries must be ' +
+                        'even-length hex strings of 2..128 characters');
+            }
+        }
         const requestId = crypto.randomUUID();
         const target = { path };
         if (sha256 !== undefined) target.sha256 = sha256;
+        if (patterns !== undefined)
+            target.patterns = patterns.map((p) => p.toLowerCase());
         const result = await this.request({
             version: 1, requestId, timestamp: nowFiletime(),
             action: 'triage_file', target,
@@ -462,6 +480,16 @@ class ResponseClient {
                 !isUint64Decimal(result.created_100ns)) ||
             (result.modified_100ns !== undefined &&
                 !isUint64Decimal(result.modified_100ns)) ||
+            (result.pattern_scan_failed !== undefined &&
+                typeof result.pattern_scan_failed !== 'boolean') ||
+            (result.pattern_hits !== undefined && (
+                !Array.isArray(result.pattern_hits) ||
+                result.pattern_hits.length > 8 ||
+                result.pattern_hits.some((hit) => !hit ||
+                    !Number.isInteger(hit.index) || hit.index < 0 ||
+                    (patterns !== undefined && hit.index >= patterns.length) ||
+                    !Number.isInteger(hit.hits) || hit.hits < 1 ||
+                    hit.hits > 1000))) ||
             (result.status === 'ok' &&
                 (!Number.isSafeInteger(result.size_bytes) ||
                     result.size_bytes < 0 || result.size_bytes > 64 * 1024 * 1024 ||
@@ -469,12 +497,17 @@ class ResponseClient {
                     !isUint64Decimal(result.modified_100ns) ||
                     typeof result.sha256_hex !== 'string' ||
                     !/^[a-f0-9]{64}$/i.test(result.sha256_hex) ||
-                    (sha256 === undefined) !== (result.hash_matched === undefined))))
+                    (sha256 === undefined) !== (result.hash_matched === undefined) ||
+                    ((patterns === undefined) !==
+                        (result.pattern_hits === undefined &&
+                            result.pattern_scan_failed === undefined)))))
             throw new Error('native triage_file result was invalid');
         if (result.status !== 'ok' &&
             (result.sha256_hex !== undefined || result.hash_matched !== undefined ||
                 result.size_bytes !== undefined || result.created_100ns !== undefined ||
-                result.modified_100ns !== undefined))
+                result.modified_100ns !== undefined ||
+                result.pattern_hits !== undefined ||
+                result.pattern_scan_failed !== undefined))
             throw new Error('native triage_file result was inconsistent');
         if (sha256 !== undefined && result.hash_matched !== undefined &&
             result.hash_matched !==

@@ -1,5 +1,27 @@
 # EDR Agent - Code Wiki
 
+## 2026-10-25 第三批能力：内容模式扫描、events 轮转、管道联调与 Sigma 按字段合并
+
+`triage_file` 协议新增可选 `target.patterns`（1..8 条十六进制字节模式，每条 2..128 hex）：`user/response_triage.cpp` 的 `ScanFileForPatterns` 在同一已校验句柄上（哈希后重新 seek）流式扫描 64KiB 分块，跨块携带最长模式减一字节的尾巴，按**非重叠前向**计数（命中后跳过整个模式长度），每模式计数上限 1000，结果只报命中>0 的 `pattern_hits`；扫描 I/O 失败不降级哈希结果，改置 `pattern_scan_failed:true`。解析端任一非法条目整体拒绝；`IIocProcessSource` 同型新增 `SeekBegin`/`ReadChunk` seam 供无头测试。
+
+控制台 `events.jsonl` 有界轮转：`console/events_rotation.js` 在持久化追加前同步检查阈值（`EDR_EVENTS_ROTATE_BYTES`，缺省 64MiB、`0` 关闭、64KiB..1024MiB），移位式换名（活动文件最后），失败按原因码只记一次日志、追加路径不受影响；读取（`/api/events`、导出、回溯狩猎）只看活动文件。带哈希链的账本不参与。
+
+回溯 IOC 扫描 `console/retro_hunt.js` 每处理 4096 行通过 `setImmediate` 协作让出事件循环，恢复后重新检查墙钟截止时间，避免 readline 已缓冲的大块 JSON 行解析长期延迟其他请求；这也确保 `/api/hunt/retro` 的两并发容量门禁能在扫描期间及时返回 `503 retro_hunt_busy`。
+
+`console/response_channel.integration.test.js`（CTest `edr_response_channel_integration_tests`，经 `EDR_BIN` 环境注入构建产物）拉起真实 `edr.exe`：生成临时配置（唯一管道名、随机 32 字节密钥、全部破坏性开关关闭、审计/告警路径入临时目录），轮询真实 `ResponseClient` 等管道就绪后走 triage 三动作与审计链回读。命名管道 DACL 只允许提权 SYSTEM/管理员客户端，非提权运行时该项真实探测后干净跳过——这是产品安全属性而非测试缺陷，提权 ctest 下全量执行。
+
+`scripts/sigma_to_edr.py` 新增按字段 OR 合并：DNF 展开后各 OR 分支按字段分组，当字段集合一致且构成完整逐字段叉积时，每字段出一条 regex 备选（逐备选独立锚定，contains 不锚 / endswith 尾锚 / startswith 头锚），`condition:"all"` 表达 `(A1∨A2)∧C`；跨字段集、部分叉积、同字段混用大小写敏感 `|re` 与不敏感值仍显式报错。样例 05 恢复富化形式，管道门禁维持 0 错误。
+
+## 2026-10-25 原始设备读取与状态退休
+
+### 驱动启动诊断与现场修正（2026-10-25）
+
+内核驱动链接选项统一启用 `/INTEGRITYCHECK`（CMake 与 `driver/edr_driver_build.ps1`），使 PE `DLLCharacteristics` 含 `IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY`，满足 `PsSetCreateProcessNotifyRoutineEx` 对 FORCE_INTEGRITY 映像的要求。`DriverEntry` 为策略、设备、队列、进程/注册表/对象/线程/映像回调、WFP、minifilter 与发布阶段分配稳定 stage ID；失败路径保留原始 NTSTATUS，同时尝试 `IoWriteErrorLogEntry` 和服务键 `EdrLastStartupStage` / `EdrLastStartupStatus` 写入。观测写入失败不改变真实初始化结果；成功标记为 stage 12/status 0。
+
+2026-10-25 sandbox-w11 的阶段证据把旧映像启动失败定位到 stage 5、`STATUS_INVALID_PARAMETER_3`：`CmRegisterCallbackEx` 原调用把 `DriverObject` 留空并把 cookie 地址误传给 Context。正确顺序为 `(Callback, Altitude, DriverObject, Context, Cookie, Reserved)`；`EdrRegNotifyRegister` 现显式接收 DriverObject，调用时传 NULL Context 并使用静态 cookie 输出参数。修正版现场加载得到 stage 12/status 0。卸载时若 `CmUnRegisterCallback` 异常失败，当前代码仍会继续清理队列；正常受控路径复核未复现，但异常注销失败下的生命周期仍是待补强项。
+
+四种变体 `none/minifilter/wfp/all` 均按当前源码构建、带 FORCE_INTEGRITY 并使用本机测试证书签名；签名状态为 UnknownError（来宾不信任该证书），因此仅记录测试签名 / TESTSIGNING 条件下的现场验收，不代表生产信任链。成功加载已实测 `none` 变体。Sysmon 独立日志中可找到 PID 10880 的 EventID 9 原始读取记录，但同窗口生产 collector 仍报告零条；此结果将调查边界限定在实时订阅/拉取路径，不能作为事件未生成或解析失败的证据。完整命令、哈希、VM 限制及恢复步骤见 [现场记录](docs/EDR_DRIVER_LIVE_ACCEPTANCE_2026-10-25.md)。
+
 ## 2026-10-25 原始设备读取与状态退休
 
 `SysmonSubscriptionQuery` 将事件 1–6 合并为等价范围以留出 XPath 表达式预算，事件 9 随 `enable_sysmon` 订阅。`ParseSysmonXml` 对所有支持的家族先执行冲突重复字段检查；新事件 9 单独校验原生 System/EventData 边界、精确 Provider/Channel/Version 2 与精确字段名。行为 PID 取 Data.ProcessId，GUID 可省略，存在时须合法；`Device` 只写 `target_path`，`Image` 写 `image`/`actor_image`，`User` 可选。产物为 `AUDIT_LOG` / `SYSMON_RAW_ACCESS_READ`，现有 `ProcessTreeBuilder::Observe` 不从它建立祖先关系。EDR-544 要求来源、类型、原生 ID、操作及非空目标，输出 low/log/T1006。

@@ -239,6 +239,7 @@
 - 真实 mutation readiness 必须带 audit 可写状态。旧 fake real-readiness 缺少 audit 会正确返回 503，应该补 fixture，不能去掉生产检查。
 - 目标身份 fake 的每次检查应保持同一原对象 ID，之后才替换 PID/路径；允许根进程继续操作的树测试应断言只触碰根，不把根暂停次数也要求为零。
 - CTest 的 Not Run/缺 executable 不是测试通过；只构建 native target 不会构建其余独立 CTest 目标。每个未运行目标都需补构建。驱动编译/链接通过不代表加载、签名、Driver Verifier 或 VM 行为通过。
+- WDK 驱动启用 `PsSetCreateProcessNotifyRoutineEx` 时必须保留 `/INTEGRITYCHECK`；测试证书 `UnknownError` 不等于可信签名，TESTSIGNING 下的加载成功应与生产信任验证分开记录。启动错误优先读取驱动阶段标记和原始 NTSTATUS；SCM 87 单独不足以定位故障。现场出现 `STATUS_INVALID_PARAMETER_3` 时应逐项核对 `CmRegisterCallbackEx(Callback, Altitude, DriverObject, Context, Cookie, Reserved)` 参数顺序。
 - 当前系统限制拒绝新建更多协作线程；复用已有 Luna 工作代理处理独立任务与无所有权重叠的只读复核，并记录不能启动新 reviewer 的限制。
 
 ## 2026-10-03 第四批补充（msi_package_install / log_enumeration = EDR-508~511 + EDR-475 标签纠错）

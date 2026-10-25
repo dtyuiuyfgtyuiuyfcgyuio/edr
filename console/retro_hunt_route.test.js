@@ -170,7 +170,9 @@ test('retro hunt admission rejects a third concurrent hunt with 503 retro_hunt_b
         EDR_ADMIN_API_KEY: 'admin-key', EDR_READ_API_KEY: 'read-key',
     });
     /* A multi-megabyte ledger keeps the first two hunts in flight long
-     * enough for a third request to hit the admission cap deterministically. */
+     * enough for a third request to hit the admission cap deterministically.
+     * Under parallel test load, the documented wall-clock scan budget may
+     * stop these hunts before they reach the end of the file. */
     const lines = [];
     for (let index = 0; index < 800000; index += 1) lines.push('{"eventId":"x","type":"HB"}');
     fs.writeFileSync(path.join(runtime.dataDir, 'events.jsonl'), `${lines.join('\n')}\n`);
@@ -189,7 +191,9 @@ test('retro hunt admission rejects a third concurrent hunt with 503 retro_hunt_b
         assert.equal(running.status, 200);
         const result = await running.json();
         assert.equal(result.matched_lines, 0);
-        assert.equal(result.scanned_lines, 800000);
+        assert.ok(result.scanned_lines > 0);
+        assert.ok(result.scanned_lines <= 800000);
+        if (result.scanned_lines < 800000) assert.equal(result.stopped_reason, 'timeout');
     }
 });
 

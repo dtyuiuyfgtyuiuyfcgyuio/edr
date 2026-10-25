@@ -1,9 +1,10 @@
-# Sigma pipeline sample (e): value list combined with |endswith.
-# Exercises: implicit OR of the list values on a single |endswith field
-# (alternation of anchored regexes on Image).
-# Note: a value list on one field ANDed with a constraint on a DIFFERENT
-# field is rejected by the converter (OR-across-terms limitation), so this
-# sample intentionally constrains only one field.
+# Sigma pipeline sample (e): value list on one field ANDed with another
+# field inside ONE selection map (the original, richer form).
+# Exercises: implicit OR of |endswith list values on Image merged into a
+# single alternation regex (each alternative keeps its own '$' anchor)
+# ANDed with CommandLine|contains under a flat condition "all" - the
+# converter decomposes the OR fan-out into a complete per-field cross
+# product instead of rejecting it.
 title: Service Creation or Remote Execution Tooling
 id: c24f0b3a-27b5-4d26-ae1b-84a9d3e2b9a1
 logsource:
@@ -15,4 +16,5 @@ detection:
             - '\sc.exe'
             - '\psexec.exe'
             - '\wmic.exe'
+        CommandLine|contains: 'create'
     condition: selection

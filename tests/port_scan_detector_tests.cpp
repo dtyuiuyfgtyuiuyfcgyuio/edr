@@ -4,6 +4,7 @@
 #include "port_scan_detector_tests.h"
 
 #include <stdexcept>
+#include <iostream>
 #include <string>
 
 #include "edr_event.h"
@@ -171,13 +172,113 @@ void TestCapacityEviction() {
     PS_CHECK(detector.StateCount() == 2);
 }
 
+void TestRollingPortsExpireDuringContinuousTraffic() {
+    edr::PortScanDetector detector(true, 30, 32, 5);
+    const uint64_t base = 500000000000ULL;
+    for (unsigned i = 0; i < 10; ++i) {
+        auto event = NetConnect(12, "scan.exe", "10.0.0.1",
+            std::to_string(100 + i).c_str(), base + i * 100000000ULL);
+        detector.Enrich(event);
+        PS_CHECK(!HasField(event, edr::field::kPortScanScore));
+    }
+}
+
+void TestRepeatedPortRefreshAndInclusiveBoundary() {
+    edr::PortScanDetector detector(true, 30, 32, 3);
+    const uint64_t base = 600000000000ULL;
+    auto feed = [&](const char* port, unsigned seconds) {
+        auto event = NetConnect(12, "scan.exe", "10.0.0.1", port,
+            base + seconds * 10000000ULL);
+        detector.Enrich(event);
+        return event;
+    };
+    feed("1", 0);
+    feed("1", 20);
+    feed("2", 30);
+    auto third = feed("3", 50);
+    PS_CHECK(third.fields.at(edr::field::kPortScanPortCount) == "3");
+    PS_CHECK(third.fields.at(edr::field::kPortScanSamplePorts) == "1,2,3");
+}
+
+void TestNewEpisodeAfterContinuousHeartbeat() {
+    edr::PortScanDetector detector(true, 30, 32, 3);
+    const uint64_t base = 700000000000ULL;
+    auto feed = [&](const char* port, unsigned seconds) {
+        auto event = NetConnect(12, "scan.exe", "10.0.0.1", port,
+            base + seconds * 10000000ULL);
+        detector.Enrich(event);
+        return event;
+    };
+    feed("1", 0); feed("2", 1);
+    PS_CHECK(HasField(feed("3", 2), edr::field::kPortScanScore));
+    PS_CHECK(!HasField(feed("4", 3), edr::field::kPortScanScore));
+    feed("4", 20);
+    PS_CHECK(!HasField(feed("4", 40), edr::field::kPortScanScore));
+    PS_CHECK(!HasField(feed("5", 41), edr::field::kPortScanScore));
+    auto fresh = feed("6", 42);
+    PS_CHECK(fresh.fields.at(edr::field::kPortScanPortCount) == "3");
+    PS_CHECK(fresh.fields.at(edr::field::kPortScanSamplePorts) == "4,5,6");
+    PS_CHECK(!HasField(feed("7", 43), edr::field::kPortScanScore));
+}
+
+void TestOutOfOrderCannotAddOrRetireEvidence() {
+    edr::PortScanDetector detector(true, 30, 32, 3);
+    const uint64_t base = 800000000000ULL;
+    auto feed = [&](const char* port, unsigned seconds) {
+        auto event = NetConnect(12, "scan.exe", "10.0.0.1", port,
+            base + seconds * 10000000ULL);
+        detector.Enrich(event);
+        return event;
+    };
+    feed("1", 100); feed("2", 101);
+    PS_CHECK(!HasField(feed("3", 99), edr::field::kPortScanScore));
+    auto current = feed("4", 102);
+    PS_CHECK(current.fields.at(edr::field::kPortScanSamplePorts) == "1,2,4");
+}
+
+void TestPortCapacityRetainsMostRecentEvidence() {
+    edr::PortScanDetector detector(true, 30, 32, 256);
+    const uint64_t base = 900000000000ULL;
+    for (unsigned i = 1; i <= 256; ++i) {
+        auto event = NetConnect(12, "scan.exe", "10.0.0.1",
+            std::to_string(i).c_str(), base);
+        detector.Enrich(event);
+    }
+    for (unsigned i = 2; i <= 257; ++i) {
+        auto event = NetConnect(12, "scan.exe", "10.0.0.1",
+            std::to_string(i).c_str(), base + 300000000ULL);
+        detector.Enrich(event);
+    }
+    auto tick = NetConnect(12, "scan.exe", "10.0.0.1", "258",
+        base + 300000001ULL);
+    detector.Enrich(tick);
+    // All 256 refreshed/replaced observations remain current; no new episode.
+    PS_CHECK(!HasField(tick, edr::field::kPortScanScore));
+}
+
+void TestWrongEventTypeCannotMutateState() {
+    edr::PortScanDetector detector(true, 30, 32, 1);
+    auto event = NetConnect(12, "scan.exe", "10.0.0.1", "1", 1000);
+    event.type = EDR_EVT_PROCESS_START;
+    detector.Enrich(event);
+    PS_CHECK(detector.StateCount() == 0);
+    PS_CHECK(!HasField(event, edr::field::kPortScanScore));
+}
+
 } // namespace
 
 void RunPortScanDetectorTests() {
+    TestRollingPortsExpireDuringContinuousTraffic();
+    TestRepeatedPortRefreshAndInclusiveBoundary();
+    TestNewEpisodeAfterContinuousHeartbeat();
+    TestOutOfOrderCannotAddOrRetireEvidence();
+    TestPortCapacityRetainsMostRecentEvidence();
+    TestWrongEventTypeCannotMutateState();
     TestPidZeroIgnored();
     TestScanFlaggedOnSameHost();
     TestSplitAcrossHostsDoesNotFlag();
     TestWindowExpiryResetsFlag();
     TestDisabledAndFilters();
     TestCapacityEviction();
+    std::cout << "PASS port_scan: rolling expiry, refresh/boundary, rearm, rollback, capacity, type, existing regressions\n";
 }

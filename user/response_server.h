@@ -45,6 +45,9 @@ struct ResponseRequest {
     std::string allowedPorts;          /* comma-separated ports to keep open */
     /* Read-only triage_* actions: optional bounded result cap (0 = default). */
     uint32_t maxResults = 0;
+    /* triage_file optional content patterns: validated hex strings (2..128
+     * hex chars, at most 8 entries), decoded before execution. */
+    std::vector<std::string> triageFilePatterns;
 };
 
 struct ResponseIsolationResult {

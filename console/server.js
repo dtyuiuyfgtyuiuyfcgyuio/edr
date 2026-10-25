@@ -22,6 +22,7 @@ const { parseIocSet, runRetroHunt } = require('./retro_hunt');
 const { readHuntHistory } = require('./retro_hunt_history');
 const { buildNavigatorLayer } = require('./navigator_layer');
 const { createQueryGate, LedgerQueryBusyError } = require('./query_gate');
+const { rotateEventsFileIfNeeded, parseRotationConfig } = require('./events_rotation');
 
 const LIMITS = Object.freeze({
     bodyBytes: 256 * 1024,
@@ -806,6 +807,10 @@ function createRuntime(options = {}) {
     const loadIncidentLedger = options.ledgerReaders?.loadIncidentsAsync || incidents.loadIncidentsAsync;
     const ledgerQueryGate = createQueryGate();
     const deploymentSecurity = resolveDeploymentSecurity(env);
+    /* Events-ledger rotation knobs (EDR_EVENTS_ROTATE_BYTES / _KEEP). Parsed
+     * once at runtime start; an invalid explicit value throws RangeError so
+     * the misconfiguration is loud instead of silently disabling bounds. */
+    const eventsRotation = parseRotationConfig(env);
     const evidenceDir = env.EDR_EVIDENCE_DIR || 'C:\\ProgramData\\EDR\\evidence';
     const responseFoundationEnabled = env.EDR_RESPONSE_CHANNEL_ENABLE === 'true';
     const realTerminationEnabled = env.EDR_ENABLE_PROCESS_TERMINATION === 'true';
@@ -1036,6 +1041,31 @@ function createRuntime(options = {}) {
         if (!process.parentProcessKey && event.parentProcessKey) process.parentProcessKey = event.parentProcessKey;
     }
 
+    /* Bounded size for the events ledger: when the active file reaches the
+     * configured threshold it is rotated out synchronously BEFORE the
+     * append, keeping every write on one synchronous path so on-disk event
+     * ordering is preserved. Rotated files (events.jsonl.1..N) are cold
+     * history: the query/export routes serve the in-memory ring (the
+     * post-rotation window) and the retro hunt sweeps only the active file
+     * under its own byte budget — rotated files are never merged into
+     * reads. Rotation failures (EBUSY/EACCES/EPERM/...) never block the
+     * append; each distinct reason is logged once per state change and the
+     * next append retries the rotation. */
+    const eventsRotationReasonsLogged = new Set();
+    function appendEventLedgerLine(event) {
+        if (eventsRotation.enabled) {
+            const rotation = rotateEventsFileIfNeeded({ eventsPath: files.events, config: eventsRotation });
+            if (rotation.rotated) {
+                eventsRotationReasonsLogged.clear();
+                logger.log(`[edr-console] events ledger rotated (${rotation.bytes} bytes → events.jsonl.1)`);
+            } else if (rotation.reason && !eventsRotationReasonsLogged.has(rotation.reason)) {
+                eventsRotationReasonsLogged.add(rotation.reason);
+                logger.warn(`[edr-console] events ledger rotation deferred (${rotation.reason}); appends continue to the active file`);
+            }
+        }
+        appendJsonLine(files.events, event);
+    }
+
     function addEvent(event, persist) {
         const dedupKey = `${event.sourceId}\u0000${event.eventId}`;
         if (eventIds.has(dedupKey)) return false;
@@ -1044,7 +1074,7 @@ function createRuntime(options = {}) {
         events.push(event);
         if (events.length > LIMITS.events) events = events.slice(-Math.floor(LIMITS.events / 2));
         addProcessEvent(event);
-        if (persist) appendJsonLine(files.events, event);
+        if (persist) appendEventLedgerLine(event);
         return true;
     }
 
@@ -1337,6 +1367,9 @@ function createRuntime(options = {}) {
         } catch (error) { return next(error); }
     });
 
+    /* Reads are post-rotation-window: this route and /api/export/events
+     * serve the in-memory event ring, not the ledger files, so rotated
+     * events.jsonl.N history is intentionally absent from the results. */
     app.get('/api/events', auth('read'), (req, res, next) => {
         try {
             const limit = Math.min(Math.max(Number.parseInt(req.query.limit, 10) || 200, 1), LIMITS.queryLimit);
@@ -1591,6 +1624,9 @@ function createRuntime(options = {}) {
             }
             retroHuntActive += 1;
             try {
+                /* The hunt sweeps the ACTIVE events.jsonl only, bounded by
+                 * its own max_bytes budget; rotated events.jsonl.N history
+                 * is cold and never merged into the scan. */
                 const result = await runRetroHunt({ eventsPath: files.events, iocs, maxBytes });
                 retroHuntRuns.set(result.hunt_id, result);
                 while (retroHuntRuns.size > RETRO_HUNT_HISTORY) {
@@ -2398,7 +2434,7 @@ function createRuntime(options = {}) {
                 throw new ValidationError('query parameters are not accepted');
             rejectDuplicateJsonKeys(req.rawJsonBody || '');
             if (!isObject(req.body)) throw new ValidationError('request body must be an object');
-            exactKeys(req.body, ['path', 'sha256'], 'request body');
+            exactKeys(req.body, ['path', 'sha256', 'patterns'], 'request body');
             if (typeof req.body.path !== 'string')
                 throw new ValidationError('path must be a string');
             const targetPath = boundedString(req.body.path, 'path', 4096, true);
@@ -2412,6 +2448,23 @@ function createRuntime(options = {}) {
                 if (!/^[a-f0-9]{64}$/i.test(sha256))
                     throw new ValidationError('sha256 must be 64 hex characters');
             }
+            /* Optional content patterns: same bounds the native channel and
+             * the client enforce (1..8 entries, 2..128 even-length hex). */
+            let patterns;
+            if (req.body.patterns !== undefined) {
+                if (!Array.isArray(req.body.patterns) ||
+                    req.body.patterns.length < 1 || req.body.patterns.length > 8)
+                    throw new ValidationError('patterns must be 1..8 hex strings');
+                for (const pattern of req.body.patterns) {
+                    if (typeof pattern !== 'string' ||
+                        pattern.length % 2 !== 0 || pattern.length < 2 ||
+                        pattern.length > 128 || !/^[0-9a-fA-F]+$/.test(pattern))
+                        throw new ValidationError(
+                            'patterns entries must be even-length hex strings ' +
+                            'of 2..128 characters');
+                }
+                patterns = req.body.patterns.map((p) => p.toLowerCase());
+            }
             const action = 'triage_file';
             if (!responseFoundationEnabled || !responseClient) {
                 const consoleAuditWritten = writeTriageAuditSummary(action, null, req);
@@ -2421,7 +2474,10 @@ function createRuntime(options = {}) {
             }
             let result;
             try {
-                result = await responseClient.triageFile({ path: targetPath, sha256 });
+                const fileArgs = { path: targetPath };
+                if (sha256 !== undefined) fileArgs.sha256 = sha256;
+                if (patterns !== undefined) fileArgs.patterns = patterns;
+                result = await responseClient.triageFile(fileArgs);
             } catch (_) {
                 logger.warn('[edr-console] native triage unavailable');
                 const consoleAuditWritten = writeTriageAuditSummary(action, null, req);

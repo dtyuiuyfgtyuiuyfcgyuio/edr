@@ -13,6 +13,7 @@ Run from the repo root:
 """
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -308,16 +309,22 @@ class ConditionTests(unittest.TestCase):
         self.assertEqual(sorted(result.rule["match"]),
                          ["CommandLine", "Image"])
 
-    def test_parentheses_or_and_is_rejected(self):
+    def test_parentheses_or_and_expands_to_all(self):
+        # (a or b) and c == (Image: a|b) AND c: the OR branches differ only
+        # in Image's value, so they form a complete per-field cross product
+        # and convert to ONE flat "all" rule (previously a hard error).
         sigma = {"title": "t", "detection": {
             "a": {"Image": "a.exe"},
             "b": {"Image": "b.exe"},
             "c": {"CommandLine": "x"},
             "condition": "(a or b) and c"}}
-        with self.assertRaises(SigmaConvertError) as ctx:
-            convert(sigma)
-        self.assertIn("multiple fields", str(ctx.exception))
-        self.assertIn("Image", str(ctx.exception))
+        result = convert_or_fail(sigma)
+        self.assertEqual(result.rule["condition"], "all")
+        self.assertEqual(
+            result.rule["match"],
+            {"Image": {"regex": "(?i)^(?:a\\.exe|b\\.exe)$"},
+             "CommandLine": {"regex": "(?i)^x$"}})
+        self.assertTrue(any("cross product" in n for n in result.notes))
 
     def test_selection_list_of_single_field_maps_or_merges(self):
         sigma = {"title": "t", "detection": {
@@ -337,17 +344,23 @@ class ConditionTests(unittest.TestCase):
             convert(sigma)
         self.assertIn("multiple fields", str(ctx.exception))
 
-    def test_selection_list_with_and_not_filter_is_rejected(self):
-        # (I=a OR I=b) AND CL!=good expands to DNF terms that each constrain
-        # two fields - the flat all/any engine cannot express this, so the
-        # converter must fail instead of emitting a weaker rule.
+    def test_selection_list_with_and_not_filter_merges_per_field(self):
+        # (I=a OR I=b) AND CL!=good expands to two terms that share the
+        # CommandLine negation - a complete cross product (1 CL choice), so
+        # it converts to "all" with an Image alternation plus the
+        # not_regex filter, exactly equivalent to the Sigma condition
+        # (previously a hard error).
         sigma = {"title": "t", "detection": {
             "selection": [{"Image": "a.exe"}, {"Image": "b.exe"}],
             "filter": {"CommandLine": "good"},
             "condition": "selection and not filter"}}
-        with self.assertRaises(SigmaConvertError) as ctx:
-            convert(sigma)
-        self.assertIn("multiple fields", str(ctx.exception))
+        result = convert_or_fail(sigma)
+        self.assertEqual(result.rule["condition"], "all")
+        self.assertEqual(
+            result.rule["match"],
+            {"Image": {"regex": "(?i)^(?:a\\.exe|b\\.exe)$"},
+             "CommandLine": {"not_regex": "(?i)^good$"}})
+        self.assertTrue(any("M3" in w for w in result.warnings))
 
     def test_two_of_is_rejected(self):
         sigma = {"title": "t", "detection": {
@@ -441,6 +454,166 @@ class ConditionTests(unittest.TestCase):
             "condition": "selection", "timeframe": "15m"}}
         result = convert_or_fail(sigma)
         self.assertTrue(any("timeframe" in w for w in result.warnings))
+
+
+# ---------------------------------------------------------------------------
+# OR fan-out grouped by field: complete per-field cross products under "all"
+# ---------------------------------------------------------------------------
+
+class OrGroupingByFieldTests(unittest.TestCase):
+    """(A1 AND C) OR (A2 AND C) == (A1 OR A2) AND C.
+
+    A DNF whose branches form a complete per-field cross product converts
+    to ONE flat "all" rule: each OR'd field contributes a single match
+    entry whose regex alternates the branch predicates with per-alternative
+    anchoring; fields with one choice pass through unchanged. Anything else
+    (different field sets, partial cross products, per-field mixes
+    std::regex cannot express) fails loudly - never a weaker rule.
+
+    Anchoring correctness is additionally verified by compiling the emitted
+    regexes with Python's re and matching representative strings. The
+    engine uses std::regex ECMAScript; for the constructs the converter
+    emits (literals, '(?i)', '^'/'$', alternation, non-capturing groups,
+    lookaheads) the two dialects agree, so re is a faithful oracle here.
+    """
+
+    def test_value_list_endswith_and_contains_in_one_selection(self):
+        # The headline case: implicit OR of |endswith values on Image ANDed
+        # with CommandLine|contains inside ONE selection map.
+        sigma = {"title": "t", "detection": {
+            "selection": {"Image|endswith": ["\\sc.exe", "\\psexec.exe"],
+                          "CommandLine|contains": "create"},
+            "condition": "selection"}}
+        result = convert_or_fail(sigma)
+        self.assertEqual(result.rule["condition"], "all")
+        self.assertEqual(
+            result.rule["match"],
+            {"Image": {"regex": "(?i)(?:\\\\sc\\.exe$)|(?:\\\\psexec\\.exe$)"},
+             "CommandLine": {"regex": "(?i)create"}})
+        self.assertTrue(any("cross product" in n for n in result.notes))
+
+    def test_or_field_selection_anded_with_plain_selection(self):
+        # sel_a carries the OR'd field, sel_b is plain - same cross product
+        # as the single-selection case, reached via 'sel_a and sel_b'.
+        sigma = {"title": "t", "detection": {
+            "sel_a": {"Image|endswith": ["\\sc.exe", "\\wmic.exe"]},
+            "sel_b": {"CommandLine|contains": "create"},
+            "condition": "sel_a and sel_b"}}
+        result = convert_or_fail(sigma)
+        self.assertEqual(result.rule["condition"], "all")
+        self.assertEqual(
+            result.rule["match"]["Image"],
+            {"regex": "(?i)(?:\\\\sc\\.exe$)|(?:\\\\wmic\\.exe$)"})
+        self.assertEqual(result.rule["match"]["CommandLine"],
+                         {"regex": "(?i)create"})
+
+    def test_value_lists_on_both_fields_form_full_cross_product(self):
+        # 2 x 2 = 4 DNF branches, all combinations occur -> both fields
+        # merge into one alternation entry each under "all".
+        sigma = {"title": "t", "detection": {
+            "selection": {"Image": ["a.exe", "b.exe"],
+                          "CommandLine": ["x", "y"]},
+            "condition": "selection"}}
+        result = convert_or_fail(sigma)
+        self.assertEqual(result.rule["condition"], "all")
+        self.assertEqual(
+            result.rule["match"],
+            {"Image": {"regex": "(?i)^(?:a\\.exe|b\\.exe)$"},
+             "CommandLine": {"regex": "(?i)^(?:x|y)$"}})
+
+    def test_same_field_contains_and_endswith_merge_per_alternative(self):
+        # Operator mix on ONE field across OR branches: contains stays
+        # unanchored, endswith keeps its '$' - each alternative anchored
+        # separately inside the alternation, verified against Python re.
+        sigma = {"title": "t", "detection": {
+            "selection": [{"Image|contains": "svc"},
+                          {"Image|endswith": "\\wmic.exe"}],
+            "filter": {"CommandLine|contains": "create"},
+            "condition": "selection and filter"}}
+        result = convert_or_fail(sigma)
+        self.assertEqual(result.rule["condition"], "all")
+        self.assertEqual(
+            result.rule["match"]["Image"],
+            {"regex": "(?i)(?:svc)|(?:\\\\wmic\\.exe$)"})
+        self.assertEqual(result.rule["match"]["CommandLine"],
+                         {"regex": "(?i)create"})
+        pattern = result.rule["match"]["Image"]["regex"]
+        for value in ("C:\\tools\\svcmon.exe", "C:\\Windows\\wmic.exe",
+                      "SVCCTRL host"):
+            self.assertIsNotNone(re.search(pattern, value), value)
+        for value in ("C:\\Windows\\notepad.exe", "C:\\tools\\wmic.exe.bak",
+                      "xwmic.exe"):
+            self.assertIsNone(re.search(pattern, value), value)
+
+    def test_same_field_equality_and_endswith_merge_via_zero_width(self):
+        # Plain equality (case-insensitive) in one branch, |endswith in the
+        # other: the fallback merge emits '^'-anchored zero-width branches,
+        # so the equality alternative matches the WHOLE value only.
+        sigma = {"title": "t", "detection": {
+            "selection": [{"Image": "a.exe"},
+                          {"Image|endswith": "\\rundll32.exe"}],
+            "filter": {"CommandLine": "x"},
+            "condition": "selection and filter"}}
+        result = convert_or_fail(sigma)
+        self.assertEqual(result.rule["condition"], "all")
+        self.assertEqual(
+            result.rule["match"]["Image"],
+            {"regex": "(?i)(?:^(?=a\\.exe$))"
+                      "|(?:^(?=.*(?:\\\\rundll32\\.exe$)))"})
+        pattern = result.rule["match"]["Image"]["regex"]
+        for value in ("a.exe", "A.EXE", "C:\\sys\\rundll32.exe"):
+            self.assertIsNotNone(re.search(pattern, value), value)
+        for value in ("xa.exe", "a.exe.bak", "rundll32.exe"):
+            self.assertIsNone(re.search(pattern, value), value)
+
+    def test_case_sensitive_re_mixed_with_values_on_one_field_rejected(self):
+        # Per-alternative anchoring cannot fix a case-flag mix: |re is
+        # case-sensitive, plain values are not, and one std::regex pattern
+        # carries only one leading "(?i)".
+        sigma = {"title": "t", "detection": {
+            "selection": [{"Image|re": "a\\.exe$", "CommandLine": "x"},
+                          {"Image": "b.exe", "CommandLine": "x"}],
+            "condition": "selection"}}
+        with self.assertRaises(SigmaConvertError) as ctx:
+            convert(sigma)
+        self.assertIn("case-insensitive and case-sensitive",
+                      str(ctx.exception))
+        self.assertIn("Image", str(ctx.exception))
+
+    def test_partial_cross_product_is_rejected(self):
+        # Only 2 of the 4 per-field combinations occur; per-field merging
+        # would also match (a.exe AND y) - must stay a loud error.
+        sigma = {"title": "t", "detection": {
+            "a": {"Image": "a.exe", "CommandLine": "x"},
+            "b": {"Image": "b.exe", "CommandLine": "y"},
+            "condition": "a or b"}}
+        with self.assertRaises(SigmaConvertError) as ctx:
+            convert(sigma)
+        self.assertIn("multiple fields", str(ctx.exception))
+        self.assertIn("partial per-field cross product", str(ctx.exception))
+        self.assertIn("Image", str(ctx.exception))
+
+    def test_or_branches_with_different_field_sets_rejected(self):
+        sigma = {"title": "t", "detection": {
+            "a": {"Image": "a.exe", "CommandLine": "x"},
+            "b": {"Image": "b.exe"},
+            "condition": "a or b"}}
+        with self.assertRaises(SigmaConvertError) as ctx:
+            convert(sigma)
+        self.assertIn("different field sets", str(ctx.exception))
+
+    def test_not_of_or_group_on_one_field_de_morgan(self):
+        # not (A or B) == not A and not B: one conjunction term; the two
+        # not_regex entries on one field merge into a single alternation.
+        sigma = {"title": "t", "detection": {
+            "a": {"Image|contains": "tmp"},
+            "b": {"Image|contains": "temp"},
+            "condition": "not (a or b)"}}
+        result = convert_or_fail(sigma)
+        self.assertEqual(result.rule["condition"], "all")
+        self.assertEqual(result.rule["match"]["Image"],
+                         {"not_regex": "(?i)(?:tmp)|(?:temp)"})
+        self.assertTrue(any("M3" in w for w in result.warnings))
 
 
 # ---------------------------------------------------------------------------
@@ -916,13 +1089,16 @@ class CliTests(unittest.TestCase):
         self.assertIn("base64", proc.stderr)
 
     def test_unsupported_condition_exits_1(self):
+        # A partial cross product: only 2 of the 4 Image x CommandLine
+        # combinations occur, so per-field merging would broaden the rule -
+        # the converter must fail loudly. (The former "(a or b) and c"
+        # single-field-OR shape now converts successfully under "all".)
         bad = self.root / "complex.yml"
         bad.write_text("title: complex\n"
                        "detection:\n"
-                       "  a: {Image: a.exe}\n"
-                       "  b: {Image: b.exe}\n"
-                       "  c: {CommandLine: x}\n"
-                       "  condition: (a or b) and c\n", encoding="utf-8")
+                       "  a: {Image: a.exe, CommandLine: x}\n"
+                       "  b: {Image: b.exe, CommandLine: y}\n"
+                       "  condition: a or b\n", encoding="utf-8")
         proc = subprocess.run(
             [sys.executable, str(SCRIPT_PATH), str(bad)],
             cwd=str(REPO_ROOT), capture_output=True, encoding="utf-8",

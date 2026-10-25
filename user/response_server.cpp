@@ -800,7 +800,8 @@ bool ParseResponseRequest(const std::string& payload, uint64_t nowFileTime,
             if (!ExactKeys(root, {"version", "requestId", "timestamp", "action",
                                   "target"}, error)) return false;
             const auto* target = Required(root, "target", jsonlite::Type::Object, error);
-            if (!target || !ExactKeys(*target, {"path", "sha256"}, error)) return false;
+            if (!target || !ExactKeys(*target, {"path", "sha256", "patterns"},
+                                      error)) return false;
             const auto* path = Required(*target, "path", jsonlite::Type::String, error);
             /* ValidQuarantinePath is the shared absolute-local-drive path
              * check (rejects UNC/device paths, control characters). */
@@ -815,6 +816,43 @@ bool ParseResponseRequest(const std::string& payload, uint64_t nowFileTime,
                     return false;
                 }
                 candidate.sha256Hex = expected->str;
+            }
+            if (const auto* patterns = target->find("patterns")) {
+                /* Optional content patterns: at most 8 hex strings, each
+                 * 2..128 hex chars (decoded to 1..64 bytes by the executor).
+                 * Invalid entries reject the whole request; nothing is
+                 * partially accepted. */
+                if (patterns->type != jsonlite::Type::Array ||
+                    patterns->array.empty() ||
+                    patterns->array.size() >
+                        response_triage::kTriageFileMaxPatterns) {
+                    error = "target.patterns must be 1..8 hex strings";
+                    return false;
+                }
+                for (const auto& entry : patterns->array) {
+                    const bool valid = entry.type == jsonlite::Type::String &&
+                        entry.str.size() >=
+                            response_triage::kTriageFilePatternHexMin &&
+                        entry.str.size() <=
+                            response_triage::kTriageFilePatternHexMax &&
+                        entry.str.size() % 2 == 0;
+                    if (!valid) {
+                        error = "target.patterns entries must be 2..128 "
+                                "even-length hex strings";
+                        return false;
+                    }
+                    for (const char c : entry.str) {
+                        const bool hexDigit =
+                            (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                            (c >= 'A' && c <= 'F');
+                        if (!hexDigit) {
+                            error = "target.patterns entries must be 2..128 "
+                                    "even-length hex strings";
+                            return false;
+                        }
+                    }
+                    candidate.triageFilePatterns.push_back(entry.str);
+                }
             }
             candidate.kind = ResponseRequest::Kind::TriageFile;
             candidate.path = path->str;
@@ -1773,6 +1811,23 @@ struct ResponseServer::Impl {
                 triage.kind = response_triage::TriageKind::Connections;
             } else if (request.kind == ResponseRequest::Kind::TriageFile) {
                 triage.kind = response_triage::TriageKind::File;
+                /* Hex strings were validated at parse time; decode here. */
+                triage.patterns.reserve(request.triageFilePatterns.size());
+                for (const auto& hex : request.triageFilePatterns) {
+                    std::vector<unsigned char> bytes;
+                    bytes.reserve(hex.size() / 2);
+                    for (size_t i = 0; i + 1 < hex.size(); i += 2) {
+                        auto nibble = [](char c) -> unsigned char {
+                            if (c >= '0' && c <= '9') return c - '0';
+                            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                            return c - 'A' + 10;
+                        };
+                        bytes.push_back(
+                            static_cast<unsigned char>((nibble(hex[i]) << 4) |
+                                                       nibble(hex[i + 1])));
+                    }
+                    triage.patterns.push_back(std::move(bytes));
+                }
             }
             std::string response;
             {

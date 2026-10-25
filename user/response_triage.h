@@ -35,6 +35,15 @@ constexpr size_t kTriageMaxTableBytes = 16 * 1024 * 1024;
 constexpr size_t kTriageResponseBudgetBytes = 15 * 1024;
 /* Reserved head-room for the envelope around the entry arrays. */
 constexpr size_t kTriageEnvelopeReserveBytes = 512;
+/* triage_file optional content patterns: at most 8 hex-encoded byte
+ * strings, each 2..128 hex chars (1..64 bytes). Occurrence counts use a
+ * non-overlapping forward scan and stop reporting at this cap. */
+constexpr size_t kTriageFileMaxPatterns = 8;
+constexpr size_t kTriageFilePatternHexMin = 2;
+constexpr size_t kTriageFilePatternHexMax = 128;
+constexpr uint32_t kTriageFilePatternHitsCap = 1000;
+/* Pattern scan chunk size for the streaming read. */
+constexpr size_t kTriageScanChunkBytes = 64 * 1024;
 
 enum class TriageKind { Processes, Connections, File };
 
@@ -45,6 +54,9 @@ struct TriageRequest {
     uint32_t maxResults = 0;         /* 0 = protocol default */
     std::string path;                /* UTF-8; File only */
     std::string expectedSha256Hex;   /* empty = no expected hash; File only */
+    /* Decoded content patterns for triage_file; empty = no scan. Hex text
+     * is validated/decoded at parse time in response_server.cpp. */
+    std::vector<std::vector<unsigned char>> patterns;
 };
 
 struct ProcessEntry {
@@ -86,6 +98,12 @@ struct TriageConnectionsResult {
     std::vector<ConnectionEntry> connections;
 };
 
+/* One counted pattern occurrence (triage_file pattern scan). */
+struct TriagePatternHit {
+    uint32_t index = 0; /* 0-based position in the request pattern array */
+    uint32_t hits = 0;  /* non-overlapping forward occurrences, capped */
+};
+
 struct TriageFileResult {
     /* ok | invalid_path | not_found | access_denied | directory |
      * reparse_rejected | file_too_large | hash_failed */
@@ -97,6 +115,11 @@ struct TriageFileResult {
     std::string sha256Hex;
     bool hasExpectedHash = false; /* request carried a 64-hex sha256 */
     bool hashMatched = false;
+    /* Content-pattern scan (independent of the hash fields). Only entries
+     * with hits > 0, in request order. */
+    bool hasPatterns = false;
+    std::vector<TriagePatternHit> patternHits;
+    bool patternScanFailed = false; /* mid-scan I/O error; hits omitted */
 };
 
 /* Platform seam so triage runs headless with fakes (mirrors the
@@ -117,6 +140,11 @@ public:
     virtual bool FileInformation(HANDLE file, BY_HANDLE_FILE_INFORMATION& info,
                                  DWORD& error) = 0;
     virtual bool HashFile(HANDLE file, std::string& sha256Hex, DWORD& error) = 0;
+    /* Pattern-scan seam: sequential positional reads over the opened handle
+     * (HashFile above consumes the pointer, so scans re-seek to begin). */
+    virtual bool SeekBegin(HANDLE file, DWORD& error) = 0;
+    virtual bool ReadChunk(HANDLE file, unsigned char* buffer, DWORD bytesToRead,
+                           DWORD& read, DWORD& error) = 0;
     virtual void Close(HANDLE file) = 0;
 };
 
@@ -137,6 +165,9 @@ public:
     bool FileInformation(HANDLE file, BY_HANDLE_FILE_INFORMATION& info,
                          DWORD& error) override;
     bool HashFile(HANDLE file, std::string& sha256Hex, DWORD& error) override;
+    bool SeekBegin(HANDLE file, DWORD& error) override;
+    bool ReadChunk(HANDLE file, unsigned char* buffer, DWORD bytesToRead,
+                   DWORD& read, DWORD& error) override;
     void Close(HANDLE file) override;
 };
 
@@ -150,10 +181,13 @@ TriageConnectionsResult CollectTriageConnections(ITriagePlatform& platform,
 
 /* Read-only file facts. Never follows reparse points; hashes the opened
  * handle (not a second open by path) so the digest covers the exact object
- * that was size-checked. */
-TriageFileResult CollectTriageFile(ITriagePlatform& platform,
-                                   const std::string& pathUtf8,
-                                   const std::string& expectedSha256Hex);
+ * that was size-checked. When `patterns` is non-empty, the same handle is
+ * re-seeked and streamed once more, counting non-overlapping forward
+ * occurrences of each byte pattern (each capped independently). */
+TriageFileResult CollectTriageFile(
+    ITriagePlatform& platform, const std::string& pathUtf8,
+    const std::string& expectedSha256Hex,
+    const std::vector<std::vector<unsigned char>>& patterns = {});
 
 /* BCrypt SHA-256 over an already-opened read handle; hex lowercase output.
  * Extracted shape of NativeQuarantinePlatform::Hash (quarantine code is not

@@ -53,6 +53,9 @@ Sigma subset -> EDR mapping table:
     selection map                 -> match entries, fields ANDed
     selection list                -> implicit OR of the maps
     field: [v1, v2]               -> implicit OR of the values on that field
+                                     (one alternation regex; still ONE entry
+                                     when other fields are ANDed in the same
+                                     selection - see the "(a or b) and c" row)
     keywords: [k1, k2]            -> OR of contains-style constraints on the
                                      --keyword-field (default "command_line")
     (plain) value, no wildcard    -> regex "(?i)^<escaped>$" (Sigma matches
@@ -74,8 +77,20 @@ Sigma subset -> EDR mapping table:
     not sel                       -> not_regex on the affected fields
     1 of x / 1 of them            -> OR of the matching selections
     all of x / all of them        -> AND of the matching selections
-    (a or b) and c                -> NOT representable (the engine has flat
-                                     all/any only) -> hard error
+    (a or b) and c                -> one rule, condition "all", WHEN the OR
+                                     branches form a complete per-field
+                                     cross product (every branch constrains
+                                     the same fields and every combination
+                                     of the per-field constraints occurs):
+                                     each OR'd field then contributes ONE
+                                     match entry with an alternation regex
+                                     in which every alternative keeps its
+                                     own anchors, e.g. Image|endswith:
+                                     [a, b] ANDed with CommandLine|contains
+                                     -> Image regex "(?i)(?:a$)|(?:b$)".
+                                     Partial cross products or branches
+                                     with different field sets -> hard
+                                     error naming the fields.
 
 Rule id policy (the loader requires a non-empty unique id):
     - EDR-NNN ids are curated by hand; this converter never invents one.
@@ -87,14 +102,27 @@ Rule id policy (the loader requires a non-empty unique id):
       but the standalone rule-lint reports bad_id; prefer --id-start.
 
 Hard limitations (each is a precise error - never a silently weaker rule):
-    - An OR branch that constrains MORE THAN ONE field (e.g. a selection list
-      of multi-field maps under "1 of") cannot be expressed by the flat
-      all/any engine -> error naming the fields.
+    - An OR across selections that constrain multiple fields is expressible
+      only when the branches form a COMPLETE per-field cross product: every
+      branch constrains the same field set and every combination of the
+      per-field constraints occurs (e.g. a value list on one field ANDed
+      with other fields inside ONE selection map, or "(sel_a or sel_b) and
+      sel_c" where sel_a/sel_b differ only in one field's value). Each
+      OR'd field then merges into ONE alternation regex with
+      PER-ALTERNATIVE ANCHORING (contains stays unanchored, endswith/
+      startswith keep their anchor, equality becomes a '^' zero-width
+      branch), so operator mixes on one field - e.g. Image|contains in one
+      branch and Image|endswith in another - merge provably correctly.
+      Branches with different field sets or a partial cross product (only
+      some combinations occur) stay errors naming the fields: per-field
+      merging would also match combinations the Sigma rule excludes.
     - "N of x" with N >= 2 is not supported (only "1 of" / "all of").
     - Modifiers outside {contains, all, startswith, endswith, re, exists}
       (base64*, utf16*, wide, lt/gt/...) are rejected.
     - Mixing case-insensitive (Sigma string) and case-sensitive (|re) regex
-      constraints on the SAME field cannot share one std::regex pattern.
+      constraints on the SAME field cannot share one std::regex pattern -
+      including alternatives merged into one OR alternation (std::regex
+      has no per-part flags).
 
 CLI:
     py -3.12 scripts/sigma_to_edr.py <input.yml> [--out out.json]
@@ -809,16 +837,19 @@ def _materialize_ieq(predicates, where):
 
 
 def merge_any_terms(term_predicates, where):
-    """Map a multi-term DNF onto condition "any" (OR across fields)."""
+    """Map an all-single-field DNF onto condition "any" (OR across fields).
+
+    Precondition, checked by the caller: every term constrains exactly one
+    field. Multi-field branches are routed to merge_or_terms_by_field()
+    first, so tripping the guard below means an internal invariant broke.
+    """
     field_terms = {}
     for preds in term_predicates:
         if len(preds) != 1:
             raise SigmaConvertError(
-                "%s: the condition requires OR across selections that each "
-                "constrain multiple fields (%s). The engine's flat "
-                "'all'/'any' condition can only OR across single fields - "
-                "split the Sigma rule into one rule per OR branch or simplify "
-                "the condition." % (where, ", ".join(sorted(preds))))
+                "%s: internal error: a multi-field term (%s) reached the "
+                "single-field 'any' merge path"
+                % (where, ", ".join(sorted(preds))))
         (field, pred), = preds.items()
         field_terms.setdefault(field, []).append(pred)
 
@@ -828,6 +859,73 @@ def merge_any_terms(term_predicates, where):
             match[field] = preds[0]
         else:
             match[field] = {"regex": or_merge_field_preds(preds, field, where)}
+    return match
+
+
+def merge_or_terms_by_field(term_predicates, where):
+    """Map a multi-term DNF with multi-field branches onto condition "all".
+
+    A disjunction of conjunctions equals a per-field conjunction when the
+    branches form a COMPLETE CROSS PRODUCT: every branch constrains the
+    same field set, and the branches enumerate every combination of the
+    per-field predicates - (A1 AND C) OR (A2 AND C) == (A1 OR A2) AND C.
+    Each field then contributes exactly one match entry; fields with more
+    than one distinct predicate OR-merge via or_merge_field_preds(), which
+    anchors each alternative separately (endswith keeps its '$', startswith
+    its '^', equality becomes a '^' zero-width branch), so operator mixes
+    on one field merge provably correctly.
+
+    Raises SigmaConvertError when the branches constrain different field
+    sets, when only a partial cross product occurs (per-field merging would
+    then also match combinations the Sigma rule excludes - never a weaker
+    rule), or when or_merge_field_preds() cannot express a field's
+    alternatives (e.g. case-sensitive |re mixed with case-insensitive
+    values on the same field).
+    """
+    def pred_key(pred):
+        return json.dumps(pred, sort_keys=True, ensure_ascii=True)
+
+    field_sets = [frozenset(preds) for preds in term_predicates]
+    fields = sorted(field_sets[0])
+    for preds, fset in zip(term_predicates, field_sets):
+        if fset != field_sets[0]:
+            raise SigmaConvertError(
+                "%s: the condition requires OR across selections that "
+                "constrain different field sets ('%s' vs '%s'); the flat "
+                "all/any engine cannot express that - split the Sigma rule "
+                "into one rule per OR branch or simplify the condition."
+                % (where, ", ".join(sorted(fset)), ", ".join(fields)))
+
+    choices = {f: {} for f in fields}  # field -> {pred_key: pred}, ordered
+    branch_keys = set()
+    for preds in term_predicates:
+        branch_keys.add(tuple(pred_key(preds[f]) for f in fields))
+        for f in fields:
+            choices[f].setdefault(pred_key(preds[f]), preds[f])
+
+    # The branch set is always a subset of the per-field cross product and
+    # every listed choice occurs in some branch, so equal cardinality means
+    # the branches ARE the full cross product - the only shape for which
+    # per-field OR-merging is semantically equal to the Sigma condition.
+    combos = 1
+    for f in fields:
+        combos *= len(choices[f])
+    if combos != len(branch_keys):
+        shape = " x ".join("%d on '%s'" % (len(choices[f]), f) for f in fields)
+        raise SigmaConvertError(
+            "%s: the condition requires OR across selections that each "
+            "constrain multiple fields (%s), but the branches form only a "
+            "partial per-field cross product (%s => %d combinations, %d "
+            "occur); per-field merging would also match combinations the "
+            "Sigma rule excludes - split the Sigma rule into one rule per "
+            "OR branch or simplify the condition."
+            % (where, ", ".join(fields), shape, combos, len(branch_keys)))
+
+    match = {}
+    for f in fields:
+        preds = list(choices[f].values())
+        match[f] = preds[0] if len(preds) == 1 else \
+            {"regex": or_merge_field_preds(preds, f, where)}
     return match
 
 
@@ -1143,9 +1241,21 @@ def convert_sigma_dict(sigma, keyword_field=DEFAULT_KEYWORD_FIELD,
         condition = "all"
         match = merge_term_atoms(unique_terms[0], where)
     else:
-        condition = "any"
-        match = merge_any_terms(
-            [merge_term_atoms(t, where) for t in unique_terms], where)
+        term_preds = [merge_term_atoms(t, where) for t in unique_terms]
+        if all(len(preds) == 1 for preds in term_preds):
+            condition = "any"
+            match = merge_any_terms(term_preds, where)
+        else:
+            # At least one OR branch constrains multiple fields. When the
+            # branches form a complete per-field cross product the OR moves
+            # inside each field (one alternation entry per field under a
+            # flat "all"); anything else fails loudly inside.
+            condition = "all"
+            match = merge_or_terms_by_field(term_preds, where)
+            notes.append(
+                "condition OR fan-out of %d branches decomposed into a "
+                "complete per-field cross product under engine 'all' (%d "
+                "field(s))" % (len(unique_terms), len(match)))
     _materialize_ieq(match, where)
 
     rule_id_final = allocate_id(sigma, rule_id, id_start, existing_ids, notes)

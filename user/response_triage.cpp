@@ -445,6 +445,30 @@ bool NativeTriagePlatform::HashFile(HANDLE file, std::string& sha256Hex,
     return ComputeFileSha256Hex(file, sha256Hex, error);
 }
 
+bool NativeTriagePlatform::SeekBegin(HANDLE file, DWORD& error) {
+    error = ERROR_SUCCESS;
+    LARGE_INTEGER zero = {};
+    if (!SetFilePointerEx(file, zero, nullptr, FILE_BEGIN)) {
+        error = GetLastError();
+        if (error == ERROR_SUCCESS) error = ERROR_SEEK;
+        return false;
+    }
+    return true;
+}
+
+bool NativeTriagePlatform::ReadChunk(HANDLE file, unsigned char* buffer,
+                                     DWORD bytesToRead, DWORD& read,
+                                     DWORD& error) {
+    error = ERROR_SUCCESS;
+    read = 0;
+    if (!ReadFile(file, buffer, bytesToRead, &read, nullptr)) {
+        error = GetLastError();
+        if (error == ERROR_SUCCESS) error = ERROR_READ_FAULT;
+        return false;
+    }
+    return true;
+}
+
 void NativeTriagePlatform::Close(HANDLE file) {
     if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
 }
@@ -518,11 +542,92 @@ TriageConnectionsResult CollectTriageConnections(ITriagePlatform& platform,
     return result;
 }
 
-TriageFileResult CollectTriageFile(ITriagePlatform& platform,
-                                   const std::string& pathUtf8,
-                                   const std::string& expectedSha256Hex) {
+/* Streams the opened handle in kTriageScanChunkBytes chunks, carrying the
+ * last (maxPatternLen - 1) stream bytes between chunks so patterns may span
+ * chunk boundaries. Occurrences are counted with a non-overlapping forward
+ * scan: after a hit at absolute offset i, the next search position for that
+ * pattern is i + patternLen. Each pattern stops counting (the scan continues
+ * for the others) once its count reaches kTriageFilePatternHitsCap. */
+static bool ScanFileForPatterns(
+    ITriagePlatform& platform, HANDLE file,
+    const std::vector<std::vector<unsigned char>>& patterns,
+    std::vector<TriagePatternHit>& hitsOut, DWORD& error) {
+    hitsOut.clear();
+    error = ERROR_SUCCESS;
+    const size_t count = patterns.size();
+    if (count == 0) return true;
+    size_t maxLen = 1;
+    for (const auto& pattern : patterns)
+        maxLen = (std::max)(maxLen, pattern.size());
+    /* nextScanPos[p]: absolute offset where the next match for p may start
+     * (positions below it were already tested or consumed by a hit). */
+    std::vector<uint64_t> nextScanPos(count, 0);
+    std::vector<uint32_t> hits(count, 0);
+    std::vector<bool> capped(count, false);
+    if (!platform.SeekBegin(file, error)) return false;
+    /* carry holds the last (maxLen - 1) bytes of the stream consumed so
+     * far; `consumed` is the absolute stream length already read. */
+    std::vector<unsigned char> carry, window, chunk(kTriageScanChunkBytes);
+    carry.reserve(maxLen);
+    window.reserve(kTriageScanChunkBytes + maxLen);
+    uint64_t consumed = 0;
+    bool allCapped = false;
+    while (!allCapped) {
+        DWORD read = 0;
+        if (!platform.ReadChunk(file, chunk.data(),
+                                static_cast<DWORD>(chunk.size()), read,
+                                error))
+            return false;
+        if (read == 0) break;
+        /* window covers absolute [consumed - carry.size(), consumed + read). */
+        window.assign(carry.begin(), carry.end());
+        window.insert(window.end(), chunk.begin(), chunk.begin() + read);
+        const uint64_t windowStart = consumed - carry.size();
+        const uint64_t windowEnd = consumed + read;
+        allCapped = true;
+        for (size_t p = 0; p < count; ++p) {
+            if (capped[p]) continue;
+            allCapped = false;
+            const auto& pattern = patterns[p];
+            const size_t len = pattern.size();
+            uint64_t i = (std::max)(nextScanPos[p], windowStart);
+            for (; i + len <= windowEnd; ++i) {
+                const size_t offset = static_cast<size_t>(i - windowStart);
+                if (std::memcmp(window.data() + offset, pattern.data(), len)
+                    != 0)
+                    continue;
+                ++hits[p];
+                i += len - 1; /* the loop's ++i lands just past the hit */
+                nextScanPos[p] = i + 1;
+                if (hits[p] >= kTriageFilePatternHitsCap) {
+                    capped[p] = true;
+                    break;
+                }
+            }
+        }
+        consumed = windowEnd;
+        /* New carry: the last (maxLen - 1) bytes of the stream so far. */
+        const size_t tailLen = (std::min<size_t>)(maxLen - 1, window.size());
+        carry.assign(window.end() - static_cast<std::ptrdiff_t>(tailLen),
+                     window.end());
+    }
+    for (size_t p = 0; p < count; ++p) {
+        if (hits[p] == 0) continue;
+        TriagePatternHit hit;
+        hit.index = static_cast<uint32_t>(p);
+        hit.hits = hits[p];
+        hitsOut.push_back(hit);
+    }
+    return true;
+}
+
+TriageFileResult CollectTriageFile(
+    ITriagePlatform& platform, const std::string& pathUtf8,
+    const std::string& expectedSha256Hex,
+    const std::vector<std::vector<unsigned char>>& patterns) {
     TriageFileResult result;
     result.hasExpectedHash = !expectedSha256Hex.empty();
+    result.hasPatterns = !patterns.empty();
     std::wstring wide;
     if (!WideFromUtf8(pathUtf8, wide) || !AbsoluteDrivePath(wide)) {
         result.status = "invalid_path";
@@ -603,6 +708,18 @@ TriageFileResult CollectTriageFile(ITriagePlatform& platform,
     }
     if (result.hasExpectedHash)
         result.hashMatched = HashMatches(result.sha256Hex, expectedSha256Hex);
+    if (result.hasPatterns) {
+        /* Scan failure never fails the read-only query: the hash facts are
+         * already complete, so the response keeps status "ok" and reports
+         * pattern_scan_failed instead of dropping everything. */
+        std::vector<TriagePatternHit> hits;
+        if (!ScanFileForPatterns(platform, file, patterns, hits, error)) {
+            result.patternScanFailed = true;
+            result.win32Error = error;
+        } else {
+            result.patternHits = std::move(hits);
+        }
+    }
     return result;
 }
 
@@ -757,6 +874,19 @@ std::string ExecuteTriageAction(IResponseActionAudit& audit,
             if (result.hasExpectedHash) {
                 dataFields += ",\"hash_matched\":";
                 dataFields += result.hashMatched ? "true" : "false";
+            }
+            if (result.hasPatterns) {
+                dataFields += ",\"pattern_hits\":[";
+                for (size_t i = 0; i < result.patternHits.size(); ++i) {
+                    if (i != 0) dataFields += ",";
+                    dataFields += "{\"index\":" +
+                        std::to_string(result.patternHits[i].index);
+                    dataFields += ",\"hits\":" +
+                        std::to_string(result.patternHits[i].hits) + "}";
+                }
+                dataFields += "]";
+                if (result.patternScanFailed)
+                    dataFields += ",\"pattern_scan_failed\":true";
             }
         }
     }

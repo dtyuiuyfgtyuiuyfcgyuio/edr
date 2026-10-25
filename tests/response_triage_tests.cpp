@@ -157,6 +157,34 @@ public:
         return true;
     }
 
+    /* Pattern-scan seam: serves an in-memory byte stream per read position. */
+    std::vector<unsigned char> fileBytes;
+    bool failSeek = false;
+    bool failRead = false;
+    size_t readCursor = 0;
+
+    bool SeekBegin(HANDLE file, DWORD& error) override {
+        (void)file;
+        if (failSeek) { error = ERROR_SEEK; return false; }
+        readCursor = 0;
+        error = ERROR_SUCCESS;
+        return true;
+    }
+
+    bool ReadChunk(HANDLE file, unsigned char* buffer, DWORD bytesToRead,
+                   DWORD& read, DWORD& error) override {
+        (void)file;
+        if (failRead) { error = ERROR_READ_FAULT; read = 0; return false; }
+        read = static_cast<DWORD>(
+            (std::min)(static_cast<size_t>(bytesToRead),
+                       fileBytes.size() - readCursor));
+        if (read != 0)
+            std::memcpy(buffer, fileBytes.data() + readCursor, read);
+        readCursor += read;
+        error = ERROR_SUCCESS;
+        return true;
+    }
+
     void Close(HANDLE file) override {
         (void)file;
         ++closeCalls;
@@ -438,6 +466,155 @@ void TestTriageFileParseRules() {
     TRIAGE_CHECK(ParseError(FilePayload(
         "{\"path\":\"\\\\\\\\srv\\\\share\\\\file.txt\"}")) ==
         "triage_file target path is invalid");
+}
+
+void TestTriageFilePatternsParseRules() {
+    /* Valid: single, multiple, mixed-case hex, 8-entry cap, 128-hex max. */
+    ResponseRequest request = ParseOk(FilePayload(
+        "{\"path\":\"C:\\\\a.bin\",\"patterns\":[\"414243\"]}"));
+    TRIAGE_CHECK(request.kind == ResponseRequest::Kind::TriageFile);
+    TRIAGE_CHECK(request.triageFilePatterns.size() == 1);
+    TRIAGE_CHECK(request.triageFilePatterns[0] == "414243");
+
+    std::string many;
+    for (int i = 0; i < 8; ++i) {
+        if (i != 0) many += ",";
+        many += "\"4d\"";
+    }
+    request = ParseOk(FilePayload(
+        "{\"path\":\"C:\\\\a.bin\",\"patterns\":[" + many + "]}"));
+    TRIAGE_CHECK(request.triageFilePatterns.size() == 8);
+
+    request = ParseOk(FilePayload(
+        "{\"path\":\"C:\\\\a.bin\",\"patterns\":[\"" +
+        std::string(128, 'a') + "\"]}"));
+    TRIAGE_CHECK(request.triageFilePatterns[0].size() == 128);
+
+    request = ParseOk(FilePayload(
+        "{\"path\":\"C:\\\\a.bin\",\"sha256\":\"" +
+        std::string(kSha256OfAbc) + "\",\"patterns\":[\"4142\"]}"));
+    TRIAGE_CHECK(request.triageFilePatterns.size() == 1);
+    TRIAGE_CHECK(request.sha256Hex == kSha256OfAbc);
+
+    const char* kReject =
+        "target.patterns entries must be 2..128 even-length hex strings";
+    TRIAGE_CHECK(ParseError(FilePayload(
+        "{\"path\":\"C:\\\\a.bin\",\"patterns\":[\"414\"]}")) == kReject);
+    TRIAGE_CHECK(ParseError(FilePayload(
+        "{\"path\":\"C:\\\\a.bin\",\"patterns\":[\"41g2\"]}")) == kReject);
+    TRIAGE_CHECK(ParseError(FilePayload(
+        "{\"path\":\"C:\\\\a.bin\",\"patterns\":[\"\"]}")) == kReject);
+    TRIAGE_CHECK(ParseError(FilePayload(
+        "{\"path\":\"C:\\\\a.bin\",\"patterns\":[\"" +
+        std::string(130, 'a') + "\"]}")) == kReject);
+    std::string nine;
+    for (int i = 0; i < 9; ++i) {
+        if (i != 0) nine += ",";
+        nine += "\"4d\"";
+    }
+    TRIAGE_CHECK(ParseError(FilePayload(
+        "{\"path\":\"C:\\\\a.bin\",\"patterns\":[" + nine + "]}")) ==
+        "target.patterns must be 1..8 hex strings");
+    TRIAGE_CHECK(ParseError(FilePayload(
+        "{\"path\":\"C:\\\\a.bin\",\"patterns\":[]}")) ==
+        "target.patterns must be 1..8 hex strings");
+    TRIAGE_CHECK(ParseError(FilePayload(
+        "{\"path\":\"C:\\\\a.bin\",\"patterns\":\"4142\"}")) ==
+        "target.patterns must be 1..8 hex strings");
+    TRIAGE_CHECK(ParseError(FilePayload(
+        "{\"path\":\"C:\\\\a.bin\",\"patterns\":[5]}")) == kReject);
+}
+
+static std::vector<unsigned char> HexBytes(const std::string& hex) {
+    std::vector<unsigned char> bytes;
+    auto nibble = [](char c) -> unsigned char {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        return c - 'A' + 10;
+    };
+    for (size_t i = 0; i + 1 < hex.size(); i += 2)
+        bytes.push_back(static_cast<unsigned char>(
+            (nibble(hex[i]) << 4) | nibble(hex[i + 1])));
+    return bytes;
+}
+
+void TestCollectTriageFilePatterns() {
+    FakeTriagePlatform platform;
+    platform.attributes = FILE_ATTRIBUTE_NORMAL;
+    platform.info.dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
+
+    /* "ABCD" + "XY" x3 with separators: one pattern hits 3, the other 0. */
+    platform.fileBytes = {'A', 'B', 'C', 'D', 'X', 'Y', 'a', 'X', 'Y', 'b',
+                          'X', 'Y', 'c'};
+    auto result = response_triage::CollectTriageFile(
+        platform, "C:\\a.bin", "",
+        {HexBytes("5859"), HexBytes("5a5a")});
+    TRIAGE_CHECK(result.status == "ok");
+    TRIAGE_CHECK(result.hasPatterns);
+    TRIAGE_CHECK(!result.patternScanFailed);
+    TRIAGE_CHECK(result.patternHits.size() == 1);
+    TRIAGE_CHECK(result.patternHits[0].index == 0);
+    TRIAGE_CHECK(result.patternHits[0].hits == 3);
+
+    /* Non-overlapping forward scan: "aa" against "aaa" counts one hit. */
+    platform.fileBytes = {'a', 'a', 'a'};
+    platform.readCursor = 0;
+    result = response_triage::CollectTriageFile(
+        platform, "C:\\a.bin", "", {HexBytes("6161")});
+    TRIAGE_CHECK(result.patternHits.size() == 1);
+    TRIAGE_CHECK(result.patternHits[0].hits == 1);
+
+    /* Pattern spanning the 64 KiB chunk boundary is still found. */
+    std::vector<unsigned char> big(response_triage::kTriageScanChunkBytes + 8,
+                                   '.');
+    big[response_triage::kTriageScanChunkBytes - 1] = 'M';
+    big[response_triage::kTriageScanChunkBytes] = 'A';
+    big[response_triage::kTriageScanChunkBytes + 1] = 'R';
+    big[response_triage::kTriageScanChunkBytes + 2] = 'K';
+    platform.fileBytes = std::move(big);
+    platform.readCursor = 0;
+    result = response_triage::CollectTriageFile(
+        platform, "C:\\a.bin", "", {HexBytes("4d41524b")});
+    TRIAGE_CHECK(result.patternHits.size() == 1);
+    TRIAGE_CHECK(result.patternHits[0].hits == 1);
+
+    /* Occurrence cap: 1500 one-byte 'x' occurrences report exactly 1000. */
+    platform.fileBytes.assign(1500, 'x');
+    platform.readCursor = 0;
+    result = response_triage::CollectTriageFile(
+        platform, "C:\\a.bin", "", {HexBytes("78")});
+    TRIAGE_CHECK(result.patternHits.size() == 1);
+    TRIAGE_CHECK(result.patternHits[0].hits ==
+                 response_triage::kTriageFilePatternHitsCap);
+
+    /* Patterns ride along with an expected hash; independent results. */
+    platform.fileBytes = {'a', 'b', 'c'};
+    platform.readCursor = 0;
+    result = response_triage::CollectTriageFile(
+        platform, "C:\\a.bin", std::string(64, '0'), {HexBytes("616263")});
+    TRIAGE_CHECK(result.status == "ok");
+    TRIAGE_CHECK(result.hasExpectedHash);
+    TRIAGE_CHECK(!result.hashMatched);
+    TRIAGE_CHECK(result.patternHits.size() == 1);
+    TRIAGE_CHECK(result.patternHits[0].hits == 1);
+
+    /* Mid-scan read failure keeps the hash facts, marks the scan failed. */
+    platform.fileBytes = {'a', 'b', 'c'};
+    platform.readCursor = 0;
+    platform.failRead = true;
+    result = response_triage::CollectTriageFile(
+        platform, "C:\\a.bin", "", {HexBytes("6162")});
+    TRIAGE_CHECK(result.status == "ok");
+    TRIAGE_CHECK(result.patternScanFailed);
+    TRIAGE_CHECK(result.patternHits.empty());
+    platform.failRead = false;
+
+    /* No patterns requested: scan fields stay absent/false. */
+    platform.fileBytes = {'a'};
+    platform.readCursor = 0;
+    result = response_triage::CollectTriageFile(platform, "C:\\a.bin", "");
+    TRIAGE_CHECK(!result.hasPatterns);
+    TRIAGE_CHECK(result.patternHits.empty());
 }
 
 void TestCollectTriageProcessesOrderingAndBounds() {
@@ -902,6 +1079,16 @@ void TestCollectTriageFileRealFiles() {
     TRIAGE_CHECK(result.modified100ns != 0);
     TRIAGE_CHECK(!result.hasExpectedHash);
 
+    /* Pattern scan rides the real platform's ReadChunk path. */
+    result = response_triage::CollectTriageFile(platform, Utf8(filePath), "",
+                                                {HexBytes("616263"),
+                                                 HexBytes("7a7a7a")});
+    TRIAGE_CHECK(result.status == "ok");
+    TRIAGE_CHECK(result.hasPatterns);
+    TRIAGE_CHECK(result.patternHits.size() == 1);
+    TRIAGE_CHECK(result.patternHits[0].index == 0);
+    TRIAGE_CHECK(result.patternHits[0].hits == 1);
+
     std::string upper(kSha256OfAbc);
     std::transform(upper.begin(), upper.end(), upper.begin(), [](char c) {
         return c >= 'a' && c <= 'f' ? static_cast<char>(c - 'a' + 'A') : c;
@@ -1021,6 +1208,8 @@ void TestNativePlatformRealEnumeration() {
 void RunResponseTriageTests() {
     TestTriageParseAcceptsAndBounds();
     TestTriageFileParseRules();
+    TestTriageFilePatternsParseRules();
+    TestCollectTriageFilePatterns();
     TestCollectTriageProcessesOrderingAndBounds();
     TestCollectTriageConnectionsOrderingAndBounds();
     TestExecuteTriageProcessesEnvelopeAndAudit();

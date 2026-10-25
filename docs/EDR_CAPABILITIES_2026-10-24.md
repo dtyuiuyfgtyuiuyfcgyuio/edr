@@ -1,6 +1,17 @@
 # 能力扩展交付：回溯狩猎 / 只读 triage / IOC 清查 / Sigma 导入 / Navigator 导出
 
-记录日期：2026-10-24（首批），2026-10-25 增补第二批（狩猎历史持久化与 UI、进程映像核查、Sigma 管道门禁）。本轮在 10-23/10-24 既有交付（Security 4648、Defender 1125/1126、TLS/VM 收尾）之上新增能力，由并行子代理实现、主代理串行接线共享文件并统一验收。同窗口另有一个并发会话交付了行为基线、NTLM 凭据验证检测器（EDR-542/543）、Sysmon RawAccessRead（EDR-544，T1006）与 ioc-sweep 目录数上限加固（提交 35691f9 起）；本文不重复记录其工作，仅说明边界。
+记录日期：2026-10-24（首批），2026-10-25 增补第二批（狩猎历史持久化与 UI、进程映像核查、Sigma 管道门禁）与第三批（triage_file 内容模式扫描、events 轮转、真实管道联调测试、Sigma 按字段 OR 合并）。本轮在 10-23/10-24 既有交付（Security 4648、Defender 1125/1126、TLS/VM 收尾）之上新增能力，由并行子代理实现、主代理串行接线共享文件并统一验收。同窗口另有一个并发会话交付了行为基线、NTLM 凭据验证检测器（EDR-542/543）、Sysmon RawAccessRead（EDR-544，T1006）、ioc-sweep 目录数上限加固与驱动启动阶段记录（提交 35691f9 / 3040e57）；本文不重复记录其工作，仅说明边界。
+
+## 第三批（2026-10-25 增补二）
+
+| 能力 | 实现 | 契约 / 入口 | 回归 |
+| --- | --- | --- | --- |
+| triage_file 内容模式扫描 | 主代理实现：`user/response_triage.{h,cpp}`（`ScanFileForPatterns` 流式非重叠前向扫描、跨 64KiB 分块携带尾巴、每模式计数上限 1000、扫描失败置 `pattern_scan_failed` 不毁哈希结果）+ `response_server.cpp` 解析/解码 + 客户端与路由 | 请求 `target.patterns`：1..8 条 hex（每条 2..128、偶长、大小写不敏感），任一非法整体拒绝；响应 `pattern_hits`（仅命中>0，`index`/`hits≤1000`） | `edr_response_triage_tests` 扩展（解析矩阵、跨块命中、`"aa"/"aaa"` 非重叠语义、1500 次→1000 截断、与期望哈希并存、扫描失败降级、真实平台路径）+ `console/response_triage_client.test.js`（9 项） |
+| events.jsonl 有界轮转 | `console/events_rotation.js` + `server.js` 追加前同步检查 | `EDR_EVENTS_ROTATE_BYTES`（缺省 64MiB、`0` 关闭、64KiB..1024MiB）/`EDR_EVENTS_ROTATE_KEEP`（缺省 2、1..10）；移位式换名、活动文件最后、失败按原因码记一次不丢追加；读路径只看活动文件；非法值启动即 `RangeError` | `console/events_rotation.test.js`（10）+ `events_rotation_route.test.js`（4，真实 ingest 触发轮转） |
+| 真实管道端到端联调 | `console/response_channel.integration.test.js`（CTest `edr_response_channel_integration_tests`，`EDR_BIN` 注入产物） | 拉起真实 `edr.exe`（唯一管道名、随机密钥、破坏性全关、临时目录隔离），`ResponseClient` 真实轮询就绪后走 triage 三动作 + 审计链回读（attempt/outcome 配对、`chain_prev/chain_hash` 连续、not_found outcome）；管道 DACL 仅提权 SYSTEM/管理员可连，非提权运行真实探测 20s 后干净跳过 | CTest 通过（本环境为设计内跳过路径；配置接受、就绪标记、账本创建、进程清理已在现场验证） |
+| Sigma 按字段 OR 合并 | `scripts/sigma_to_edr.py` `merge_or_terms_by_field` | DNF 各分支按字段分组，字段集合一致且构成完整逐字段叉积时每字段一条 regex 备选（逐备选独立锚定）+ `condition:"all"`；跨字段集 / 部分叉积 / CI+CS 混用仍报错 | `tests/sigma_to_edr_tests.py` 113 项（+9、2 个原失败用例转成功）；样例 05 恢复富化形式；管道门禁 0 lint 错误 |
+
+**联调发现（记录为产品边界而非缺陷）**：`user/response_server.cpp:2077` 管道 DACL `D:P(A;;GA;;;SY)(A;;GA;;;BA)` 只允许提权 SYSTEM/管理员客户端；本会话为 UAC 过滤令牌，数据面无法连通。测试将其实现为确定性跳过（命名错误码），提权 ctest 下全量执行。
 
 ## 第二批（2026-10-25 增补）
 
@@ -38,10 +49,11 @@
 
 | 检查 | 命令 / 场景 | 结果 |
 | --- | --- | --- |
-| Release 全量构建（批二后） | `cmake --build build-edr-auth-network-20261022 --config Release --parallel 2` | 退出 0（含 `edr.exe`、`edr_native_tests.exe`、全部新增目标） |
-| 完整 CTest（批二后） | `ctest --test-dir build-edr-auth-network-20261022 -C Release --output-on-failure` | **94 项全部通过**、1 项权限跳过（`edr_quarantine_restore_native_tests`）、0 失败，退出 0；`edr_sigma_pipeline_product_tests`（#44）、`edr_ioc_sweep_tests`（#48，27 组）、`edr_response_triage_tests`（#49）、`edr_ioc_sweep_cli_tests`（#41）均通过 |
-| 控制台全量（批二后） | `node --test`（console 目录） | **263 通过、0 失败、0 跳过**（含 retro_hunt 三套、navigator_layer、retro_hunt_history） |
-| Sigma 转换器 | `py -3.12 tests/sigma_to_edr_tests.py` | 104 测试 OK（1 项 PyYAML 端到端用例因 PyYAML 缺席干净跳过） |
+| Release 全量构建（批三后） | `cmake --build build-edr-auth-network-20261022 --config Release --parallel 2` | 退出 0（含 `edr.exe`、`edr_native_tests.exe`、全部新增目标） |
+| 完整 CTest（批三后） | `ctest --test-dir build-edr-auth-network-20261022 -C Release --output-on-failure` | **95 项全部通过**、1 项权限跳过（`edr_quarantine_restore_native_tests`）、0 失败，退出 0；`edr_sigma_pipeline_product_tests`（#44）、`edr_response_channel_integration_tests`（#45，本环境为 DACL 设计内跳过路径）、`edr_ioc_sweep_tests`（#49）、`edr_response_triage_tests`（#50，含 patterns）均通过 |
+| 控制台全量（批三后） | `node --test`（console 目录） | **282 通过、0 失败、1 跳过**（integration 套件内跳过；含 events_rotation 两套、response_triage_route/client） |
+| Sigma 转换器（批三后） | `py -3.12 tests/sigma_to_edr_tests.py` | 113 测试 OK（1 项 PyYAML 缺席跳过） |
+| 独立 triage 自检 | `build-triage-pat-20261025\rsp.exe` | `response triage tests passed`（含全部 patterns 用例），退出 0 |
 | `--ioc-scan` 端到端冒烟 | 临时目录 + 精确字节夹具（`abc` 的 SHA-256）+ `--ioc-report` | `matches:1`，报告行含正确路径 / 大小 / 哈希 / `ioc_ids:["TI-1"]`，退出 0 |
 | `--ioc-processes` 端到端冒烟 | 同夹具 + `--ioc-processes` | `processes_seen:379, process_images_hashed:146, process_matches:27`（本机 27 条 >64MiB 未验证映像），退出 0 |
 | README 门禁 | `node scripts/readme_sync_check.js` | **PASS**（事实快照由 `--fix` 重生成；仅历史 SF 编号警告，非阻塞） |

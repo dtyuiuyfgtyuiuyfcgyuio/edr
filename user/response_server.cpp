@@ -14,6 +14,7 @@
 
 #include "config.h"
 #include "json_lite.h"
+#include "response_triage.h"
 
 namespace edr {
 namespace {
@@ -765,6 +766,58 @@ bool ParseResponseRequest(const std::string& payload, uint64_t nowFileTime,
             candidate.kind = ResponseRequest::Kind::Resume;
             candidate.reason = reason->str;
             candidate.createTime100ns = createTime->str;
+        } else if (action->str == "triage_processes") {
+            /* Read-only remote triage: strict keys, optional bounded cap.
+             * No reason/audit-writable gate: never mutates endpoint state. */
+            if (!ExactKeys(root, {"version", "requestId", "timestamp", "action",
+                                  "max_results"}, error)) return false;
+            candidate.kind = ResponseRequest::Kind::TriageProcesses;
+            if (const auto* maxResults = root.find("max_results")) {
+                if (maxResults->type != jsonlite::Type::Number ||
+                    !std::isfinite(maxResults->number) ||
+                    std::floor(maxResults->number) != maxResults->number ||
+                    maxResults->number < 1 || maxResults->number > 200) {
+                    error = "max_results must be an integer in [1, 200]";
+                    return false;
+                }
+                candidate.maxResults = static_cast<uint32_t>(maxResults->number);
+            }
+        } else if (action->str == "triage_connections") {
+            if (!ExactKeys(root, {"version", "requestId", "timestamp", "action",
+                                  "max_results"}, error)) return false;
+            candidate.kind = ResponseRequest::Kind::TriageConnections;
+            if (const auto* maxResults = root.find("max_results")) {
+                if (maxResults->type != jsonlite::Type::Number ||
+                    !std::isfinite(maxResults->number) ||
+                    std::floor(maxResults->number) != maxResults->number ||
+                    maxResults->number < 1 || maxResults->number > 512) {
+                    error = "max_results must be an integer in [1, 512]";
+                    return false;
+                }
+                candidate.maxResults = static_cast<uint32_t>(maxResults->number);
+            }
+        } else if (action->str == "triage_file") {
+            if (!ExactKeys(root, {"version", "requestId", "timestamp", "action",
+                                  "target"}, error)) return false;
+            const auto* target = Required(root, "target", jsonlite::Type::Object, error);
+            if (!target || !ExactKeys(*target, {"path", "sha256"}, error)) return false;
+            const auto* path = Required(*target, "path", jsonlite::Type::String, error);
+            /* ValidQuarantinePath is the shared absolute-local-drive path
+             * check (rejects UNC/device paths, control characters). */
+            if (!path || !ValidQuarantinePath(path->str)) {
+                error = "triage_file target path is invalid"; return false;
+            }
+            if (const auto* expected = target->find("sha256")) {
+                /* When present, the expected hash must be non-empty 64 hex. */
+                if (expected->type != jsonlite::Type::String ||
+                    expected->str.empty() || !ValidSha256(expected->str)) {
+                    error = "target.sha256 must be 64 hex characters";
+                    return false;
+                }
+                candidate.sha256Hex = expected->str;
+            }
+            candidate.kind = ResponseRequest::Kind::TriageFile;
+            candidate.path = path->str;
         } else { error = "unsupported action"; return false; }
         request = std::move(candidate);
         return true;
@@ -1534,6 +1587,7 @@ struct ResponseServer::Impl {
     ResponseAuditLedger ledger;
     NativeResponseActionPlatform platform;
     NativeQuarantinePlatform quarantinePlatform;
+    response_triage::NativeTriagePlatform triagePlatform;
     EventLogResponseEmergencySink emergency;
     std::unique_ptr<ResponseActionExecutor> executor;
     std::unique_ptr<QuarantineExecutor> quarantineExecutor;
@@ -1699,6 +1753,34 @@ struct ResponseServer::Impl {
                 return;
             }
             Send(pipe, JsonIsolationStatusResponse(statusHandler(), request.requestId));
+            return;
+        }
+        if (request.kind == ResponseRequest::Kind::TriageProcesses ||
+            request.kind == ResponseRequest::Kind::TriageConnections ||
+            request.kind == ResponseRequest::Kind::TriageFile) {
+            /* Read-only triage runs in both dry-run and real modes: the
+             * dry-run gate only exists for destructive actions. Executed
+             * under executeMutex so its attempt/outcome audit pair can never
+             * interleave with a destructive action's pair; the response is
+             * sent after the lock is released (never do pipe I/O under it). */
+            response_triage::TriageRequest triage;
+            triage.requestId = request.requestId;
+            triage.timestamp = request.timestamp;
+            triage.maxResults = request.maxResults;
+            triage.path = request.path;
+            triage.expectedSha256Hex = request.sha256Hex;
+            if (request.kind == ResponseRequest::Kind::TriageConnections) {
+                triage.kind = response_triage::TriageKind::Connections;
+            } else if (request.kind == ResponseRequest::Kind::TriageFile) {
+                triage.kind = response_triage::TriageKind::File;
+            }
+            std::string response;
+            {
+                std::lock_guard<std::mutex> lock(executeMutex);
+                response = response_triage::ExecuteTriageAction(
+                    ledger, triagePlatform, triage);
+            }
+            Send(pipe, response);
             return;
         }
         if (request.kind == ResponseRequest::Kind::Isolation) {

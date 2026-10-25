@@ -25,6 +25,7 @@
 
 #include "event_bus.h"
 #include "event_log_bookmark.h"
+#include "owner_only_sd.h"
 #include "reporter.h"
 #include "reporter_spool.h"
 #include "rule_engine.h"
@@ -120,9 +121,12 @@ public:
     Fixture() {
         wchar_t temp[MAX_PATH] = {};
         TDI_CHECK(GetTempPathW(MAX_PATH, temp) != 0);
-        PSECURITY_DESCRIPTOR descriptor = nullptr;
-        TDI_CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            L"D:P(A;;FA;;;OW)", SDDL_REVISION_1, &descriptor, nullptr) != FALSE);
+        /* Pin the owner to the token user: the bookmark store verifies
+         * owner == token user and the platform default owner is the
+         * Administrators group for elevated tokens. */
+        std::string sdError;
+        PSECURITY_DESCRIPTOR descriptor = edr::CreateOwnerOnlyDescriptor(sdError);
+        TDI_CHECK(descriptor != nullptr);
         SECURITY_ATTRIBUTES attributes{};
         attributes.nLength = sizeof(attributes);
         attributes.lpSecurityDescriptor = descriptor;

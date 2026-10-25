@@ -59,8 +59,14 @@ void TestSecuritySubscriptionMatchesEveryParserId() {
         const size_t end = query.find(L"</Select>", start);
         TC_CHECK(end != std::wstring::npos);
         const auto selector = query.substr(start, end - start);
-        TC_CHECK(selector.rfind(L"*[System[(", 0) == 0);
-        TC_CHECK(selector.substr(selector.size() - 3) == L")]]");
+        if (selector.find(L"EventID=4662") != std::wstring::npos) {
+            TC_CHECK(selector == L"*[System[EventID=4662] and "
+                L"EventData[Data[@Name='ObjectServer']='DS' and "
+                L"band(Data[@Name='AccessMask'],256)]]");
+        } else {
+            TC_CHECK(selector.rfind(L"*[System[(", 0) == 0);
+            TC_CHECK(selector.substr(selector.size() - 3) == L")]]");
+        }
         size_t idCursor = 0;
         size_t count = 0;
         while ((idCursor = selector.find(L"EventID=", idCursor)) != std::wstring::npos) {
@@ -75,12 +81,34 @@ void TestSecuritySubscriptionMatchesEveryParserId() {
         ++selectorCount;
         cursor = end + 9;
     }
-    TC_CHECK(selectorCount == 3 && selected.size() == edr::kSecurityLogEventIds.size());
+    TC_CHECK(selectorCount == 4 && selected.size() == edr::kSecurityLogEventIds.size());
     for (uint32_t id = 0; id <= 65535; ++id) {
         edr::Event event;
-        const auto xml = L"<Event><System><EventID>" + std::to_wstring(id) +
-            L"</EventID><TimeCreated SystemTime='2026-10-05T00:00:00.0000000Z'/>"
-            L"</System><EventData/></Event>";
+        const std::wstring directoryFields = id == 4662
+            ? L"<Data Name='SubjectUserSid'>S-1-5-21-1-2-3-1001</Data>"
+              L"<Data Name='SubjectUserName'>directory-test</Data>"
+              L"<Data Name='SubjectLogonId'>0x1234</Data>"
+              L"<Data Name='ObjectServer'>DS</Data>"
+              L"<Data Name='ObjectType'>domainDNS</Data>"
+              L"<Data Name='ObjectName'>DC=example,DC=test</Data>"
+              L"<Data Name='OperationType'>Object Access</Data>"
+              L"<Data Name='AccessMask'>0x100</Data><Data Name='Properties'>-</Data>"
+            : id == 4648
+            ? L"<Data Name='SubjectLogonId'>0x1234</Data>"
+              L"<Data Name='TargetUserName'>explicit-test</Data>"
+            : id == 4776
+            ? L"<Data Name='PackageName'>MICROSOFT_AUTHENTICATION_PACKAGE_V1_0</Data>"
+              L"<Data Name='TargetUserName'>ntlm-test</Data>"
+              L"<Data Name='Workstation'>CLIENT</Data><Data Name='Status'>0xC000006A</Data>"
+            : L"";
+        const auto xml = L"<Event><System>"
+            L"<Provider Name='Microsoft-Windows-Security-Auditing'/><Channel>Security</Channel>"
+            L"<EventID>" + std::to_wstring(id) +
+            L"</EventID><Version>0</Version>"
+            L"<Computer>EDR-Contract</Computer><EventRecordID>42</EventRecordID>"
+            L"<TimeCreated SystemTime='2026-10-05T00:00:00.0000000Z'/>"
+            L"</System><EventData><Data Name='TaskName'>\\EDR-Contract</Data>"
+            + directoryFields + L"</EventData></Event>";
         const bool supported = std::find(edr::kSecurityLogEventIds.begin(),
             edr::kSecurityLogEventIds.end(), id) != edr::kSecurityLogEventIds.end();
         TC_CHECK(edr::ParseSecurityLogXml(xml, event) == supported);

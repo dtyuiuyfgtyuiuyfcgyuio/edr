@@ -11,12 +11,38 @@ const {
     RESUME_NATIVE_STATUSES,
     SUSPEND_NATIVE_STATUSES,
     TERMINATE_NATIVE_STATUSES,
+    TRIAGE_CONNECTIONS_NATIVE_STATUSES,
+    TRIAGE_FILE_NATIVE_STATUSES,
+    TRIAGE_PROCESSES_NATIVE_STATUSES,
     UNISOLATE_NATIVE_STATUSES,
 } = require('./response_statuses');
 const fatalUtf8 = new TextDecoder('utf-8', { fatal: true });
 
 const MAX_PAYLOAD = 16 * 1024;
 const FILETIME_EPOCH = 116444736000000000n;
+const MAX_UINT64 = 0xffffffffffffffffn;
+const TRIAGE_TCP_STATES = new Set([
+    'closed', 'listen', 'syn_sent', 'syn_rcvd', 'established', 'fin_wait1',
+    'fin_wait2', 'close_wait', 'closing', 'last_ack', 'time_wait',
+    'delete_tcb', 'unknown',
+]);
+
+function isTriageEndpoint(value) {
+    if (typeof value !== 'string') return false;
+    const ipv6 = /^\[([0-9a-f:.]+)\]:(\d{1,5})$/i.exec(value);
+    if (ipv6) {
+        return net.isIP(ipv6[1]) === 6 && Number(ipv6[2]) <= 65535 &&
+            String(Number(ipv6[2])) === ipv6[2];
+    }
+    const ipv4 = /^((?:\d{1,3}\.){3}\d{1,3}):(\d{1,5})$/.exec(value);
+    return !!ipv4 && net.isIP(ipv4[1]) === 4 && Number(ipv4[2]) <= 65535 &&
+        String(Number(ipv4[2])) === ipv4[2];
+}
+
+function isUint64Decimal(value) {
+    return typeof value === 'string' && /^(0|[1-9]\d{0,19})$/.test(value) &&
+        BigInt(value) <= MAX_UINT64;
+}
 
 function nowFiletime() {
     return (BigInt(Date.now()) * 10000n + FILETIME_EPOCH).toString();
@@ -314,6 +340,146 @@ class ResponseClient {
             !Number.isInteger(result.win32_error) || result.win32_error < 0 ||
             result.win32_error > 0xffffffff)
             throw new Error('native resume result was invalid');
+        return result;
+    }
+
+    /* Read-only triage actions. The native channel executes them in both
+     * dry-run and real modes and always reports effective_mode 'real'; they
+     * never modify endpoint state. */
+    async triageProcesses({ maxResults } = {}) {
+        const requestId = crypto.randomUUID();
+        const payload = {
+            version: 1, requestId, timestamp: nowFiletime(),
+            action: 'triage_processes',
+        };
+        if (maxResults !== undefined) payload.max_results = maxResults;
+        const result = await this.request(payload);
+        if (!result || result.requestId !== requestId ||
+            typeof result.ok !== 'boolean' ||
+            result.effective_mode !== 'real' ||
+            !TRIAGE_PROCESSES_NATIVE_STATUSES.includes(result.status) ||
+            typeof result.audit_written !== 'boolean' ||
+            !Number.isInteger(result.win32_error) || result.win32_error < 0 ||
+            result.win32_error > 0xffffffff ||
+            !Number.isInteger(result.max_results) || result.max_results < 1 ||
+            result.max_results > 200 ||
+            !Number.isInteger(result.count) || result.count < 0 ||
+            result.count > result.max_results ||
+            typeof result.truncated !== 'boolean' ||
+            !Array.isArray(result.processes) ||
+            result.processes.length !== result.count ||
+            (result.status === 'ok') !== result.ok ||
+            (result.status !== 'ok' &&
+                (result.count !== 0 || result.truncated)))
+            throw new Error('native triage_processes result was invalid');
+        for (const item of result.processes) {
+            if (!item || typeof item !== 'object' || Array.isArray(item) ||
+                !Number.isInteger(item.pid) || item.pid < 0 ||
+                item.pid > 0xffffffff ||
+                !isUint64Decimal(item.create_time_100ns) ||
+                !Number.isInteger(item.parent_pid) || item.parent_pid < 0 ||
+                item.parent_pid > 0xffffffff ||
+                typeof item.image_path !== 'string' ||
+                Buffer.byteLength(item.image_path, 'utf8') > 4096)
+                throw new Error('native triage_processes result was invalid');
+        }
+        return result;
+    }
+
+    async triageConnections({ maxResults } = {}) {
+        const requestId = crypto.randomUUID();
+        const payload = {
+            version: 1, requestId, timestamp: nowFiletime(),
+            action: 'triage_connections',
+        };
+        if (maxResults !== undefined) payload.max_results = maxResults;
+        const result = await this.request(payload);
+        if (!result || result.requestId !== requestId ||
+            typeof result.ok !== 'boolean' ||
+            result.effective_mode !== 'real' ||
+            !TRIAGE_CONNECTIONS_NATIVE_STATUSES.includes(result.status) ||
+            typeof result.audit_written !== 'boolean' ||
+            !Number.isInteger(result.win32_error) || result.win32_error < 0 ||
+            result.win32_error > 0xffffffff ||
+            !Number.isInteger(result.max_results) || result.max_results < 1 ||
+            result.max_results > 512 ||
+            !Number.isInteger(result.count) || result.count < 0 ||
+            result.count > result.max_results ||
+            typeof result.truncated !== 'boolean' ||
+            !Array.isArray(result.connections) ||
+            result.connections.length !== result.count ||
+            (result.status === 'ok') !== result.ok ||
+            (result.status !== 'ok' &&
+                (result.count !== 0 || result.truncated)))
+            throw new Error('native triage_connections result was invalid');
+        for (const item of result.connections) {
+            if (!item || typeof item !== 'object' || Array.isArray(item) ||
+                (item.proto !== 'tcp' && item.proto !== 'udp') ||
+                !isTriageEndpoint(item.local) ||
+                !(item.remote === null || isTriageEndpoint(item.remote)) ||
+                typeof item.state !== 'string' ||
+                (item.proto === 'tcp' && !TRIAGE_TCP_STATES.has(item.state)) ||
+                !Number.isInteger(item.pid) || item.pid < 0 ||
+                item.pid > 0xffffffff ||
+                (item.proto === 'udp' &&
+                    (item.remote !== null || item.state !== '')))
+                throw new Error('native triage_connections result was invalid');
+        }
+        return result;
+    }
+
+    async triageFile({ path, sha256 } = {}) {
+        if (typeof path !== 'string' || !path.length)
+            throw new Error('native triage_file path is required');
+        if (sha256 !== undefined &&
+            (typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(sha256)))
+            throw new Error('native triage_file sha256 must be 64 hex characters');
+        const requestId = crypto.randomUUID();
+        const target = { path };
+        if (sha256 !== undefined) target.sha256 = sha256;
+        const result = await this.request({
+            version: 1, requestId, timestamp: nowFiletime(),
+            action: 'triage_file', target,
+        });
+        if (!result || result.requestId !== requestId ||
+            typeof result.ok !== 'boolean' ||
+            result.effective_mode !== 'real' ||
+            !TRIAGE_FILE_NATIVE_STATUSES.includes(result.status) ||
+            typeof result.audit_written !== 'boolean' ||
+            !Number.isInteger(result.win32_error) || result.win32_error < 0 ||
+            result.win32_error > 0xffffffff ||
+            result.path !== path ||
+            ((result.status === 'ok') !== result.ok) ||
+            (result.sha256_hex !== undefined &&
+                (typeof result.sha256_hex !== 'string' ||
+                    !/^[a-f0-9]{64}$/i.test(result.sha256_hex))) ||
+            (result.hash_matched !== undefined &&
+                typeof result.hash_matched !== 'boolean') ||
+            (result.size_bytes !== undefined &&
+                (!Number.isSafeInteger(result.size_bytes) ||
+                    result.size_bytes < 0 || result.size_bytes > 64 * 1024 * 1024)) ||
+            (result.created_100ns !== undefined &&
+                !isUint64Decimal(result.created_100ns)) ||
+            (result.modified_100ns !== undefined &&
+                !isUint64Decimal(result.modified_100ns)) ||
+            (result.status === 'ok' &&
+                (!Number.isSafeInteger(result.size_bytes) ||
+                    result.size_bytes < 0 || result.size_bytes > 64 * 1024 * 1024 ||
+                    !isUint64Decimal(result.created_100ns) ||
+                    !isUint64Decimal(result.modified_100ns) ||
+                    typeof result.sha256_hex !== 'string' ||
+                    !/^[a-f0-9]{64}$/i.test(result.sha256_hex) ||
+                    (sha256 === undefined) !== (result.hash_matched === undefined))))
+            throw new Error('native triage_file result was invalid');
+        if (result.status !== 'ok' &&
+            (result.sha256_hex !== undefined || result.hash_matched !== undefined ||
+                result.size_bytes !== undefined || result.created_100ns !== undefined ||
+                result.modified_100ns !== undefined))
+            throw new Error('native triage_file result was inconsistent');
+        if (sha256 !== undefined && result.hash_matched !== undefined &&
+            result.hash_matched !==
+                (result.sha256_hex.toLowerCase() === sha256.toLowerCase()))
+            throw new Error('native triage_file result was inconsistent');
         return result;
     }
 }

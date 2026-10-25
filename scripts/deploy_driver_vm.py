@@ -19,7 +19,11 @@ sys.path.insert(0, HERE)
 import vm_ctl as V
 
 PKG = r"C:\Users\111\edr\deploy\vm_package\driver"
-GUEST_DIR = r"C:\Users\vboxuser\edrvm\driver"
+GUEST_USER = os.environ.get("EDR_VM_USER")
+if not GUEST_USER:
+    raise SystemExit("EDR_VM_USER is not set. The guest profile path follows the "
+                     "test VM login name; credentials are not stored in this repo.")
+GUEST_DIR = "C:\\Users\\" + GUEST_USER + "\\edrvm\\driver"
 FILES = ["edrdrv.sys", "edrdrv.inf", "edr_test_signing.cer", "install_load_verify.ps1"]
 LOG = r"C:\Users\111\edr\vm_results\driver_deploy_log.txt"
 TIMEOUT = 60 * 60  # seconds

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Thin wrapper around VMware Workstation vmrun for guest file copy / exec.
 
-Looks up vmrun.exe in the usual install paths. Guest credentials default to
-the lab account used by this project and can be overridden with
-EDR_VMWARE_USER / EDR_VMWARE_PASS / EDR_VMWARE_VMX.
+Looks up vmrun.exe in the usual install paths. Guest credentials must be
+provided via EDR_VMWARE_USER / EDR_VMWARE_PASS; they are never stored in
+this repository. EDR_VMWARE_VMX overrides the .vmx path.
 """
 import os
 import subprocess
@@ -51,8 +51,24 @@ def find_vmx():
     return None
 
 
-USER = os.environ.get("EDR_VMWARE_USER", "111")
-PASS = os.environ.get("EDR_VMWARE_PASS", "111")
+USER = os.environ.get("EDR_VMWARE_USER")
+PASS = os.environ.get("EDR_VMWARE_PASS")
+
+
+def require_credentials():
+    """Return (user, password) for the guest account or fail with a clear hint.
+
+    The lab credentials are treated as compromised and must not live in the
+    repository; export EDR_VMWARE_USER / EDR_VMWARE_PASS in the host shell.
+    """
+    missing = [name for name, value in (("EDR_VMWARE_USER", USER),
+                                        ("EDR_VMWARE_PASS", PASS)) if not value]
+    if missing:
+        raise SystemExit(
+            "[vmware_ctl] missing environment variable(s): %s. The lab VM "
+            "credentials are not stored in this repo; set them before use."
+            % ", ".join(missing))
+    return USER, PASS
 
 
 def vmrun(args, timeout=120, text=True):
@@ -68,7 +84,8 @@ def vmrun(args, timeout=120, text=True):
 
 
 def guest_run(vmx, exe, args=None, timeout=180):
-    full = ["-T", "ws", "-gu", USER, "-gp", PASS,
+    user, password = require_credentials()
+    full = ["-T", "ws", "-gu", user, "-gp", password,
             "runProgramInGuest", vmx, "-activeWindow", "-interactive", exe]
     if args:
         full += [str(a) for a in args]
@@ -81,12 +98,14 @@ def guest_cmd(vmx, cmdline, timeout=180):
 
 
 def guest_copyto(vmx, src, dst):
-    return vmrun(["-T", "ws", "-gu", USER, "-gp", PASS,
+    user, password = require_credentials()
+    return vmrun(["-T", "ws", "-gu", user, "-gp", password,
                   "copyFileFromHostToGuest", vmx, src, dst], timeout=180)
 
 
 def guest_copyfrom(vmx, src, dst):
-    return vmrun(["-T", "ws", "-gu", USER, "-gp", PASS,
+    user, password = require_credentials()
+    return vmrun(["-T", "ws", "-gu", user, "-gp", password,
                   "copyFileFromGuestToHost", vmx, src, dst], timeout=180)
 
 

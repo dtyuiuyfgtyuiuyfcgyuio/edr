@@ -341,6 +341,11 @@ void AttackChainDetector::Enrich(Event& event) {
         }
     }
     if (event.type == EDR_EVT_PROCESS_STOP) {
+        /* A delayed stop inside the correlation window must not retire state
+         * already advanced by a newer observation of this instance. */
+        if (existing != m_states.end() &&
+            now < existing->second.lastSeen100ns)
+            return;
         if (!key.empty()) m_states.erase(key);
         return;
     }

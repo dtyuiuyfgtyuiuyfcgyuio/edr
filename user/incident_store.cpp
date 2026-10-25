@@ -18,6 +18,7 @@
 #include <string>
 
 #include "alerter.h"   /* Alerter::Redact */
+#include "owner_only_sd.h"
 #include "json_lite.h"
 
 namespace edr {
@@ -230,16 +231,17 @@ bool IncidentStore::OpenWithRestrictedAcl() {
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = FALSE;
 
-    /* SDDL: D:P  protected DACL, A  allow, FA full access, OW owner rights. */
-    PSECURITY_DESCRIPTOR sd = nullptr;
-    if (!ConvertStringSecurityDescriptorToSecurityDescriptorA(
-            "D:P(A;;FA;;;OW)", SDDL_REVISION_1, &sd, nullptr)) {
-        const DWORD error = GetLastError();
+    /* SDDL: D:P  protected DACL, A  allow, FA full access, OW owner rights.
+     * The owner is pinned to the token user so the elevated default
+     * (Administrators) does not become the effective principal. */
+    std::string sdError;
+    PSECURITY_DESCRIPTOR sd = CreateOwnerOnlyDescriptor(sdError);
+    if (sd == nullptr) {
         std::fprintf(stderr,
-                     "[edr] incident store DACL descriptor conversion failed (win32=%lu)\n",
-                     static_cast<unsigned long>(error));
+                     "[edr] incident store DACL descriptor conversion failed: %s\n",
+                     sdError.c_str());
         m_lastError = WinErrorIS("incident store DACL descriptor conversion failed",
-                                 error);
+                                 ERROR_INVALID_SECURITY_DESCR);
         return false;
     }
     sa.lpSecurityDescriptor = sd;

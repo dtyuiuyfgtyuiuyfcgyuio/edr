@@ -52,16 +52,17 @@ class RuleEngine : public ISink {
 public:
     using AlertCallback = std::function<void(const Alert&)>;
 
-    /* Throws std::runtime_error on load failure (bad JSON, unknown action,
-     * bad regex, ...). */
+    /* Throws std::runtime_error on a lint error or parse failure (bad JSON,
+     * unknown action, bad regex, ...). Runtime preserves non-empty custom IDs
+     * by reporting lint bad_id as a warning. */
     void LoadFromFile(const std::string& path);
 
     /* Hot reload: stats the rules file and reloads it when the mtime, size,
-     * or content fingerprint changed since the last processed load. A failed
-     * parse keeps the previous rule set and is retried only after the file
-     * changes again. Thread-safe: may be called from a maintenance thread while
-     * OnEvent runs on the consumer thread. Returns true when rules were
-     * swapped. */
+     * or content fingerprint changed since the last processed load. A lint or
+     * parse failure keeps the previous rule set and is retried only after the
+     * file changes again. Thread-safe: may be called from a maintenance
+     * thread while OnEvent runs on the consumer thread. Returns true when
+     * rules were swapped. */
     bool MaybeReload();
 
     void SetAlertCallback(AlertCallback cb) { m_callback = std::move(cb); }
@@ -95,11 +96,13 @@ private:
     };
 
     /* Parses and compiles the rules file; throws std::runtime_error. */
-    std::vector<Rule> ParseRulesFile(const std::string& path);
+    static std::vector<Rule> ParseRulesSnapshot(const std::string& contents);
+    static bool ReadRulesSnapshot(const std::string& path,
+                                  std::string* contents);
     static bool StatRulesFile(const std::string& path,
                               uint64_t* writeTime100ns, uint64_t* size);
-    static bool FingerprintRulesFile(const std::string& path,
-                                     std::string* fingerprint);
+    static bool FingerprintRulesContents(const std::string& contents,
+                                         std::string* fingerprint);
     static bool EvalPredicate(const FieldPredicate& pred, const Event& ev);
 
     mutable std::shared_mutex m_mutex;

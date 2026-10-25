@@ -42,6 +42,7 @@ set(EDR_USER_SOURCES
     user/main.cpp
     user/config.cpp
     user/triage_pack.cpp
+    user/ioc_sweep.cpp
     user/collector_driver.cpp
     user/driver_event_parser.cpp
     user/driver_policy_publisher.cpp
@@ -62,7 +63,8 @@ set(EDR_USER_SOURCES
     user/attack_chain_detector.cpp
     user/c2_beacon_detector.cpp
     user/ransom_burst_detector.cpp
-    user/dns_beacon_detector.cpp
+    user/dns_beacon_detector.cpp user/dns_failure_detector.cpp
+    user/behavior_baseline_detector.cpp
     user/lateral_movement_detector.cpp
     user/port_scan_detector.cpp
     user/persistence_chain_detector.cpp
@@ -228,7 +230,8 @@ set(EDR_USER_SOURCES
     user/surveillance_detector.cpp
     user/webshell_detector.cpp
     user/usb_exfil_detector.cpp
-   user/logon_brute_force_detector.cpp
+   user/logon_brute_force_detector.cpp user/logon_success_detector.cpp
+    user/ntlm_validation_detector.cpp
     user/password_spray_detector.cpp
     user/kerberoast_detector.cpp
     user/event_log_bookmark.cpp
@@ -269,7 +272,7 @@ set(EDR_USER_SOURCES
     user/amsi_enricher.cpp
     user/amsi_platform.cpp
     user/event_bus.cpp
-    user/rule_engine.cpp
+    user/rule_engine.cpp user/rule_lint.cpp
     user/alerter.cpp
     user/reporter.cpp
     user/reporter_spool.cpp
@@ -277,6 +280,7 @@ set(EDR_USER_SOURCES
     user/syslog_forwarder.cpp
     user/webhook_notifier.cpp
     user/response_server.cpp
+    user/response_triage.cpp
     user/response_actions.cpp
     user/quarantine_actions.cpp
     user/auto_responder.cpp
@@ -514,7 +518,7 @@ if(BUILD_TESTING)
         user/attack_chain_detector.cpp
         user/c2_beacon_detector.cpp
         user/ransom_burst_detector.cpp
-        user/dns_beacon_detector.cpp
+        user/dns_beacon_detector.cpp user/dns_failure_detector.cpp
         user/lateral_movement_detector.cpp
         user/port_scan_detector.cpp
         user/persistence_chain_detector.cpp
@@ -542,7 +546,7 @@ if(BUILD_TESTING)
         user/wmi_persistence_detector.cpp
         user/ransom_precursor_detector.cpp
         user/rdp_parser.cpp
-        user/logon_brute_force_detector.cpp
+        user/logon_brute_force_detector.cpp user/logon_success_detector.cpp
         user/password_spray_detector.cpp
         user/kerberoast_detector.cpp
         user/process_hollowing_detector.cpp
@@ -689,8 +693,9 @@ if(BUILD_TESTING)
         user/surveillance_detector.cpp
         user/webshell_detector.cpp
         user/usb_exfil_detector.cpp
-       user/rule_engine.cpp
+        user/rule_engine.cpp user/rule_lint.cpp
         user/response_server.cpp
+        user/response_triage.cpp
         user/response_actions.cpp
         user/quarantine_actions.cpp
         user/auto_responder.cpp
@@ -724,7 +729,7 @@ if(BUILD_TESTING)
         target_compile_options(edr_native_tests PRIVATE /W4 /utf-8 /EHsc)
         target_link_options(edr_native_tests PRIVATE /NODEFAULTLIB:OLDNAMES.lib)
     endif()
-    target_link_libraries(edr_native_tests PRIVATE bcrypt wintrust crypt32 advapi32 ws2_32 winhttp wevtapi)
+    target_link_libraries(edr_native_tests PRIVATE bcrypt wintrust crypt32 advapi32 ws2_32 winhttp wevtapi iphlpapi)
     add_test(NAME edr_native_tests COMMAND edr_native_tests)
     add_test(NAME edr_reporter_delivery_tests COMMAND edr_native_tests --reporter-delivery)
     add_test(NAME edr_audit_recovery_tests COMMAND edr_native_tests --audit-recovery)
@@ -742,7 +747,7 @@ if(BUILD_TESTING)
         tests/lolbin_chain_detector_tests.cpp tests/correlation_engine_tests.cpp
         user/attack_chain_detector.cpp user/lolbin_chain_detector.cpp
         user/correlation_engine.cpp user/injection_chain_detector.cpp
-        user/behavior_enricher.cpp user/config.cpp user/event_bus.cpp user/rule_engine.cpp)
+        user/behavior_enricher.cpp user/config.cpp user/event_bus.cpp user/rule_engine.cpp user/rule_lint.cpp)
     target_include_directories(edr_behavior_contract_tests PRIVATE user common tests)
     target_compile_definitions(edr_behavior_contract_tests PRIVATE
         UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS NOMINMAX)
@@ -758,7 +763,7 @@ if(BUILD_TESTING)
         user/dns_etw_parser.cpp user/security_log_parser.cpp
         user/telemetry_delivery.cpp user/attack_chain_detector.cpp
         user/reporter.cpp user/reporter_spool.cpp user/alerter.cpp
-        user/rule_engine.cpp user/config.cpp user/event_bus.cpp)
+        user/rule_engine.cpp user/rule_lint.cpp user/config.cpp user/event_bus.cpp)
     target_include_directories(edr_telemetry_contract_unit_tests PRIVATE user common tests)
     target_compile_definitions(edr_telemetry_contract_unit_tests PRIVATE
         UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS NOMINMAX)
@@ -772,7 +777,7 @@ if(BUILD_TESTING)
     add_executable(edr_bulwark_feature_tests
         tests/bulwark_feature_tests.cpp tests/obfuscation_detector_tests.cpp
         tests/dns_beacon_detector_tests.cpp user/obfuscation_detector.cpp
-        user/dns_beacon_detector.cpp user/rule_engine.cpp user/config.cpp user/event_bus.cpp
+        user/dns_beacon_detector.cpp user/rule_engine.cpp user/rule_lint.cpp user/config.cpp user/event_bus.cpp
         user/alerter.cpp)
     target_include_directories(edr_bulwark_feature_tests PRIVATE user common tests)
     target_compile_definitions(edr_bulwark_feature_tests PRIVATE UNICODE _UNICODE NOMINMAX)
@@ -783,9 +788,82 @@ if(BUILD_TESTING)
     target_link_libraries(edr_bulwark_feature_tests PRIVATE bcrypt advapi32)
     add_test(NAME edr_bulwark_feature_tests COMMAND edr_bulwark_feature_tests
         "${CMAKE_CURRENT_SOURCE_DIR}/rules/rules.json")
+    add_executable(edr_dns_failure_tests
+        tests/dns_failure_detector_tests.cpp user/dns_failure_detector.cpp)
+    target_include_directories(edr_dns_failure_tests PRIVATE user common tests)
+    target_compile_definitions(edr_dns_failure_tests PRIVATE UNICODE _UNICODE NOMINMAX)
+    if(MSVC)
+        target_compile_options(edr_dns_failure_tests PRIVATE /W4 /utf-8 /EHsc)
+        target_link_options(edr_dns_failure_tests PRIVATE /NODEFAULTLIB:OLDNAMES.lib)
+    endif()
+    add_test(NAME edr_dns_failure_tests COMMAND edr_dns_failure_tests)
+    add_executable(edr_process_context_tests
+        tests/process_context_tests.cpp user/process_query.cpp user/config.cpp)
+    target_include_directories(edr_process_context_tests PRIVATE user common)
+    target_compile_definitions(edr_process_context_tests PRIVATE UNICODE _UNICODE NOMINMAX)
+    if(MSVC)
+        target_compile_options(edr_process_context_tests PRIVATE /W4 /utf-8 /EHsc)
+        target_link_options(edr_process_context_tests PRIVATE /NODEFAULTLIB:OLDNAMES.lib)
+    endif()
+    add_test(NAME edr_process_context_tests COMMAND edr_process_context_tests)
+
+    add_executable(edr_registry_watch_snapshot_tests
+        tests/registry_watch_snapshot_tests.cpp user/collector_reg_watch.cpp
+        user/config.cpp user/event_bus.cpp)
+    target_include_directories(edr_registry_watch_snapshot_tests PRIVATE user common tests)
+    target_compile_definitions(edr_registry_watch_snapshot_tests PRIVATE
+        UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+    if(MSVC)
+        target_compile_options(edr_registry_watch_snapshot_tests PRIVATE /W4 /utf-8 /EHsc)
+        target_link_options(edr_registry_watch_snapshot_tests PRIVATE /NODEFAULTLIB:OLDNAMES.lib)
+    endif()
+    target_link_libraries(edr_registry_watch_snapshot_tests PRIVATE advapi32)
+    add_test(NAME edr_registry_watch_snapshot_tests COMMAND edr_registry_watch_snapshot_tests)
+
+    add_executable(edr_logon_success_tests
+        tests/logon_success_detector_tests.cpp user/logon_success_detector.cpp)
+    add_executable(edr_logon_success_config_tests
+        tests/logon_success_config_tests.cpp user/config.cpp user/rule_engine.cpp
+        user/rule_lint.cpp user/event_bus.cpp)
+    foreach(_target edr_logon_success_tests edr_logon_success_config_tests)
+        target_include_directories(${_target} PRIVATE user common tests)
+        target_compile_definitions(${_target} PRIVATE
+            UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+        if(MSVC)
+            target_compile_options(${_target} PRIVATE /W4 /utf-8 /EHsc)
+            target_link_options(${_target} PRIVATE /NODEFAULTLIB:OLDNAMES.lib)
+        endif()
+        target_link_libraries(${_target} PRIVATE ws2_32 bcrypt advapi32)
+    endforeach()
+    add_test(NAME edr_logon_success_tests COMMAND edr_logon_success_tests)
+    add_test(NAME edr_logon_success_config_tests COMMAND edr_logon_success_config_tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/rules/rules.json")
+
+    add_executable(edr_behavior_baseline_tests
+        tests/behavior_baseline_test_main.cpp tests/behavior_baseline_detector_tests.cpp
+        user/behavior_baseline_detector.cpp user/rule_engine.cpp user/rule_lint.cpp user/config.cpp user/event_bus.cpp)
+    target_include_directories(edr_behavior_baseline_tests PRIVATE user common tests)
+    target_compile_definitions(edr_behavior_baseline_tests PRIVATE
+        UNICODE _UNICODE NOMINMAX)
+    if(MSVC)
+        target_compile_options(edr_behavior_baseline_tests PRIVATE /W4 /utf-8 /EHsc)
+        target_link_options(edr_behavior_baseline_tests PRIVATE /NODEFAULTLIB:OLDNAMES.lib)
+    endif()
+    target_link_libraries(edr_behavior_baseline_tests PRIVATE bcrypt advapi32)
+    add_test(NAME edr_behavior_baseline_tests COMMAND edr_behavior_baseline_tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/rules/rules.json")
+    add_executable(edr_behavior_baseline_edge_tests
+        tests/behavior_baseline_edge_tests.cpp user/behavior_baseline_detector.cpp)
+    target_include_directories(edr_behavior_baseline_edge_tests PRIVATE user common)
+    target_compile_definitions(edr_behavior_baseline_edge_tests PRIVATE
+        UNICODE _UNICODE NOMINMAX)
+    if(MSVC)
+        target_compile_options(edr_behavior_baseline_edge_tests PRIVATE /W4 /utf-8 /EHsc)
+    endif()
+    add_test(NAME edr_behavior_baseline_edge_tests COMMAND edr_behavior_baseline_edge_tests)
     add_executable(edr_threat_intel_reload_tests
         tests/threat_intel_reload_test_main.cpp tests/threat_intel_detector_tests.cpp
-        user/threat_intel_detector.cpp user/config.cpp user/event_bus.cpp user/rule_engine.cpp)
+        user/threat_intel_detector.cpp user/config.cpp user/event_bus.cpp user/rule_engine.cpp user/rule_lint.cpp)
     target_include_directories(edr_threat_intel_reload_tests PRIVATE user common tests)
     target_compile_definitions(edr_threat_intel_reload_tests PRIVATE
         UNICODE _UNICODE NOMINMAX)
@@ -846,6 +924,65 @@ if(BUILD_TESTING)
     target_link_libraries(edr_service_collector_tests PRIVATE advapi32)
     add_test(NAME edr_service_collector_tests COMMAND edr_service_collector_tests)
 
+    add_executable(edr_local_account_collector_tests
+        tests/local_account_collector_tests.cpp user/collector_local_account.cpp
+        user/config.cpp user/event_bus.cpp)
+    add_executable(edr_share_collector_tests
+        tests/share_collector_tests.cpp user/collector_share.cpp
+        user/config.cpp user/event_bus.cpp)
+    # This test includes the native reader implementation with controlled
+    # NetAPI calls; do not also link collector_share.cpp into this target.
+    add_executable(edr_share_native_read_tests
+        tests/share_native_read_tests.cpp user/config.cpp user/event_bus.cpp)
+    add_executable(edr_local_account_native_read_tests
+        tests/local_account_native_read_tests.cpp user/config.cpp user/event_bus.cpp)
+    add_executable(edr_firewall_collector_tests
+        tests/firewall_collector_tests.cpp user/collector_firewall.cpp user/event_bus.cpp)
+    add_executable(edr_fim_collector_tests
+        tests/fim_collector_tests.cpp user/collector_fim.cpp user/file_reputation.cpp user/event_bus.cpp
+        user/threat_intel_detector.cpp user/config.cpp user/rule_engine.cpp user/rule_lint.cpp)
+    add_executable(edr_listener_collector_tests
+        tests/listener_collector_tests.cpp user/collector_listener.cpp
+        user/process_query.cpp user/config.cpp user/event_bus.cpp)
+    add_executable(edr_usb_collector_tests
+        tests/usb_collector_tests.cpp user/collector_usb.cpp user/event_bus.cpp)
+    add_executable(edr_critical_process_collector_tests
+        tests/critical_process_collector_tests.cpp user/collector_critical_process.cpp user/event_bus.cpp)
+    add_executable(edr_hook_scan_collector_tests
+        tests/hook_scan_collector_tests.cpp user/collector_hook_scan.cpp user/event_bus.cpp)
+    foreach(_target edr_local_account_collector_tests edr_share_collector_tests edr_share_native_read_tests
+                    edr_local_account_native_read_tests edr_firewall_collector_tests edr_fim_collector_tests
+                    edr_listener_collector_tests edr_usb_collector_tests
+                    edr_critical_process_collector_tests edr_hook_scan_collector_tests)
+        target_include_directories(${_target} PRIVATE user common tests)
+        target_compile_definitions(${_target} PRIVATE
+            UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+        if(MSVC)
+            target_compile_options(${_target} PRIVATE /W4 /utf-8 /EHsc)
+            target_link_options(${_target} PRIVATE /NODEFAULTLIB:OLDNAMES.lib)
+        endif()
+    endforeach()
+    target_link_libraries(edr_local_account_collector_tests PRIVATE netapi32 advapi32)
+    target_link_libraries(edr_share_collector_tests PRIVATE netapi32 advapi32)
+    target_link_libraries(edr_share_native_read_tests PRIVATE netapi32 advapi32)
+    target_link_libraries(edr_local_account_native_read_tests PRIVATE netapi32 advapi32)
+    target_link_libraries(edr_firewall_collector_tests PRIVATE advapi32)
+    target_link_libraries(edr_fim_collector_tests PRIVATE bcrypt crypt32 wintrust ws2_32)
+    target_link_libraries(edr_listener_collector_tests PRIVATE advapi32 iphlpapi ws2_32)
+    target_link_libraries(edr_usb_collector_tests PRIVATE advapi32)
+    target_link_libraries(edr_hook_scan_collector_tests PRIVATE advapi32)
+    add_test(NAME edr_local_account_collector_tests COMMAND edr_local_account_collector_tests)
+    add_test(NAME edr_local_account_native_read_tests COMMAND edr_local_account_native_read_tests)
+    add_test(NAME edr_share_collector_tests COMMAND edr_share_collector_tests)
+    add_test(NAME edr_share_native_read_tests COMMAND edr_share_native_read_tests)
+    add_test(NAME edr_listener_collector_tests COMMAND edr_listener_collector_tests)
+    add_test(NAME edr_firewall_collector_tests COMMAND edr_firewall_collector_tests)
+    add_test(NAME edr_fim_collector_tests COMMAND edr_fim_collector_tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/rules/rules.json")
+    add_test(NAME edr_usb_collector_tests COMMAND edr_usb_collector_tests)
+    add_test(NAME edr_critical_process_collector_tests COMMAND edr_critical_process_collector_tests)
+    add_test(NAME edr_hook_scan_collector_tests COMMAND edr_hook_scan_collector_tests)
+
     add_executable(edr_triage_pack_tests tests/triage_pack_tests.cpp user/triage_pack.cpp)
     target_include_directories(edr_triage_pack_tests PRIVATE user common tests)
     target_compile_definitions(edr_triage_pack_tests PRIVATE UNICODE _UNICODE NOMINMAX TRIAGE_PACK_PROBE_MAIN)
@@ -859,6 +996,12 @@ if(BUILD_TESTING)
     if(Python3_Interpreter_FOUND)
         add_test(NAME edr_triage_cli_tests COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/triage_cli_tests.py" "$<TARGET_FILE:edr>")
+        add_test(NAME edr_ioc_sweep_cli_tests COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/ioc_sweep_cli_tests.py" "$<TARGET_FILE:edr>")
+        add_test(NAME edr_ntlm_validation_product_tests COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/ntlm_validation_product_tests.py" "$<TARGET_FILE:edr>")
+        add_test(NAME edr_sysmon_raw_access_product_tests COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/sysmon_raw_access_product_tests.py" "$<TARGET_FILE:edr>")
     endif()
 
     add_executable(edr_dispatch_timing_tests
@@ -875,7 +1018,7 @@ if(BUILD_TESTING)
 
     add_executable(edr_correlation_rollup_tests
         tests/correlation_rollup_test_main.cpp tests/correlation_rollup_tests.cpp
-        user/correlation_rollup.cpp user/event_bus.cpp user/rule_engine.cpp)
+        user/correlation_rollup.cpp user/event_bus.cpp user/rule_engine.cpp user/rule_lint.cpp)
     target_include_directories(edr_correlation_rollup_tests PRIVATE user common tests)
     target_compile_definitions(edr_correlation_rollup_tests PRIVATE UNICODE _UNICODE NOMINMAX)
     if(MSVC)
@@ -891,6 +1034,38 @@ if(BUILD_TESTING)
     target_compile_definitions(edr_etw_health_tests PRIVATE UNICODE _UNICODE NOMINMAX)
     target_link_libraries(edr_etw_health_tests PRIVATE advapi32)
     add_test(NAME edr_etw_health_tests COMMAND edr_etw_health_tests)
+
+    add_executable(edr_ioc_sweep_tests
+        tests/ioc_sweep_test_main.cpp tests/ioc_sweep_tests.cpp
+        user/ioc_sweep.cpp)
+    target_include_directories(edr_ioc_sweep_tests PRIVATE user common tests)
+    target_compile_definitions(edr_ioc_sweep_tests PRIVATE UNICODE _UNICODE NOMINMAX)
+    target_link_libraries(edr_ioc_sweep_tests PRIVATE bcrypt)
+    if(MSVC)
+        target_compile_options(edr_ioc_sweep_tests PRIVATE /W4 /utf-8 /EHsc)
+        target_link_options(edr_ioc_sweep_tests PRIVATE /NODEFAULTLIB:OLDNAMES.lib)
+    endif()
+    add_test(NAME edr_ioc_sweep_tests COMMAND edr_ioc_sweep_tests)
+
+    add_executable(edr_response_triage_tests
+        tests/response_triage_test_main.cpp
+        tests/response_triage_tests.cpp
+        user/response_triage.cpp
+        user/response_server.cpp
+        user/response_actions.cpp
+        user/quarantine_actions.cpp
+        user/host_isolation.cpp
+        user/config.cpp)
+    target_include_directories(edr_response_triage_tests PRIVATE user common tests)
+    target_compile_definitions(edr_response_triage_tests PRIVATE
+        UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+    if(MSVC)
+        target_compile_options(edr_response_triage_tests PRIVATE /W4 /utf-8 /EHsc)
+        target_link_options(edr_response_triage_tests PRIVATE /NODEFAULTLIB:OLDNAMES.lib)
+    endif()
+    target_link_libraries(edr_response_triage_tests PRIVATE
+        iphlpapi bcrypt advapi32 ws2_32 crypt32 wintrust user32)
+    add_test(NAME edr_response_triage_tests COMMAND edr_response_triage_tests)
 
     add_executable(edr_event_log_bookmark_tests
         tests/event_log_bookmark_test_main.cpp tests/event_log_bookmark_tests.cpp
@@ -976,7 +1151,7 @@ if(BUILD_TESTING)
         user/defender_parser.cpp
         user/config.cpp
         user/event_bus.cpp
-        user/rule_engine.cpp
+        user/rule_engine.cpp user/rule_lint.cpp
     )
     target_include_directories(edr_defender_tests PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/common"
@@ -988,15 +1163,272 @@ if(BUILD_TESTING)
         target_compile_options(edr_defender_tests PRIVATE /W4 /utf-8 /EHsc)
         target_link_options(edr_defender_tests PRIVATE /NODEFAULTLIB:OLDNAMES.lib)
     endif()
-    target_link_libraries(edr_defender_tests PRIVATE bcrypt)
-    add_test(NAME edr_defender_tests COMMAND edr_defender_tests)
+    target_link_libraries(edr_defender_tests PRIVATE bcrypt wevtapi)
+    add_test(NAME edr_defender_tests COMMAND edr_defender_tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/rules/rules.json")
+    add_executable(edr_defender_cfa_tests
+        tests/defender_cfa_tests.cpp user/defender_parser.cpp
+        user/config.cpp user/event_bus.cpp user/rule_engine.cpp user/rule_lint.cpp)
+    target_include_directories(edr_defender_cfa_tests PRIVATE user common)
+    target_compile_definitions(edr_defender_cfa_tests PRIVATE
+        UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+    if(MSVC)
+        target_compile_options(edr_defender_cfa_tests PRIVATE /W4 /utf-8 /EHsc)
+        target_link_options(edr_defender_cfa_tests PRIVATE /NODEFAULTLIB:OLDNAMES.lib)
+    endif()
+    target_link_libraries(edr_defender_cfa_tests PRIVATE bcrypt wevtapi)
+    add_test(NAME edr_defender_cfa_tests COMMAND edr_defender_cfa_tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/rules/rules.json")
+
+    add_executable(edr_taskscheduler_runtime_tests
+        tests/taskscheduler_runtime_tests.cpp user/taskscheduler_parser.cpp
+        user/config.cpp user/event_bus.cpp user/task_abuse_detector.cpp
+        user/persistence_burst_detector.cpp user/persistence_chain_detector.cpp)
+    target_include_directories(edr_taskscheduler_runtime_tests PRIVATE user common)
+    target_compile_definitions(edr_taskscheduler_runtime_tests PRIVATE
+        UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+    if(MSVC)
+        target_compile_options(edr_taskscheduler_runtime_tests PRIVATE /W4 /utf-8 /EHsc)
+        target_link_options(edr_taskscheduler_runtime_tests PRIVATE /NODEFAULTLIB:OLDNAMES.lib)
+    endif()
+    target_link_libraries(edr_taskscheduler_runtime_tests PRIVATE bcrypt advapi32 wevtapi)
+    add_test(NAME edr_taskscheduler_runtime_tests COMMAND edr_taskscheduler_runtime_tests)
+
+    add_executable(edr_doh_abuse_tests
+        tests/doh_abuse_contract_tests.cpp tests/doh_abuse_detector_tests.cpp
+        user/doh_abuse_detector.cpp)
+    target_include_directories(edr_doh_abuse_tests PRIVATE user common tests)
+    target_compile_definitions(edr_doh_abuse_tests PRIVATE
+        UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+    if(MSVC)
+        target_compile_options(edr_doh_abuse_tests PRIVATE /W4 /utf-8 /EHsc)
+        target_link_options(edr_doh_abuse_tests PRIVATE /NODEFAULTLIB:OLDNAMES.lib)
+    endif()
+    add_test(NAME edr_doh_abuse_tests COMMAND edr_doh_abuse_tests)
+
+    add_executable(edr_dns_delivery_contract_tests
+        tests/dns_delivery_contract_tests.cpp user/event_bus.cpp
+        user/doh_abuse_detector.cpp)
+    target_include_directories(edr_dns_delivery_contract_tests PRIVATE user common)
+    target_compile_definitions(edr_dns_delivery_contract_tests PRIVATE
+        UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+    if(MSVC)
+        target_compile_options(edr_dns_delivery_contract_tests PRIVATE /W4 /utf-8 /EHsc)
+        target_link_options(edr_dns_delivery_contract_tests PRIVATE /NODEFAULTLIB:OLDNAMES.lib)
+    endif()
+    add_test(NAME edr_dns_delivery_contract_tests COMMAND edr_dns_delivery_contract_tests)
+
+    add_executable(edr_security_log_contract_tests
+        tests/security_log_contract_tests.cpp user/security_log_parser.cpp
+        user/service_install_detector.cpp user/time_change_detector.cpp
+        user/config.cpp user/event_bus.cpp user/rule_engine.cpp user/rule_lint.cpp)
+    add_executable(edr_privilege_escalation_contract_tests
+        tests/privilege_escalation_contract_tests.cpp tests/privilege_escalation_detector_tests.cpp
+        user/privilege_escalation_detector.cpp user/sysmon_parser.cpp user/privilege_log_parser.cpp
+        user/config.cpp user/event_bus.cpp user/rule_engine.cpp user/rule_lint.cpp)
+    add_executable(edr_sysmon_file_delete_tests
+        tests/sysmon_file_delete_tests.cpp user/sysmon_parser.cpp
+        user/history_tamper_detector.cpp user/process_tree_builder.cpp
+        user/config.cpp user/event_bus.cpp user/rule_engine.cpp user/rule_lint.cpp)
+    add_executable(edr_sysmon_sensor_health_tests
+        tests/sysmon_sensor_health_tests.cpp user/sysmon_parser.cpp
+        user/process_tree_builder.cpp user/config.cpp user/event_bus.cpp
+        user/rule_engine.cpp user/rule_lint.cpp)
+    add_executable(edr_security_audit_visibility_tests
+        tests/security_audit_visibility_tests.cpp user/security_log_parser.cpp
+        user/config.cpp user/event_bus.cpp user/rule_engine.cpp user/rule_lint.cpp)
+    add_executable(edr_sysmon_executable_tests
+        tests/sysmon_executable_tests.cpp user/sysmon_parser.cpp
+        user/process_tree_builder.cpp user/config.cpp user/event_bus.cpp
+        user/rule_engine.cpp user/rule_lint.cpp)
+    add_executable(edr_defender_exclusion_tests
+        tests/defender_exclusion_tests.cpp user/defender_parser.cpp
+        user/config.cpp user/event_bus.cpp user/rule_engine.cpp user/rule_lint.cpp)
+    add_executable(edr_defender_network_protection_tests
+        tests/defender_network_protection_tests.cpp user/defender_parser.cpp
+        user/config.cpp user/event_bus.cpp user/rule_engine.cpp user/rule_lint.cpp)
+    add_executable(edr_security_explicit_credentials_tests
+        tests/security_explicit_credentials_tests.cpp user/security_log_parser.cpp
+        user/process_tree_builder.cpp user/config.cpp user/event_bus.cpp
+        user/rule_engine.cpp user/rule_lint.cpp)
+    add_executable(edr_security_ntlm_validation_tests
+        tests/security_ntlm_validation_tests.cpp user/security_log_parser.cpp
+        user/process_tree_builder.cpp user/event_bus.cpp user/config.cpp)
+    add_executable(edr_ntlm_validation_detector_tests
+        tests/ntlm_validation_detector_tests.cpp user/ntlm_validation_detector.cpp)
+    add_executable(edr_ntlm_validation_delivery_tests
+        tests/ntlm_validation_delivery_tests.cpp user/ntlm_validation_detector.cpp
+        user/security_log_parser.cpp user/event_bus.cpp user/config.cpp
+        user/rule_engine.cpp user/rule_lint.cpp user/alerter.cpp)
+    add_executable(edr_ntlm_validation_load_tests
+        tests/ntlm_validation_load_tests.cpp user/ntlm_validation_detector.cpp
+        user/event_bus.cpp user/config.cpp user/rule_engine.cpp
+        user/rule_lint.cpp user/alerter.cpp)
+    add_executable(edr_lsass_sam_state_tests tests/lsass_sam_state_tests.cpp)
+    add_executable(edr_lsass_sam_collector_tests
+        tests/lsass_sam_collector_tests.cpp user/collector_lsass_sam.cpp user/event_bus.cpp)
+    add_executable(edr_lsass_snapshot_native_probe_tests
+        tests/lsass_snapshot_native_probe_tests.cpp)
+    add_executable(edr_process_tree_observation_tests
+        tests/process_tree_observation_tests.cpp user/process_tree_builder.cpp)
+    add_executable(edr_credential_handle_delivery_tests
+        tests/credential_handle_delivery_tests.cpp user/event_bus.cpp
+        user/behavior_enricher.cpp user/injection_chain_detector.cpp)
+    add_executable(edr_security_directory_access_tests
+        tests/security_directory_access_tests.cpp user/security_log_parser.cpp
+        user/dcsync_detector.cpp user/process_tree_builder.cpp
+        user/config.cpp user/event_bus.cpp user/rule_engine.cpp user/rule_lint.cpp)
+    add_executable(edr_dcsync_audit_tests
+        tests/dcsync_audit_test_main.cpp tests/dcsync_audit_tests.cpp
+        user/dcsync_detector.cpp)
+    add_executable(edr_sysmon_wmi_subscription_tests
+        tests/sysmon_wmi_subscription_tests.cpp user/sysmon_parser.cpp
+        user/process_tree_builder.cpp user/wmi_persistence_detector.cpp
+        user/config.cpp user/event_bus.cpp)
+    foreach(_contract_target edr_security_log_contract_tests
+            edr_privilege_escalation_contract_tests edr_sysmon_file_delete_tests
+            edr_sysmon_sensor_health_tests edr_security_audit_visibility_tests
+            edr_sysmon_executable_tests edr_defender_exclusion_tests
+            edr_defender_network_protection_tests edr_security_explicit_credentials_tests
+            edr_security_ntlm_validation_tests edr_ntlm_validation_detector_tests
+            edr_ntlm_validation_delivery_tests
+            edr_ntlm_validation_load_tests
+            edr_lsass_sam_state_tests edr_lsass_sam_collector_tests edr_lsass_snapshot_native_probe_tests
+            edr_process_tree_observation_tests edr_credential_handle_delivery_tests
+            edr_security_directory_access_tests edr_dcsync_audit_tests
+            edr_sysmon_wmi_subscription_tests)
+        target_include_directories(${_contract_target} PRIVATE user common tests)
+        target_compile_definitions(${_contract_target} PRIVATE
+            UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+        if(MSVC)
+            target_compile_options(${_contract_target} PRIVATE /W4 /utf-8 /EHsc)
+            target_link_options(${_contract_target} PRIVATE /NODEFAULTLIB:OLDNAMES.lib)
+        endif()
+        target_link_libraries(${_contract_target} PRIVATE bcrypt advapi32 wevtapi)
+    endforeach()
+    add_test(NAME edr_security_log_contract_tests COMMAND edr_security_log_contract_tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/rules/rules.json")
+    add_test(NAME edr_security_ntlm_validation_tests COMMAND edr_security_ntlm_validation_tests)
+    add_test(NAME edr_ntlm_validation_detector_tests COMMAND edr_ntlm_validation_detector_tests)
+    add_test(NAME edr_ntlm_validation_delivery_tests COMMAND edr_ntlm_validation_delivery_tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/rules/rules.json")
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/ntlm-load-quick")
+    add_test(NAME edr_ntlm_validation_load_tests COMMAND edr_ntlm_validation_load_tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/rules/rules.json" --quick
+        --evidence-dir "${CMAKE_CURRENT_BINARY_DIR}/ntlm-load-quick")
+    add_test(NAME edr_privilege_escalation_contract_tests COMMAND edr_privilege_escalation_contract_tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/rules/rules.json")
+    add_test(NAME edr_sysmon_file_delete_tests COMMAND edr_sysmon_file_delete_tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/rules/rules.json")
+    add_test(NAME edr_sysmon_sensor_health_tests COMMAND edr_sysmon_sensor_health_tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/rules/rules.json")
+    add_test(NAME edr_security_audit_visibility_tests COMMAND edr_security_audit_visibility_tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/rules/rules.json")
+    add_test(NAME edr_sysmon_executable_tests COMMAND edr_sysmon_executable_tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/rules/rules.json")
+    add_test(NAME edr_defender_exclusion_tests COMMAND edr_defender_exclusion_tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/rules/rules.json")
+    add_test(NAME edr_defender_network_protection_tests COMMAND edr_defender_network_protection_tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/rules/rules.json")
+    add_test(NAME edr_security_explicit_credentials_tests COMMAND edr_security_explicit_credentials_tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/rules/rules.json")
+    add_test(NAME edr_lsass_sam_state_tests COMMAND edr_lsass_sam_state_tests)
+    add_test(NAME edr_lsass_sam_collector_tests COMMAND edr_lsass_sam_collector_tests)
+    set_tests_properties(edr_lsass_sam_collector_tests PROPERTIES TIMEOUT 30)
+    add_test(NAME edr_lsass_snapshot_native_probe_tests COMMAND edr_lsass_snapshot_native_probe_tests)
+    set_tests_properties(edr_lsass_snapshot_native_probe_tests PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME edr_process_tree_observation_tests COMMAND edr_process_tree_observation_tests)
+    add_test(NAME edr_credential_handle_delivery_tests COMMAND edr_credential_handle_delivery_tests)
+    add_test(NAME edr_security_directory_access_tests COMMAND edr_security_directory_access_tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/rules/rules.json")
+    add_test(NAME edr_dcsync_audit_tests COMMAND edr_dcsync_audit_tests)
+    add_test(NAME edr_sysmon_wmi_subscription_tests COMMAND edr_sysmon_wmi_subscription_tests)
+
+    add_executable(edr_reporter_metrics_tests
+        tests/reporter_metrics_tests.cpp user/reporter.cpp user/reporter_spool.cpp
+        user/config.cpp user/event_bus.cpp)
+    target_include_directories(edr_reporter_metrics_tests PRIVATE user common)
+    target_compile_definitions(edr_reporter_metrics_tests PRIVATE
+        UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+    if(MSVC)
+        target_compile_options(edr_reporter_metrics_tests PRIVATE /W4 /utf-8 /EHsc)
+        target_link_options(edr_reporter_metrics_tests PRIVATE /NODEFAULTLIB:OLDNAMES.lib)
+    endif()
+    target_link_libraries(edr_reporter_metrics_tests PRIVATE bcrypt advapi32 winhttp)
+    add_test(NAME edr_reporter_metrics_tests COMMAND edr_reporter_metrics_tests)
+
+    add_executable(edr_task_content_redaction_tests
+        tests/task_content_redaction_tests.cpp user/alerter.cpp
+        user/config.cpp user/event_bus.cpp)
+    target_include_directories(edr_task_content_redaction_tests PRIVATE user common)
+    target_compile_definitions(edr_task_content_redaction_tests PRIVATE
+        UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+    if(MSVC)
+        target_compile_options(edr_task_content_redaction_tests PRIVATE /W4 /utf-8 /EHsc)
+        target_link_options(edr_task_content_redaction_tests PRIVATE /NODEFAULTLIB:OLDNAMES.lib)
+    endif()
+    target_link_libraries(edr_task_content_redaction_tests PRIVATE bcrypt advapi32)
+    add_test(NAME edr_task_content_redaction_tests COMMAND edr_task_content_redaction_tests)
+
+    add_executable(edr_syslog_forwarder_tests
+        tests/syslog_forwarder_tests.cpp user/syslog_forwarder.cpp)
+    target_include_directories(edr_syslog_forwarder_tests PRIVATE user common)
+    target_compile_definitions(edr_syslog_forwarder_tests PRIVATE
+        UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+    if(MSVC)
+        target_compile_options(edr_syslog_forwarder_tests PRIVATE /W4 /utf-8 /EHsc)
+    endif()
+    target_link_libraries(edr_syslog_forwarder_tests PRIVATE ws2_32)
+    add_test(NAME edr_syslog_forwarder_tests COMMAND edr_syslog_forwarder_tests)
+
+    add_executable(edr_sysmon_parser_contract_tests
+        tests/sysmon_parser_contract_test_main.cpp tests/sysmon_parser_contract_tests.cpp
+        user/sysmon_parser.cpp user/config.cpp user/event_bus.cpp)
+    target_include_directories(edr_sysmon_parser_contract_tests PRIVATE user common)
+    target_compile_definitions(edr_sysmon_parser_contract_tests PRIVATE
+        UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+    if(MSVC)
+        target_compile_options(edr_sysmon_parser_contract_tests PRIVATE /W4 /utf-8 /EHsc)
+        target_link_options(edr_sysmon_parser_contract_tests PRIVATE /NODEFAULTLIB:OLDNAMES.lib)
+    endif()
+    target_link_libraries(edr_sysmon_parser_contract_tests PRIVATE bcrypt advapi32 wevtapi)
+    add_test(NAME edr_sysmon_parser_contract_tests COMMAND edr_sysmon_parser_contract_tests)
+
+    add_executable(edr_sysmon_raw_access_tests
+        tests/sysmon_raw_access_tests.cpp user/sysmon_parser.cpp
+        user/process_tree_builder.cpp user/config.cpp user/event_bus.cpp
+        user/rule_engine.cpp user/rule_lint.cpp user/alerter.cpp)
+    target_include_directories(edr_sysmon_raw_access_tests PRIVATE user common)
+    target_compile_definitions(edr_sysmon_raw_access_tests PRIVATE
+        UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+    if(MSVC)
+        target_compile_options(edr_sysmon_raw_access_tests PRIVATE /W4 /utf-8 /EHsc)
+        target_link_options(edr_sysmon_raw_access_tests PRIVATE /NODEFAULTLIB:OLDNAMES.lib)
+    endif()
+    target_link_libraries(edr_sysmon_raw_access_tests PRIVATE bcrypt wevtapi advapi32)
+    add_test(NAME edr_sysmon_raw_access_tests COMMAND edr_sysmon_raw_access_tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/rules/rules.json")
+
+    add_executable(edr_sysmon_tamper_tests
+        tests/sysmon_tamper_tests.cpp user/sysmon_parser.cpp user/process_tree_builder.cpp
+        user/config.cpp user/event_bus.cpp user/rule_engine.cpp user/rule_lint.cpp)
+    target_include_directories(edr_sysmon_tamper_tests PRIVATE user common)
+    target_compile_definitions(edr_sysmon_tamper_tests PRIVATE
+        UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+    if(MSVC)
+        target_compile_options(edr_sysmon_tamper_tests PRIVATE /W4 /utf-8 /EHsc)
+        target_link_options(edr_sysmon_tamper_tests PRIVATE /NODEFAULTLIB:OLDNAMES.lib)
+    endif()
+    target_link_libraries(edr_sysmon_tamper_tests PRIVATE bcrypt wevtapi)
+    add_test(NAME edr_sysmon_tamper_tests COMMAND edr_sysmon_tamper_tests
+        "${CMAKE_CURRENT_SOURCE_DIR}/rules/rules.json")
     add_executable(edr_net_etw_tests
         tests/net_etw_parser_tests.cpp
         user/collector_net_etw.cpp
     user/etw_health.cpp
         user/config.cpp
         user/event_bus.cpp
-        user/rule_engine.cpp
+        user/rule_engine.cpp user/rule_lint.cpp
     )
     target_include_directories(edr_net_etw_tests PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/common"
@@ -1015,7 +1447,7 @@ if(BUILD_TESTING)
         user/collector_etw_tamper.cpp
         user/config.cpp
         user/event_bus.cpp
-        user/rule_engine.cpp
+        user/rule_engine.cpp user/rule_lint.cpp
     )
     target_include_directories(edr_etw_tamper_tests PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/common"
@@ -1034,7 +1466,7 @@ if(BUILD_TESTING)
         user/collector_rat_analyzer.cpp
         user/config.cpp
         user/event_bus.cpp
-        user/rule_engine.cpp
+        user/rule_engine.cpp user/rule_lint.cpp
     )
     target_include_directories(edr_rat_analyzer_tests PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/common"
@@ -1057,7 +1489,7 @@ if(BUILD_TESTING)
 
     add_executable(edr_rule_engine_reload_tests
         tests/rule_engine_reload_tests.cpp
-        user/rule_engine.cpp
+        user/rule_engine.cpp user/rule_lint.cpp
         user/event_bus.cpp
     )
     target_include_directories(edr_rule_engine_reload_tests PRIVATE
@@ -1085,6 +1517,19 @@ if(BUILD_TESTING)
     add_test(NAME edr_rule_lint_tests COMMAND edr_rule_lint_tests)
     add_test(NAME edr_production_rule_lint COMMAND edr_rule_lint
         "${CMAKE_CURRENT_SOURCE_DIR}/rules/rules.json")
+
+    # Stage the exact production catalogs for tests using relative fixture paths.
+    # This also supports binary trees located outside the source directory.
+    file(GLOB EDR_TEST_RULE_FILES CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/rules/*.json")
+    foreach(rule_file IN LISTS EDR_TEST_RULE_FILES)
+        get_filename_component(rule_name "${rule_file}" NAME)
+        configure_file("${rule_file}"
+            "${CMAKE_CURRENT_BINARY_DIR}/rules/${rule_name}" COPYONLY)
+    endforeach()
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/rule-tests")
+    set_tests_properties(edr_native_tests edr_net_etw_tests PROPERTIES
+        WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/rule-tests")
 endif()
 
 # ---------------------------------------------------------------------------
@@ -1171,7 +1616,7 @@ COMMAND "${CMAKE_C_COMPILER}" /nologo /c /kernel /W4 /GS- /sdl-
         OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/driver/edrdrv.sys"
         COMMAND "${CMAKE_COMMAND}" -E make_directory
                 "${CMAKE_CURRENT_BINARY_DIR}/driver"
-        COMMAND "${CMAKE_LINKER}" /NOLOGO /DRIVER /SUBSYSTEM:NATIVE
+        COMMAND "${CMAKE_LINKER}" /NOLOGO /DRIVER /INTEGRITYCHECK /SUBSYSTEM:NATIVE
                 /ENTRY:DriverEntry /NODEFAULTLIB /MANIFEST:NO /MACHINE:X64
                 /LIBPATH:${EDR_WDK_LIB_KM_X64}
                 /OUT:${CMAKE_CURRENT_BINARY_DIR}/driver/edrdrv.sys

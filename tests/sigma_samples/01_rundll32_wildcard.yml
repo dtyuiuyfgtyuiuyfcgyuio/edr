@@ -1,0 +1,13 @@
+# Sigma pipeline sample (a): plain selection with a wildcard value.
+# Exercises: '*' glob inside a plain value -> anchored case-insensitive regex
+# on the EDR side (both fields ANDed under the engine 'all' condition).
+title: Rundll32 JavaScript Payload Download
+id: 3f12b0fd-4a2b-4c7e-9d71-1f0f9f2c3b11
+logsource:
+    product: windows
+    service: process_creation
+detection:
+    selection:
+        Image: '*\rundll32.exe'
+        CommandLine: '*javascript*'
+    condition: selection

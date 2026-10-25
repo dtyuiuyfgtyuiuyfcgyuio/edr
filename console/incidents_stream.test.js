@@ -50,7 +50,10 @@ test('async replay yields to timers while rebuilding newest states', async t => 
 
     assert.equal(timerRan, true, 'stream replay must yield while processing a large ledger');
     assert.equal(loaded.integrity.status, 'legacy');
-    assert.equal(loaded.completeness.status, 'complete');
+    assert.deepEqual(loaded.completeness, {
+        status: 'truncated', scanned: rows.length, limit: 5,
+        available: 20001, reason: 'result_count',
+    });
     assert.equal(loaded.scanned, rows.length);
     assert.equal(loaded.incidents[0].id, 'same');
     assert.equal(loaded.incidents[0].state, 'closed');

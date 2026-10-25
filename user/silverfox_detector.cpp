@@ -486,7 +486,18 @@ void SilverFoxDetector::Enrich(Event& event) {
     const uint64_t now = EventTime(event);
     PurgeExpired(now);
     if (event.type == EDR_EVT_PROCESS_STOP) {
-        m_states.erase(event.pid);
+        auto existing = m_states.find(event.pid);
+        if (existing == m_states.end()) return;
+
+        /* A PID alone cannot prove which process incarnation stopped. Only
+         * a matching strong identity with a non-stale timestamp may retire
+         * the retained instance state. */
+        const std::string identity = LowerAscii(event.processIdentity);
+        if (identity.empty() || existing->second.identity.empty() ||
+            identity != existing->second.identity ||
+            now < existing->second.lastSeen100ns)
+            return;
+        m_states.erase(existing);
         return;
     }
 

@@ -23,7 +23,7 @@ namespace edr {
 constexpr uint32_t kResponseMaxPayload = 16 * 1024;
 
 struct ResponseRequest {
-    enum class Kind { Readiness, Terminate, Quarantine, RestoreQuarantine, Isolation, IsolationStatus, DeleteFile, Suspend, Resume } kind = Kind::Readiness;
+    enum class Kind { Readiness, Terminate, Quarantine, RestoreQuarantine, Isolation, IsolationStatus, DeleteFile, Suspend, Resume, TriageProcesses, TriageConnections, TriageFile } kind = Kind::Readiness;
     std::string requestId;
     std::string timestamp;
     std::string reason;
@@ -43,6 +43,8 @@ struct ResponseRequest {
     bool isolateEnable = false;       /* true = enable isolation, false = disable */
     std::string managementIp;          /* management server IP to keep reachable */
     std::string allowedPorts;          /* comma-separated ports to keep open */
+    /* Read-only triage_* actions: optional bounded result cap (0 = default). */
+    uint32_t maxResults = 0;
 };
 
 struct ResponseIsolationResult {

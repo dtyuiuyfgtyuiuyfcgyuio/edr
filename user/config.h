@@ -758,12 +758,18 @@ struct Config {
     uint32_t discoveryReconMinTechniques = 3;
     uint32_t discoveryReconDedupSeconds = 600;
     /* Logon brute-force detector (Security 4625 failure correlation; opt-in). */
+    bool logonSuccessEnable = false;
+    uint32_t logonSuccessWindowSeconds = 300;
+    uint32_t logonSuccessStateCapacity = 8192;
+    uint32_t logonSuccessMinFailures = 10;
+
     bool logonBruteForceEnable = false;
     uint32_t logonBruteForceWindowSeconds = 300;
     uint32_t logonBruteForceStateCapacity = 8192;
     uint32_t logonBruteForceMinFailures = 10;
     uint32_t logonBruteForceDedupSeconds = 600;
     /* Password spray + success-after-spray correlation (opt-in). */
+    bool ntlmValidationEnable = false;
     bool passwordSprayEnable = false;
     uint32_t passwordSprayWindowSeconds = 900;
     uint32_t passwordSprayStateCapacity = 4096;
@@ -780,11 +786,31 @@ struct Config {
     uint32_t kerberoastBurstDedupSeconds = 600;
     size_t kerberoastBurstMaxServicesPerRequester = 128;
     /* DNS beacon detector (DGA / high-entropy domain flooding; opt-in). */
+    bool dnsFailureEnable = false;
+    uint32_t dnsFailureWindowSeconds = 300;
+    uint32_t dnsFailureStateCapacity = 2048;
+    uint32_t dnsFailureMinQueries = 20;
+    uint32_t dnsFailureMinDistinctNames = 10;
+    uint32_t dnsFailureMinFailurePercent = 80;
+    uint32_t dnsFailureMinHighEntropyFailures = 5;
+
     bool dnsBeaconEnable = false;
     uint32_t dnsBeaconWindowSeconds = 300;
     uint32_t dnsBeaconStateCapacity = 4096;
     uint32_t dnsBeaconMinQueryCount = 50;
     uint32_t dnsBeaconMinHighEntropyCount = 20;
+    /* Behavior learning baseline (per-image child/dir/endpoint deviation;
+     * opt-in. Empty baselinePath keeps the baseline memory-only. */
+    bool behaviorBaselineEnable = false;
+    uint32_t behaviorBaselineTrainingSeconds = 86400;
+    uint32_t behaviorBaselineWindowSeconds = 3600;
+    uint32_t behaviorBaselineDedupSeconds = 600;
+    size_t behaviorBaselineStateCapacity = 4096;
+    uint32_t behaviorBaselineMinScore = 55;
+    uint32_t behaviorBaselinePollutionScore = 75;
+    size_t behaviorBaselineMaxObservations = 64;
+    uint32_t behaviorBaselineMaxAgeDays = 30;
+    std::string behaviorBaselinePath;
     /* Lateral movement detector (multi-host scanning on lateral ports; opt-in). */
     bool lateralMoveEnable = false;
     uint32_t lateralMoveWindowSeconds = 120;

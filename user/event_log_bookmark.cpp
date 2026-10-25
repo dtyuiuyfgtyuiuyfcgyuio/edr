@@ -4,6 +4,7 @@
  */
 #include "event_log_bookmark.h"
 #include "event_bus.h"
+#include "owner_only_sd.h"
 
 #include <aclapi.h>
 #include <sddl.h>
@@ -37,7 +38,12 @@ std::string NormalizeOwnerOnlyDaclSddl(const char* sddl) {
     return normalized;
 }
 
-bool HasProtectedOwnerOnlyDacl(HANDLE file, std::string& error) {
+bool HasProtectedOwnerOnlyDacl(HANDLE file, std::string& error,
+                               EventLogBookmarkStore::State* failureState = nullptr) {
+    const auto setFailureState = [failureState](
+        EventLogBookmarkStore::State state) {
+        if (failureState != nullptr) *failureState = state;
+    };
     PACL dacl = nullptr;
     PSID owner = nullptr;
     PSECURITY_DESCRIPTOR descriptor = nullptr;
@@ -47,6 +53,9 @@ bool HasProtectedOwnerOnlyDacl(HANDLE file, std::string& error) {
         &descriptor);
     if (query != ERROR_SUCCESS || descriptor == nullptr || dacl == nullptr) {
         error = WinError("GetSecurityInfo checkpoint DACL failed", query);
+        setFailureState(query == ERROR_SUCCESS
+            ? EventLogBookmarkStore::State::Corrupt
+            : EventLogBookmarkStore::State::Unavailable);
         if (descriptor != nullptr) LocalFree(descriptor);
         return false;
     }
@@ -55,39 +64,107 @@ bool HasProtectedOwnerOnlyDacl(HANDLE file, std::string& error) {
     DWORD revision = 0;
     const BOOL readControl =
         GetSecurityDescriptorControl(descriptor, &control, &revision);
+    const DWORD readControlError = readControl == FALSE
+        ? GetLastError() : ERROR_SUCCESS;
     LPSTR sddl = nullptr;
     const BOOL converted = ConvertSecurityDescriptorToStringSecurityDescriptorA(
         descriptor, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &sddl,
         nullptr);
+    const DWORD conversionError = converted == FALSE
+        ? GetLastError() : ERROR_SUCCESS;
     const std::string normalized = converted != FALSE && sddl != nullptr
         ? NormalizeOwnerOnlyDaclSddl(sddl) : std::string();
     HANDLE token = nullptr;
     bool ownerMatches = false;
-    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+    bool tokenQuerySucceeded = false;
+    const BOOL tokenOpened = OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY,
+                                               &token);
+    const DWORD tokenOpenError = tokenOpened == FALSE
+        ? GetLastError() : ERROR_SUCCESS;
+    DWORD tokenQueryError = ERROR_SUCCESS;
+    const char* tokenQueryOperation = nullptr;
+    if (tokenOpened != FALSE) {
         DWORD needed = 0;
-        GetTokenInformation(token, TokenUser, nullptr, 0, &needed);
-        if (needed != 0) {
+        const BOOL sizeQuery = GetTokenInformation(token, TokenUser, nullptr,
+                                                   0, &needed);
+        const DWORD sizeQueryError = sizeQuery == FALSE
+            ? GetLastError() : ERROR_SUCCESS;
+        if (sizeQuery == FALSE &&
+            sizeQueryError != ERROR_INSUFFICIENT_BUFFER) {
+            tokenQueryOperation = "GetTokenInformation checkpoint owner size failed";
+            tokenQueryError = sizeQueryError;
+        } else if (needed == 0) {
+            tokenQueryOperation = "GetTokenInformation checkpoint owner size was empty";
+            tokenQueryError = sizeQuery == FALSE
+                ? sizeQueryError : ERROR_INVALID_DATA;
+        } else {
             std::vector<unsigned char> userBuffer(needed);
-            if (GetTokenInformation(token, TokenUser, userBuffer.data(),
-                                    needed, &needed)) {
+            const BOOL userRead = GetTokenInformation(token, TokenUser,
+                userBuffer.data(), needed, &needed);
+            const DWORD userReadError = userRead == FALSE
+                ? GetLastError() : ERROR_SUCCESS;
+            if (userRead != FALSE) {
+                tokenQuerySucceeded = true;
                 const auto* user = reinterpret_cast<const TOKEN_USER*>(
                     userBuffer.data());
                 ownerMatches = owner != nullptr &&
                     EqualSid(owner, user->User.Sid) != FALSE;
+            } else {
+                tokenQueryOperation = "GetTokenInformation checkpoint owner failed";
+                tokenQueryError = userReadError;
             }
         }
         CloseHandle(token);
+    }
+    if (tokenOpened == FALSE) {
+        error = WinError("OpenProcessToken checkpoint owner failed",
+                         tokenOpenError);
+        setFailureState(EventLogBookmarkStore::State::Unavailable);
+        if (sddl != nullptr) LocalFree(sddl);
+        LocalFree(descriptor);
+        return false;
+    }
+    if (tokenQueryOperation != nullptr) {
+        error = WinError(tokenQueryOperation, tokenQueryError);
+        setFailureState(EventLogBookmarkStore::State::Unavailable);
+        if (sddl != nullptr) LocalFree(sddl);
+        LocalFree(descriptor);
+        return false;
+    }
+    if (!tokenQuerySucceeded) {
+        error = WinError("GetTokenInformation checkpoint owner failed",
+                         ERROR_INVALID_DATA);
+        setFailureState(EventLogBookmarkStore::State::Unavailable);
+        if (sddl != nullptr) LocalFree(sddl);
+        LocalFree(descriptor);
+        return false;
+    }
+    if (readControl == FALSE) {
+        error = WinError("GetSecurityDescriptorControl checkpoint failed",
+                         readControlError);
+        setFailureState(EventLogBookmarkStore::State::Unavailable);
+        if (sddl != nullptr) LocalFree(sddl);
+        LocalFree(descriptor);
+        return false;
+    }
+    if (converted == FALSE || sddl == nullptr) {
+        error = WinError("Convert checkpoint security descriptor to SDDL failed",
+                         conversionError);
+        setFailureState(EventLogBookmarkStore::State::Unavailable);
+        if (sddl != nullptr) LocalFree(sddl);
+        LocalFree(descriptor);
+        return false;
     }
     const bool verified = ownerMatches && readControl != FALSE &&
         (control & SE_DACL_PROTECTED) != 0 && converted != FALSE &&
         sddl != nullptr && normalized == "D:P(A;;FA;;;OW)";
     if (!verified) {
-        const DWORD failure = !ownerMatches ? ERROR_ACCESS_DENIED :
-            (readControl == FALSE || converted == FALSE
-                ? GetLastError() : ERROR_INVALID_ACL);
+        const DWORD failure = !ownerMatches ? ERROR_ACCESS_DENIED
+                                             : ERROR_INVALID_ACL;
         error = WinError("checkpoint owner/DACL is not current-owner-only",
                          failure);
         if (sddl != nullptr) error += ": " + std::string(sddl);
+        setFailureState(EventLogBookmarkStore::State::Corrupt);
     }
     if (sddl != nullptr) LocalFree(sddl);
     LocalFree(descriptor);
@@ -161,11 +238,13 @@ private:
 
 bool CreateOwnerOnlySecurityDescriptor(PSECURITY_DESCRIPTOR& descriptor,
                                        std::string& error) {
-    descriptor = nullptr;
-    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            L"D:P(A;;FA;;;OW)", SDDL_REVISION_1, &descriptor, nullptr)) {
-        error = WinError("create checkpoint owner-only DACL failed",
-                         GetLastError());
+    /* The owner must be pinned to the token user: the platform default is the
+     * Administrators group for elevated tokens, and HasProtectedOwnerOnlyDacl
+     * compares the object owner against the token user. */
+    descriptor = CreateOwnerOnlyDescriptor(error);
+    if (descriptor == nullptr) {
+        if (error.empty())
+            error = "create checkpoint owner-only descriptor failed";
         return false;
     }
     return true;
@@ -219,7 +298,8 @@ bool NormalizeCheckpointPath(std::wstring& checkpointPath,
 
 bool OpenSecureCheckpointDirectory(std::wstring& checkpointPath,
                                    std::vector<HANDLE>& directoryHandles,
-                                   std::string& error) {
+                                   std::string& error,
+                                   EventLogBookmarkStore::State* failureState = nullptr) {
     directoryHandles.clear();
     std::wstring directory;
     if (!NormalizeCheckpointPath(checkpointPath, directory, error))
@@ -234,14 +314,18 @@ bool OpenSecureCheckpointDirectory(std::wstring& checkpointPath,
         return false;
     }
     BY_HANDLE_FILE_INFORMATION rootInfo{};
-    const bool rootOk = GetFileInformationByHandle(root, &rootInfo) != FALSE &&
+    const BOOL rootInfoRead = GetFileInformationByHandle(root, &rootInfo);
+    const bool rootOk = rootInfoRead != FALSE &&
         (rootInfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
         (rootInfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
-    const DWORD rootError = rootOk ? ERROR_SUCCESS : GetLastError();
+    const DWORD rootError = rootInfoRead == FALSE ? GetLastError()
+                                                   : ERROR_SUCCESS;
     CloseHandle(root);
     if (!rootOk) {
         error = WinError("checkpoint volume root is not a real directory",
                          rootError);
+        if (failureState != nullptr && rootInfoRead != FALSE)
+            *failureState = EventLogBookmarkStore::State::Corrupt;
         return false;
     }
 
@@ -301,11 +385,13 @@ bool OpenSecureCheckpointDirectory(std::wstring& checkpointPath,
             CloseHandle(probe);
             error = WinError("checkpoint directory component is not a real directory",
                              failure);
+            if (failureState != nullptr && infoOk)
+                *failureState = EventLogBookmarkStore::State::Corrupt;
             return false;
         }
         if (!retained.Add(probe, error)) return false;
         if (isLeaf) {
-            if (!HasProtectedOwnerOnlyDacl(probe, error)) {
+            if (!HasProtectedOwnerOnlyDacl(probe, error, failureState)) {
                 return false;
             }
         }
@@ -382,7 +468,8 @@ uint64_t ReadU64(const char* bytes) {
     return value;
 }
 
-bool ReadExact(HANDLE file, char* output, size_t bytes, std::string& error) {
+bool ReadExact(HANDLE file, char* output, size_t bytes, std::string& error,
+               EventLogBookmarkStore::State* failureState = nullptr) {
     size_t offset = 0;
     while (offset < bytes) {
         const DWORD chunk = static_cast<DWORD>(std::min<size_t>(
@@ -390,15 +477,30 @@ bool ReadExact(HANDLE file, char* output, size_t bytes, std::string& error) {
         DWORD read = 0;
         if (!ReadFile(file, output + offset, chunk, &read, nullptr)) {
             error = WinError("ReadFile checkpoint failed", GetLastError());
+            if (failureState != nullptr)
+                *failureState = EventLogBookmarkStore::State::Unavailable;
             return false;
         }
         if (read == 0) {
             error = "checkpoint changed or was truncated during read";
+            if (failureState != nullptr)
+                *failureState = EventLogBookmarkStore::State::Corrupt;
             return false;
         }
         offset += read;
     }
     return true;
+}
+
+bool IsInvalidBookmarkXmlError(DWORD error) {
+    return error == ERROR_EVT_INVALID_EVENT_DATA ||
+        error == ERROR_EVT_MALFORMED_XML_TEXT;
+}
+
+EventLogBookmarkStore::State BookmarkCreationFailureState(DWORD error) {
+    return IsInvalidBookmarkXmlError(error)
+        ? EventLogBookmarkStore::State::Corrupt
+        : EventLogBookmarkStore::State::Unavailable;
 }
 
 bool WriteExact(HANDLE file, const std::string& bytes, std::string& error) {
@@ -719,22 +821,24 @@ bool EventLogBookmarkStore::Open(std::string* error) {
         return false;
     }
     std::string failure;
-    bool loaded = false;
+    CheckpointLoadResult loadResult = CheckpointLoadResult::Unavailable;
     try {
-        loaded = LoadCheckpoint(failure);
+        loadResult = LoadCheckpoint(failure);
     } catch (...) {
         failure = "loading checkpoint raised an exception";
     }
-    if (!loaded) {
-        const State state = failure.rfind("checkpoint is missing", 0) == 0
-            ? State::Empty : State::Corrupt;
-        if (state == State::Corrupt) SetFailure(state, failure);
-        else {
-            m_state = State::Empty;
-            m_lastError.clear();
-        }
+    if (loadResult == CheckpointLoadResult::Missing) {
+        m_state = State::Empty;
+        m_lastError.clear();
         if (error != nullptr) *error = m_lastError;
-        return state != State::Corrupt;
+        return true;
+    }
+    if (loadResult != CheckpointLoadResult::Loaded) {
+        const State state = loadResult == CheckpointLoadResult::Corrupt
+            ? State::Corrupt : State::Unavailable;
+        SetFailure(state, failure);
+        if (error != nullptr) *error = m_lastError;
+        return false;
     }
     m_state = State::Ready;
     m_lastError.clear();
@@ -764,9 +868,10 @@ bool EventLogBookmarkStore::PrepareSubscription(DWORD& flags,
         return false;
     }
     if (bookmark == nullptr) {
-        SetFailure(State::Corrupt,
+        const DWORD error = GetLastError();
+        SetFailure(BookmarkCreationFailureState(error),
             WinError("EvtCreateBookmark failed for validated checkpoint",
-                     GetLastError()));
+                     error));
         return false;
     }
     flags = EvtSubscribeStartAfterBookmark | EvtSubscribeStrict;
@@ -973,10 +1078,15 @@ const char* EventLogBookmarkStore::StateName(State state) {
     }
 }
 
-bool EventLogBookmarkStore::LoadCheckpoint(std::string& error) {
+EventLogBookmarkStore::CheckpointLoadResult
+EventLogBookmarkStore::LoadCheckpoint(std::string& error) {
     std::vector<HANDLE> directories;
-    if (!OpenSecureCheckpointDirectory(m_checkpointPath, directories, error))
-        return false;
+    State failureState = State::Unavailable;
+    if (!OpenSecureCheckpointDirectory(m_checkpointPath, directories, error,
+                                       &failureState))
+        return failureState == State::Corrupt
+            ? CheckpointLoadResult::Corrupt
+            : CheckpointLoadResult::Unavailable;
     HandleVectorGuard directoryGuard(std::move(directories));
     HANDLE file = CreateFileW(m_checkpointPath.c_str(), GENERIC_READ |
         READ_CONTROL, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
@@ -985,41 +1095,60 @@ bool EventLogBookmarkStore::LoadCheckpoint(std::string& error) {
         const DWORD winError = GetLastError();
         if (winError == ERROR_FILE_NOT_FOUND || winError == ERROR_PATH_NOT_FOUND) {
             error = "checkpoint is missing";
-            return false;
+            return CheckpointLoadResult::Missing;
         }
         error = WinError("open checkpoint failed", winError);
-        return false;
+        return CheckpointLoadResult::Unavailable;
     }
 
     BY_HANDLE_FILE_INFORMATION info{};
     LARGE_INTEGER size{};
-    bool ok = GetFileInformationByHandle(file, &info) != FALSE &&
-        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY |
-                                  FILE_ATTRIBUTE_REPARSE_POINT)) == 0 &&
-        GetFileSizeEx(file, &size) != FALSE && size.QuadPart >=
-        static_cast<LONGLONG>(kHeaderBytes) && size.QuadPart <=
-        static_cast<LONGLONG>(kMaxCheckpointBytes);
-    if (!ok) {
-        error = WinError("checkpoint file type or size is invalid",
+    if (!GetFileInformationByHandle(file, &info)) {
+        error = WinError("read checkpoint file information failed",
                          GetLastError());
         CloseHandle(file);
-        return false;
+        return CheckpointLoadResult::Unavailable;
     }
-    if (!HasProtectedOwnerOnlyDacl(file, error)) {
+    if (!GetFileSizeEx(file, &size)) {
+        error = WinError("read checkpoint file size failed", GetLastError());
         CloseHandle(file);
-        return false;
+        return CheckpointLoadResult::Unavailable;
+    }
+    if ((info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY |
+                                  FILE_ATTRIBUTE_REPARSE_POINT)) != 0 ||
+        size.QuadPart < static_cast<LONGLONG>(kHeaderBytes) ||
+        size.QuadPart > static_cast<LONGLONG>(kMaxCheckpointBytes)) {
+        error = "checkpoint file type or size is invalid";
+        CloseHandle(file);
+        return CheckpointLoadResult::Corrupt;
+    }
+    failureState = State::Unavailable;
+    if (!HasProtectedOwnerOnlyDacl(file, error, &failureState)) {
+        CloseHandle(file);
+        return failureState == State::Corrupt
+            ? CheckpointLoadResult::Corrupt
+            : CheckpointLoadResult::Unavailable;
     }
 
     std::string bytes(static_cast<size_t>(size.QuadPart), '\0');
-    ok = ReadExact(file, bytes.data(), bytes.size(), error);
+    failureState = State::Unavailable;
+    bool ok = ReadExact(file, bytes.data(), bytes.size(), error,
+                        &failureState);
     char extra = 0;
     DWORD extraRead = 0;
-    if (ok && (!ReadFile(file, &extra, 1, &extraRead, nullptr) || extraRead != 0)) {
+    if (ok && !ReadFile(file, &extra, 1, &extraRead, nullptr)) {
+        error = WinError("ReadFile checkpoint trailer failed", GetLastError());
+        failureState = State::Unavailable;
+        ok = false;
+    } else if (ok && extraRead != 0) {
         error = "checkpoint changed size while being read";
+        failureState = State::Corrupt;
         ok = false;
     }
     CloseHandle(file);
-    if (!ok) return false;
+    if (!ok) return failureState == State::Corrupt
+        ? CheckpointLoadResult::Corrupt
+        : CheckpointLoadResult::Unavailable;
 
     std::wstring channel;
     std::wstring bookmarkXml;
@@ -1027,32 +1156,35 @@ bool EventLogBookmarkStore::LoadCheckpoint(std::string& error) {
     if (!DecodeCheckpoint(bytes, channel, recordId, bookmarkXml, error) ||
         channel != m_channel) {
         if (error.empty()) error = "checkpoint channel does not match this stream";
-        return false;
+        return CheckpointLoadResult::Corrupt;
     }
     std::wstring bookmarkChannel;
     uint64_t bookmarkRecordId = 0;
     if (!ParseBookmarkIdentity(bookmarkXml, bookmarkChannel, bookmarkRecordId) ||
         bookmarkChannel != m_channel || bookmarkRecordId != recordId) {
         error = "checkpoint bookmark identity is malformed or inconsistent";
-        return false;
+        return CheckpointLoadResult::Corrupt;
     }
     EVT_HANDLE validation = nullptr;
     try {
         validation = m_winEvt.createBookmark(bookmarkXml.c_str());
     } catch (...) {
         error = "EvtCreateBookmark callback threw while validating checkpoint";
-        return false;
+        return CheckpointLoadResult::Unavailable;
     }
     if (validation == nullptr) {
+        const DWORD errorCode = GetLastError();
         error = WinError("EvtCreateBookmark rejected checkpoint XML",
-                         GetLastError());
-        return false;
+                         errorCode);
+        return BookmarkCreationFailureState(errorCode) == State::Corrupt
+            ? CheckpointLoadResult::Corrupt
+            : CheckpointLoadResult::Unavailable;
     }
     EvtHandleGuard validationGuard(validation, m_winEvt.close);
     m_bookmarkXml = std::move(bookmarkXml);
     m_lastCommittedRecordId = recordId;
     m_lastObservedRecordId = recordId;
-    return true;
+    return CheckpointLoadResult::Loaded;
 }
 
 bool EventLogBookmarkStore::SaveCheckpoint(uint64_t recordId,

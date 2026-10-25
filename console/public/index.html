@@ -132,6 +132,7 @@ tbody tr:hover td { background: #1c2128; }
     <button class="tab" data-view="responseView">Response</button>
 <button class="tab" data-view="incidentsView">Incidents</button>
 <button class="tab" data-view="threatIntelView">Threat Intel</button>
+<button class="tab" data-view="retroHuntView">Retro Hunt</button>
     <button class="tab" data-view="systemView">System</button>
     <button class="tab" data-view="rulesView">Rules</button>
 <button class="tab" data-view="coverageView">Coverage</button>
@@ -356,6 +357,41 @@ tbody tr:hover td { background: #1c2128; }
         <div class="modal-heading"><h2 id="incidentDetailHeading">Incident</h2><button class="btn btn-secondary" id="incidentDetailClose">Close</button></div>
         <div id="incidentDetailBody" class="muted">Select an incident row to load its detail.</div>
         <div class="modal-section"><h3>Attack chain <span class="muted" style="font-size:12px;font-weight:400">(<code>GET /api/incidents/:id/graph</code>)</span></h3><div id="incidentChainBody" class="muted">The chain loads together with the detail.</div></div>
+    </section>
+</main>
+
+<main id="retroHuntView" class="view">
+    <div class="muted" style="font-size:12px;margin-bottom:10px">Retrospective IOC hunt — stream-scans the already-recorded events ledger (events.jsonl) for IOC matches; complements the native threat intel detector, which only sees future events. Sources: <code>POST /api/hunt/retro</code> (auth admin, <code>X-API-Key: adminApiKey</code> memory only), <code>GET /api/hunt/retro</code>, <code>GET /api/hunt/retro/:huntId</code> (auth read via <code>request()</code>). One IOC per line, optional prefix <code>sha256:</code>/<code>domain:</code>/<code>ip:</code>/<code>cidr4:</code>/<code>cidr6:</code> — a bare value defaults to <code>domain:</code>, <code>ip:</code> auto-detects IPv4/IPv6. Read-only page: hunting never triggers response actions. Hunt history survives console restarts (persisted summary ledger <code>retro_hunts.jsonl</code>); rows are labelled <code>memory</code> (this session) or <code>history</code> (before the last restart).</div>
+    <section class="panel response-form" style="margin-bottom:14px">
+        <h2>Run a hunt</h2>
+        <div class="field"><label for="retroHuntIocs">IOCs — one per line, [prefix:]value</label>
+            <textarea id="retroHuntIocs" rows="6" spellcheck="false" placeholder="c2.evil.example.com&#10;ip:203.0.113.7&#10;sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855&#10;cidr4:10.0.0.0/8"></textarea></div>
+        <div class="filters">
+            <select id="retroHuntMaxBytes" title="Scan bound (bytes of ledger)"><option value="33554432" selected>Scan limit 32 MiB</option><option value="134217728">Scan limit 128 MiB</option><option value="536870912">Scan limit 512 MiB</option></select>
+            <input id="retroHuntAdminKey" class="input" type="password" autocomplete="off" style="min-width:170px" placeholder="Admin API key (memory only)" oninput="setAdminKey(this)">
+            <button class="btn" id="retroHuntRun">Run hunt</button>
+            <span id="retroHuntStatus" class="form-status muted"></span>
+        </div>
+    </section>
+    <div id="retroHuntBanner" class="notice" style="display:none"></div>
+    <section class="panel" style="margin-bottom:14px">
+        <h2>Summary <span id="retroHuntDetailHint" class="muted" style="font-size:12px;font-weight:400"></span></h2>
+        <div id="retroHuntStats" class="stats"><div class="stat"><div class="label">no hunt run yet</div></div></div>
+    </section>
+    <section class="panel" style="margin-bottom:14px">
+        <h2>Matches <span id="retroHuntMatchesNote" class="muted" style="font-size:12px;font-weight:400"></span></h2>
+        <div class="table-wrap"><table>
+            <thead><tr><th>IOC</th><th>Type</th><th>Value</th><th>Line</th><th>Event type</th><th>Timestamp</th><th>Sample</th></tr></thead>
+            <tbody id="retroHuntMatches"><tr><td colspan="7" class="muted">No hunt run yet</td></tr></tbody>
+        </table></div>
+    </section>
+    <section class="panel">
+        <h2>Hunt history <button class="btn btn-secondary" style="padding:4px 8px;font-size:12px;margin-left:8px" id="retroHuntRefresh">Refresh</button></h2>
+        <div class="table-wrap"><table>
+            <thead><tr><th>Hunt</th><th>Source</th><th>Started</th><th>IOCs</th><th>Scanned lines</th><th>Matched lines</th><th>Matches</th><th>Truncated</th><th>Stopped</th><th class="optional-col">Events file</th></tr></thead>
+            <tbody id="retroHuntHistory"><tr><td colspan="10" class="muted">No hunts — click Refresh</td></tr></tbody>
+        </table></div>
+        <div class="muted" style="font-size:12px;margin-top:6px">Click a row to load its summary (and matches for this session's hunts) into the panels above; the server caps the list at the 20 most recent hunts.</div>
     </section>
 </main>
 
@@ -2155,5 +2191,6 @@ async function initialize() {
 initialize(); setInterval(refreshAll, 10000);
 </script>
 <script src="incidents.js"></script>
+<script src="retro_hunt.js"></script>
 </body>
 </html>

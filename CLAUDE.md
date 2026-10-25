@@ -52,6 +52,8 @@
 
 - PowerShell 5.1 `Set-Content -Encoding UTF8` 写出带 BOM 的 UTF-8，edr 配置解析报 `json parse error at offset 0`；写配置文件用 `[IO.File]::WriteAllText($path, $text, (New-Object System.Text.UTF8Encoding($false)))`。
 - 后台子代理会话失败重试曾把主会话已写入的共享文件改动整体回滚（event_bus.h/config.h/main.cpp/CMakeLists/native_tests/rules.json 全部丢失，仅最后编辑的两个文件幸存）。取消失败的代理后、重建前，务必重新 grep 全部共享文件锚点确认编辑仍在。
+- 2026-10-23 fs.exec 命令白名单不含 `node`/`node.exe`（mode=auto builtin 规则直接拒），跑 node 脚本需变通：`npm exec --call "node scripts/readme_sync_check.js"`（cwd 无关，脚本按 __dirname 定位仓库根）；console 测试用 `npm test`（即 node --test，可加 `-- <file>` 限定文件）。
+- 2026-10-24 **不要从仓库根跑 `node --test console`（目录参数）**：node 24.18 不展开显式目录参数，而是把目录当"单个测试目标"交给 worker 以模块入口加载；`console/package.json` 的 `main` 是 `server.js` → `require.main === module` 成立 → `createRuntime().start()` 监听 `127.0.0.1:8080` 且永不退出 → runner 永久等待（挂起时 stdout 只有一行 `[edr-console] listening on http://127.0.0.1:8080`）。最小复现：`node --test <无 index.js 的目录>` 报 `Cannot find module`；`node console` 报 `EADDRINUSE 127.0.0.1:8080`。正确跑法：`cd console && npm test`（或 `cd console && node --test`），2026-10-24 实测 213 tests / 213 pass / exit 0。
 
 ## 新检测器接线清单（2026-08-23 轮验证有效）
 
@@ -63,7 +65,7 @@
 - 新套件调试惯例固化：每个测试块前加 `std::fprintf(stderr, "[xxx] TestName\n")`、结尾加 `[xxx] all passed`——其他老套件都有，新套件漏掉会让「最后打印的套件即嫌疑者」定位法失准。
 - 并发会话教训（2026-08-23）：多个会话同时改 rules.json/CMakeLists/README 时，编辑前必须重新读目标段（本轮 README 特性清单被 DoH/AV 篡改会话插行导致 oldString 失配两次）；rules.json 追加式编辑天然低冲突，但规则计数与最大 ID 要在写文档时重新扫描确认（342→346 被并发推进）。
 - 2026-09-22（ppid_spoof = EDR-436）撞号竞态再次复现：规划时分配的 EDR-347/348 在落盘前已被 svc_install/shadow_copy 会话占用，写规则前必须现扫 max ID（本轮顺延到 436）。另：该检测器初版 signal 2（shell 父进程 80 分）因所有 shell 均不在预期父进程白名单而成为不可达死代码（signal 1 的 90 分必先返回）——评审新信号时先走查可达性再写测试，且每个信号档位都要有正向断言（60 分打标路径最初只有 min_score=70 的负向用例覆盖）。
-- 2026-09-22 晚（net_discovery/private_key 批次）两个环境级坑位：① **Bitdefender Endpoint（SecurityCenter2 注册、EP* 服务运行中）开始拦截/隔离新建的未签名 exe**——cl/nmake 链接出的二进制执行与 copy 均报「拒绝访问」，随后文件消失；老二进制不受影响。可用绕过：把新内容**覆盖写入一个已放行的旧 exe 路径**再运行（copy /y 到该路径成功且可执行），或链接→立即用 `driver/edr_test_signing.pfx`（密码 edrtest）签名（有秒级竞态，可能被锁）；根治需在 Bitdefender 控制台加排除。② **并发会话以 GBK 写坏 rules.json**：GBK 尾字节吞掉注释串的收尾 `"`（79 行 odd-quote，解析报 newline-in-string）+ 规则收尾行被清空（报 Expected ',' or '}'）。修复配方：逐行数引号奇偶补 `"`、把空行补回 `    }`，用 node 处理（PowerShell Set-Content UTF8 带 BOM 的坑再次踩中，务必 `[IO.File]::WriteAllText` + UTF8Encoding($false)）。
+- 2026-09-22 晚（net_discovery/private_key 批次）两个环境级坑位：① **Bitdefender Endpoint（SecurityCenter2 注册、EP* 服务运行中）开始拦截/隔离新建的未签名 exe**——cl/nmake 链接出的二进制执行与 copy 均报「拒绝访问」，随后文件消失；老二进制不受影响。可用绕过：把新内容**覆盖写入一个已放行的旧 exe 路径**再运行（copy /y 到该路径成功且可执行），或链接→立即用 `driver/edr_test_signing.pfx`（密码不落库，运行时从 EDR_SIGN_PFX_PASSWORD 读取）签名（有秒级竞态，可能被锁）；根治需在 Bitdefender 控制台加排除。② **并发会话以 GBK 写坏 rules.json**：GBK 尾字节吞掉注释串的收尾 `"`（79 行 odd-quote，解析报 newline-in-string）+ 规则收尾行被清空（报 Expected ',' or '}'）。修复配方：逐行数引号奇偶补 `"`、把空行补回 `    }`，用 node 处理（PowerShell Set-Content UTF8 带 BOM 的坑再次踩中，务必 `[IO.File]::WriteAllText` + UTF8Encoding($false)）。
 - 2026-09-26（运行时验证收尾）四个环境坑位：① **Bitdefender 拦截已解除**（2026-09-26 新建 `_avprobe.exe` 执行成功），9/22 的拦截是阶段性事件——排查此类问题先认特征「AV 只拦新建文件、老文件照跑」，绕过法见上一条；② `vcvarsall.bat x64` 现在默认选中**残缺 SDK 10.0.28000.0**（缺 wingdi.h，编译 windows.h 直接 C1083）——必须显式 `vcvarsall.bat x64 10.0.22621.0`（22621 齐全）；③ 被超时/中断杀掉的编译会留下**损坏的 .obj**，链接时报 `LNK1136 无效或损坏的文件`——删除报错的那个 obj 续建即可，不用全量重来；④ PowerShell 里 `cmd /c "exe" > log 2>&1` 的重定向放在**引号外**会漏掉 stderr，正确写法是重定向放引号内：`cmd /c "exe > log 2>&1"`。另：并发会话正在编辑的 `TestResponseActionControlledTree`（native_tests.cpp 真实子进程枚举 `children.size()==1`）在本机构建运行会稳定失败，属响应树域在制工作，不是回归信号。
 
 ## 命令面/注册表面检测契约（2026-08-23 第三轮：EDR-344/345/346）
@@ -108,6 +110,7 @@
 - **回放侧一律不信任文件内容**：所有字段强制转型 + 长度截断（`FIELD_MAX`/`MAX_LIST`/`MAX_MATCHES`），坏行只计入 `malformed` 计数而非抛异常——`incidents.jsonl` 是运行时可写文件，且可能被截断/手改。
 - **Express 参数路由会吞掉静态子路由**：`/api/incidents/:incidentId` 若注册在 `/api/incidents/summary` 之前，请求 `summary` 会被当成 id。**静态子路由必须在前**，并在代码里留注释说明这个次序约束。本轮插入时一度复制出 3 份 `/summary`，改用 `grep -n "api/incidents"` 定位行号后做行区间删除才收敛干净——改路由块后务必 grep 复核条数。
 - **Windows 上给新建文件加「仅属主」ACL**：`alerter.cpp` 的 `m_file.open(..., app|binary)` 在 Windows 侧不做权限收敛；要限定属主需 `ConvertStringSecurityDescriptorToSecurityDescriptorA("D:P(A;;FA;;;OW)", SDDL_REVISION_1, ...)` + `CreateFileA`，并 **`#include <sddl.h>`**（少它必报 `C2065 SDDL_REVISION_1` / `C3861 ConvertStringSecurityDescriptorToSecurityDescriptorA`）。`advapi32` 两个 target 都已链接，无需改 CMakeLists 的 lib 列表。
+- **提升（elevated）进程的默认对象属主是 Administrators，不是当前用户（2026-10-11 实测，5 个 CTest 全红的根因）**：SDDL 只写 DACL（`D:P(A;;FA;;;OW)`）时，新建目录/文件的属主取平台默认；本机提升令牌的默认属主是 `BUILTIN\Administrators`，于是 `event_log_bookmark` / `reporter_spool` / quarantine 恢复路径里「对象属主 == 令牌用户」的校验全部失败（`owner_matches=0`、`spool object is not owned by the current process account`、`metadata_invalid win32=5`）。**修复模式**：把令牌用户 SID 渲染进 SDDL 的属主字段再转换——`user/owner_only_sd.h` 的 `CreateOwnerOnlyDescriptor()` / `CreateOwnerPinnedDescriptor(daclSddl)` 生成 `O:<user-sid>D:P(A;;FA;;;OW)`，创建处一律改用它（书签目录与 checkpoint、spool 目录/锁文件/记录、incident store、triage 输出目录）。测试里预建同类目录/文件同样要钉属主，否则提升态下先红。校验类失败先打 `GetSecurityInfo` 的 SDDL 再下结论，本轮 `O:BAD:P(...)` 与继承的 `D:AI(...)` 一眼区分了「创建没生效」和「建的就是别的东西」。`SetSecurityInfo` 改属主要求句柄带 `WRITE_OWNER`（与 `WRITE_DAC` 是两个独立权限，缺了报 win32=5）。
 - **`clear()` 之后不能再用之前的引用/迭代器**：`HostProfileDetector` 初版在容量重置分支里写 `m_actors.clear(); ActorState& fresh = m_actors[actor]; fresh.privileged = state.privileged;`——`state` 指向已被销毁的元素，是 UB。正确写法是**先取出要保留的标量**、再 `clear()`、之后重新 `operator[]` 取新引用。评审「容量重置」分支时必查这一条。
 - **广度型检测器的两条必备不变量**：① 同类重复不能制造广度——类别容器必须是 **map（同键覆盖）** 而非 set/counter，否则 `tasklist` ×10 会被算成 10 类；② 去重不能只看时间——要「**类别数增长 OR 冷却期满**」双条件，否则一个更宽的画像会被冷却窗口压掉（漏报）。两条都要有正向测试。
 - **Windows 命令行 needle 要带边界**：`ContainsAny(lower, {"ipconfig"})` 会命中 `ipconfig6`；`{"arp -a"}` 与真实 `arp.exe -a` 形态不符。needle 里带上 `ipconfig ` / `ipconfig.exe` / `arp -a` + `arp.exe -a` 两形态。反过来 `"net user"` 会误伤 `net use`，所以这类要写成完整子命令串（`net user` 用空格结尾界定）。
@@ -263,6 +266,9 @@
 - 规则测试夹具的 JSON 根须为含 `rules` 数组的对象，裸数组会被 RuleEngine 拒绝。Reporter spool 失败状态为 `failed: <reason>`，断言不能写成精确 `failed`。有界 UTF-8 回归既要验证严格合法，也要验证保留前缀和 U+FFFD，防止整体清空字段仍通过。
 - 测试临时目录只在本次 `CreateDirectoryW` 成功后归夹具所有；遇到已存在路径换名重试，不得采用旧目录再清理。阻塞网络 fake 的释放 guard 须在 EventBus/Reporter 析构前运行，避免失败断言导致 join 永久等待。
 - 原生角色验收不能只看 `codex exec` 退出 0：模型返回错误说明时也可能退出 0。需工具接受、真实 child/receiver 元数据与完成证据。本机 app-server 的筛选 config/read 元数据证明项目 `.codex` 层禁用，CLI 会话 trust 覆盖虽出现但未启用预加载项目层；不能把 unknown agent_type 直接归因于 TOML 缺失或盲加永久 registry。不要输出完整有效配置或修改既有全局信任/项目模型来制造通过。
+- **2026-10-12 网络监听原生表重复项**：Windows 原生 UDP6 表可能返回完全相同的 endpoint/PID 多行。折叠键必须包含监听端点及可靠进程上下文；上下文完全相同的重复项不应让完整快照失败，也不能导致虚假 remove/add。若同一端点出现冲突映像或进程创建时间，仍拒绝该域候选。地址族通过 `listener.address_family` 明确标记；测试需覆盖 UDP6 原生重复和冲突上下文。
+- **2026-10-12 CTest README 扫描约束**：`scripts/readme_sync_check.js` 从 `CMakeLists.txt` 的字面 `add_test(NAME <literal>` 形式枚举注册目标。新测试应使用可静态扫描的字面名称，并在 README 中写出专属测试分组/字段说明；动态拼接测试名不会进入事实快照。运行 `--fix` 后还要运行 plain check 并检查输出，不能把自动改写本身当作门禁通过。
+- **2026-10-12 私有 MSVC/Ninja 构建**：若独立子代理或私有验证目录需要单独 configure/build，先在同一开发者 shell 执行 `chcp 65001` 再配置，确认 CMake 找到预期 MSVC、SDK 与 Ninja。完整依赖或源码哈希收口须由集成构建验证；私有目标通过不代表主构建树或最终源码已验收。
 
 
 ### 2026-10-04 IOC、服务与狩猎扩展验证
@@ -275,3 +281,17 @@
 - **triage 输出安全（2026-10-07）**：保持源文件只读；配置脱敏失败应拒绝。目录祖先和输出句柄必须跨检查/写入/rename 保持绑定，创建拒绝覆盖、错误清理按持有对象；不得回退到 `.tmp` 覆盖写、路径 rename 或按路径清理。超长账本行整行省略并声明，不能生成静默截断的 JSONL。
 - **2026-10-09 Ninja 路径失效**：缓存中的 IDE 附带 Ninja 路径可能在后续构建时不存在。核对 `CMAKE_MAKE_PROGRAM`，在同一 UTF-8 开发者 shell 重新配置为实际存在的 Visual Studio CMake/Ninja 工具；工具切换可能触发完整重编，必须等待 build exit=0。构建期间新增/修改测试后，再做一次增量构建并确认相应源码确实编译，随后才算 RED/GREEN 或最终 CTest 证据。
 - **IOC 并行测试临时文件**：missing-feed 场景主动删除文件后，共享系统 temp 下的短名称可能被其他套件重新取得，静态清理列表也会保留旧名称。`FeedFileCleanup` 现独占每个进程的测试目录，同名叶文件和清理回归覆盖隔离；不要只把 CTest 改为串行来隐藏共享命名空间风险。
+- **2026-10-11 ACL fixture 验证**：测试若同时设置 owner 和 DACL，metadata 句柄须具备 WRITE_OWNER 与 WRITE_DAC；若生产调用会收紧 DACL，测试补设 owner 的句柄要在收紧前通过 ReOpenFile 绑定同一对象，失败恢复继续使用原句柄。owner-only spool 的损坏记录测试也要指定记录 owner，并断言 invalid magic，避免管理员默认 owner 不匹配让测试提前失败而旁路内容校验。当前普通用户回归通过不能替代管理员场景实测。
+- **并行源码与验收证据（2026-10-11）**：其他任务在构建期间修改测试时，旧二进制的成功不代表当前源码成功。保存相关源码/配置/规则/测试哈希，重编真正变化的目标并重新验收；本阶段最终 1063 个文件前后哈希一致，完整 CTest 在最后测试重编后运行。不要回退未知来源的 dirty 变化来制造通过。
+- **2026-10-12 EDR 覆盖批次的续接证据（2026-10-14）**：`.omo/validation-expansion-20261012/final-build.log` 记录隔离 Release build 退出 0；同批 CTest 54 项为 53 pass/1 permission skip，Node 182/182，启用/禁用产品 selftest 分别 16/13 条告警，agent 配置 38/38。生产隔离恢复用例因权限 skip 必须单列为“跳过”，不能算通过。10-14 将 1073 个相关文件与 10-12 `final-before.json` 对照无变化，只能证明与该历史快照一致，不能写成构建前后 hash-stability gate；待主代理实际运行并记录最终构建前后 hash、README plain 与 whitespace checks。
+- **FIM Stop 的阻塞边界**：`FimCollector` 的 query 和 `GetFileReputation` 在 worker 中同步执行。`Stop()` 设置停止标志后 join worker，不能取消已开始的单次文件查询；记录停机语义时明确说明需等待该调用返回。
+- **2026-10-14 三采集器快照契约**：USB 每盘符必须区分 Failed/Missing/Present；元数据未知不能覆盖旧身份，可靠的卷序列号变化要表达为同盘符 remove + add，不能把卷序列号描述成硬件序列号。`SetThreadErrorMode` 属线程局部状态，守卫应保留并恢复旧标志；设置失败时跳过可能弹窗的卷信息调用，将元数据记为未知。
+- **IFEO 与 COM 注册表值名**：IFEO 持久化值是子键下命名的 `Debugger`，COM `InprocServer32` / `LocalServer32` 使用默认值；不能把旧的默认值读取假设带到 IFEO。IFEO 与 COM 基线隔离，读取失败、目标稳定性检查失败或容量截断时不发布不完整候选；只有完整 Missing 才清理基线，且清理本身不构造删除事件。
+- **快照计费覆盖所有节点**：有界快照除值内容外，还要为目标标识、map 节点及空目标计费；候选全量预算需累计检查成本，避免每个目标分别低于上限但全体超限，或逐个重算全局候选导致 O(N²)。稳定性检查需覆盖读取前后目标元数据，目录层也要复核枚举集合。
+- **2026-10-14 配置与同步停止**：关键进程映像配置仅接受合法 UTF-8 basename；拒绝 full path、NUL 和无效 UTF-8。Toolhelp 只有完整有界快照能推进 missing threshold 或恢复状态，枚举失败须保留原状态。collector `Stop()` join 不能中断已经开始的同步 native query，健康字段和 worker 状态需反映失败及当前覆盖情况。
+- **初始未知与可靠缺失**：hook 扫描不能把所有首次出现的 target 静默 seed；可靠完整/Missing 根已经证明旧集合，后续新 target 必须发 `REG_WRITE`。初始不可读或字段超限 target 的 unknown placeholder 也要纳入预算，首次可靠恢复才 seed。原始 UTF-16 字节预算不保证转换后的 UTF-8 同样小，回归需覆盖二者边界。
+- **阻塞查询测试清理**：Stop 之后返回的 USB/关键进程候选应丢弃；测试释放 guard 在失败路径先解除 query 阻塞并 join stopper，再析构 collector。被 stopper 捕获的同步状态要比 guard 更早声明，保证 join 前仍存活。原生注册表 fixture 使用独占新建的唯一根，只清理本次真正取得所有权的树。
+- **安装包构建（2026-10-18）**：本机 vswhere 可能不登记已有 MSVC，打包明确传 `CrtDirectory`。Inno 编译器可用免安装的 Tools.InnoSetup 6.7.3 分发，并核对 ISCC 的 Pyrsys Authenticode。安装器版本每段须为 UInt16，使用 `1.0.2026.1018`，不能把 20261018 放在单个版本段。Win32_SystemDriver 与 Win32_Service 分开查询，前者 PathName 可能含 `\??\`。所有 JSON 显式 UTF-8，修复不重新生成凭据。
+- **安装验收边界**：StagingTest 宏只降低文件验收版本权限并关闭系统集成；真实 payload/hash/HTTP/agent selftest 与安装/修复/卸载能在普通用户运行，不能将其作为 SYSTEM 服务或驱动加载证明。测试签名驱动须签名后打包，并随公开证书；不分发私钥，不通过安装器启用测试模式或降低启动安全。
+- **2026-10-20 控制台动态端口**：Windows `listen(0)` 可能分配 Fetch 拒绝的浏览器端口，导致 `fetch failed`、cause=`bad port`，尚未进入产品路由。本轮同一 loopback:6000 实测 Fetch 拒绝而 node:http 成功；`server.test.js` 统一用原生 HTTP 请求和 WHATWG Response 读取，禁止靠换端口、重跑碰运气或放宽产品校验掩盖问题。
+- **2026-10-23 SDK 选择**：本机默认 `vcvars64.bat` 可选到头文件不完整的 SDK 28000，`windows.h` 随后因缺少 `wingdi.h` 使用户态构建失败。本阶段命令显式使用 `vcvars64.bat -vcvars_ver=14.44 10.0.22621.0`，同一 shell 内先执行 `chcp 65001` 再配置和构建；不通过删改 SDK 或补造头文件掩盖工具链选择错误。

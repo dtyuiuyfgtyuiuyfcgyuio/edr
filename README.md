@@ -2,13 +2,31 @@
 
 面向 Windows 平台的端点检测与响应（EDR）原型：多源遥测采集 → 有界事件总线 → 行为增强 → JSON 规则引擎（MITRE ATT&CK 映射）→ 告警 / 上报 / 认证响应，配套本地 Web 控制台。
 
-**507 条规则**（`EDR-001` ~ `EDR-514`，覆盖 248 项 ATT&CK 技术、13 个战术）· **36 个采集器** · **164 个检测器** · **10 个解析器** · **202 个测试套件**。逐条评分与规则索引见 [`CODE_WIKI.md`](CODE_WIKI.md)。
+**537 条规则**（`EDR-001` ~ `EDR-544`，覆盖 249 项 ATT&CK 技术、13 个战术）· **36 个采集器** · **168 个检测器** · **10 个解析器** · **252 个测试套件源文件**。逐条评分与规则索引见 [`CODE_WIKI.md`](CODE_WIKI.md)。
 
 > **免责声明**：安全研究 / 原型验证用途。进程终止、文件隔离、主机隔离具有破坏性，请在**隔离测试环境**中使用；所有破坏性操作默认 dry-run。
 
 ---
 
 ## 功能特性
+
+### 原始磁盘读取与关联状态完整性（2026-10-25）
+
+`enable_sysmon=true` 时订阅并解析 Sysmon 9 RawAccessRead（原生 Version 2），复用 `AUDIT_LOG`、`operation_type=SYSMON_RAW_ACCESS_READ` 和 `target_path` 保留读取进程与目标设备，EDR-544（T1006）仅记低级别日志。设备观测不表示读取了某个具体文件，也不独立证明凭据提取；备份、磁盘和取证工具也可能产生此记录。来源 Provider/Channel、版本、原生字段名、非零 PID 与可选 GUID 使用严格契约；提供方 PID 不作行为 PID，设备不写入 `file_path`，不补造进程父子关系。
+
+所有已支持 Sysmon 家族现在统一拒绝值冲突的重复字段，完全相同的重复值保持可读。常驻事件 1–6 使用等价范围条件控制 XPath 开销，16 种可选开关组合均有 WinEvt 查询与订阅测试。AttackChainDetector 与 SilverFoxDetector 的退出事件退休逻辑增加实例及时间边界，避免迟到退出记录清除较新证据。
+
+新增 `edr_sysmon_parser_contract_tests`、`edr_sysmon_raw_access_tests` 与 `edr_sysmon_raw_access_product_tests`（后者需 Python），覆盖 native XML、正反例、规则、总线/JSONL 和产品开关/脱敏。运行 `ctest --test-dir <build> -C Release --output-on-failure -R "edr_sysmon_|edr_behavior_contract_tests"`；现场采集仍依赖已安装且记录 RawAccessRead 的 Sysmon。详细实施、子代理分工与现场边界见[本轮交付记录](docs/EDR_RAW_READ_INTEGRITY_2026-10-25.md)。
+
+### NTLM 凭据验证关联与磁盘 IOC 扫描（2026-10-24）
+
+Security 4776 使用原生 Security-Auditing provider、Security channel 与 Version 0 契约。`user/ntlm_validation_detector.cpp` 按日志所属计算机与来源工作站分别聚合：60 秒内至少 12 次失败、5 个账户产生 EDR-542；达标后 120 秒内其中一个账户凭据验证成功产生 EDR-543（T1110.003，均 medium/alert）。配置 `ntlm_validation: {"enable": false}` 默认关闭，启用时还需 `enable_security_log: true` 及相应凭据验证审计策略。失败告警每来源冷却 300 秒，成功每账户每轮一次；最多 1024 来源、8192 失败观察及独立 8192 条记录去重缓存，容量淘汰在健康心跳中显示 `coverage_limited` 与累计计数。原始记录逐条交付；不把来源工作站当作 IP，也不从提供方 PID 推断行为进程。验证成功不等于已经建立登录会话。
+
+`edr.exe --ioc-scan <目录> [--ioc-scan <目录> ...] --ioc-feed <feed.json> [--ioc-report <report.jsonl>]` 执行一次只读文件 SHA-256 扫描，不启动采集器或响应。复用 Windows BCrypt 与已有情报 JSON 结构，仅匹配 sha256 类型；`--ioc-max-files` 默认 20000、`--ioc-max-dirs` 默认 10000（范围均 1..1000000），`--ioc-max-mb` 默认 64（1..4096），深度固定 8。相对根目录按当前工作目录解析，默认跳过重解析点，UNC、设备路径及 I/O 错误显式计数。标准输出包含匹配数、错误数和文件/目录上限标记；达到上限的部分扫描仍返回 0，参数、情报或报告输出失败返回非零。JSONL 报告在扫描后写出；不会自动隔离或删除命中文件。
+
+新增正式测试覆盖原生 XML、订阅、总线、关联、生产规则、JSONL、产品开关以及真实 IOC CLI。隔离构建和验证范围见[本次集成记录](docs/EDR_PENDING_INTEGRATION_2026-10-24.md)。
+
+本轮隔离 Release 验收为 CTest 89 通过、1 权限跳过、0 失败（共 90 项），控制台 252/252、MCP 29/29。专项命令：`ctest --test-dir build -C Release -R "ntlm_validation|ioc_sweep|response_triage" --output-on-failure`；负载测试默认运行真实 60 秒，可单独调用 `edr_ntlm_validation_load_tests.exe rules/rules.json --evidence-dir <已有目录>`，CTest 使用独立的 2 秒 `--quick`。`sandbox-w11` 现场验收因当前令牌权限不足而未验证，独立离线测试不等同 VM 现场结果。
 
 遥测：ETW（进程 / DNS / 网络 / 镜像加载）、Sysmon、iMonitorSDK、内核驱动回调、WMI、PowerShell 日志、任务计划、安全日志、注册表监控、USB、钩子（剪贴板 / 句柄 / 注入）等 36 个采集器。
 引擎：自定义 JSON 规则子集（非 Sigma），`eq` / `contains` / `regex` / `not_regex` + `all` / `any`。情报：内置 SilverFox IOC + 自建情报源 `threat_intel`，支持 IPv4/IPv6 单地址与 CIDR 网段匹配、可选的 IOC 文件热更新与失败回退。
@@ -24,7 +42,23 @@
 | 发现 / 收集 | 主机画像 T1007 / T1012 / T1016 / T1018 / T1069 / T1082 / T1087、网络发现爆发 T1018 / T1049、本地收集 T1005、剪贴板 T1115、邮箱转发规则 T1114.003、邮箱委派权限 T1098.002、ARP 缓存投毒 T1557.002、口令策略侦察 T1201、事件日志枚举 T1654 |
 | C2 / 影响 | C2 Beacon、DNS Beacon、DoH、外发 T1041、BITS T1105、勒索突发、卷影删除 T1490、磁盘擦除、挖矿、账户访问移除 T1531 |
 
-平台能力：金丝雀蜜罐（T1083 / T1005）、健康心跳（含 EventBus 分发延迟观测 `dispatch` 组件：消费线程逐事件类型 QPC 计时统计 + 慢分发限频告警，见 [`CODE_WIKI.md`](CODE_WIKI.md) 附录 S）、ATT&CK 覆盖率报告（`GET /api/rules/coverage`）、安全响应通道、规则热重载（`rule_reload`，运行期按指纹原子切换规则集且解析失败不中断检测）、Web 控制台（triage / 狩猎 / 进程树 / 攻击链回放 / SOAR playbook 手动触发 / incident 只读页：统计卡、列表、详情、攻击链、分页与过滤，无处置按钮）、审计哈希链（`GET /api/audit/chain/verify`；JSONL 特殊字段如 `__proto__` 也参与哈希）、证据只读浏览、Ghidra 只读 MCP。incident 四个只读路由会对链损坏、断尾或不可读日志返回 503；缺文件返回空并标记 `missing`，旧格式标记 `legacy` / `mixed`。哈希链没有外部可信锚点，拥有文件写权限者可整体重算或截短链。控制台全部 JSONL 持久化（alerts / events / triage / playbooks / 审计 / incidents）在读写两侧统一做 dataDir 包含校验（`console/path_guard.js`，回归测试 `console/path_guard.test.js`），路径逃逸一律拒绝；`/api/playbooks/:id/run` 等敏感路由维持 admin API key 鉴权。`edr.exe --triage [--out <dir>]` 一次性导出只读 triage 诊断包（完整配置原文 / 规则摘要 / 告警 / incident / 响应审计尾部 + manifest，**包内含完整配置，注意分发范围**），布局与语义见下文「导出 triage 诊断包」。
+平台能力：金丝雀蜜罐（T1083 / T1005）、健康心跳（含 EventBus 分发延迟观测 `dispatch` 组件：消费线程逐事件类型 QPC 计时统计 + 慢分发限频告警，见 [`CODE_WIKI.md`](CODE_WIKI.md) 附录 S）、ATT&CK 覆盖率报告（`GET /api/rules/coverage`）与 Navigator 图层导出（`GET /api/rules/coverage/navigator`，按技术输出覆盖规则数梯度）、安全响应通道、规则热重载（`rule_reload`，运行期按指纹原子切换规则集且解析失败不中断检测）、Web 控制台（triage / 狩猎 / 回溯 IOC 狩猎（含 Retro Hunt 操作页与重启后可查的持久化狩猎历史）/ 进程树 / 攻击链回放 / SOAR playbook 手动触发 / incident 只读页：统计卡、列表、详情、攻击链、分页与过滤，无处置按钮）、审计哈希链（`GET /api/audit/chain/verify`；JSONL 特殊字段如 `__proto__` 也参与哈希）、证据只读浏览、Ghidra 只读 MCP。incident 四个只读路由会对链损坏、断尾或不可读日志返回 503；缺文件返回空并标记 `missing`，旧格式标记 `legacy` / `mixed`。哈希链没有外部可信锚点，拥有文件写权限者可整体重算或截短链。控制台全部 JSONL 持久化（alerts / events / triage / playbooks / 审计 / incidents / retro_hunts）在读写两侧统一做 dataDir 包含校验（`console/path_guard.js`，回归测试 `console/path_guard.test.js`），路径逃逸一律拒绝；`/api/playbooks/:id/run` 等敏感路由维持 admin API key 鉴权。`edr.exe --triage [--out <dir>]` 一次性导出只读 triage 诊断包（脱敏配置 / 规则摘要 / 告警 / incident / 响应审计尾部 + manifest，**账本尾部仍可能包含敏感证据，注意分发范围**），布局与语义见下文「导出 triage 诊断包」。
+
+### 回溯 IOC 狩猎（2026-10-24）
+
+native 侧威胁情报检测（`user/threat_intel_detector.cpp`）只匹配未来事件；控制台回溯狩猎补上历史扫描。`POST /api/hunt/retro`（admin，body `{ iocs: [...], max_bytes? }`）以 IOC 集（`sha256` / `domain` / `ipv4` / `ipv6` / `cidr4` / `cidr6`，最多 500 条，规范化后查重：sha256 与域名转小写、IPv6 转规范压缩形、CIDR 主机位归零）流式扫描历史 `events.jsonl`，`max_bytes` 默认 32MiB、可调 10–512MiB，按完整行边界截断（字节上限处的残行不计入）。逐行匹配 `dst_ip` / `src_ip` / `ip` / `domain` / `query` / `host` / `sha256` 键（大小写不敏感，有界 JSON 游走：深度 6、每事件最多 512 键），域名命中精确匹配或子域后缀，CIDR 按二进制包含判定；返回逐行匹配（`ioc_id` / 行号 / 事件类型 / 时间戳 / 样本值截断 128 字符）。扫描走 `fs.createReadStream` + readline 不阻塞事件循环，受字节预算、墙钟超时（默认 10s）、500 条匹配上限、单行 2MiB（超限计 malformed 不解析）约束；文件缺失返回 `stopped_reason: 'missing_file'` 零结果，提前截断标 `truncated: true` 并给 `byte_cap` / `timeout` / `match_cap` 原因。并发上限 2，满载返回 `503 code=retro_hunt_busy` 与 `Retry-After: 1`；最近 20 次狩猎保留在内存环形历史，且每次狩猎追加一行摘要（不含 matches，含 `match_count`）到 `dataDir/retro_hunts.jsonl`，追加失败不影响响应。`GET /api/hunt/retro`（read）合并内存环形与持久化账本尾部（`console/retro_hunt_history.js` 只读最后 512KiB、仅解析以换行结尾的完整行、残行/坏行/缺 `hunt_id` 跳过、按 `hunt_id` 去重保最后一条，缺文件不算错误），内存优先，结果仍按新到旧排列、上限 20，每条带 `source: 'memory'|'history'`；`GET /api/hunt/retro/:huntId`（read）先查内存（完整结果含 matches，`source: 'memory'`），未命中回退持久化摘要（仅摘要无 matches，`source: 'history'`），未知 ID 404——狩猎历史因此可在控制台重启后保留。控制台 UI 提供 Retro Hunt 页签（`public/retro_hunt.js`）：IOC 文本框（`[prefix:]value` 语法，裸值默认 `domain:`）、32/128/512MiB 扫描上限、截断/停止原因横幅、匹配表最多渲染 200 行。所有响应只含 `events.jsonl` 基名，不回显服务器绝对路径。实现在 `console/retro_hunt.js` 与 `console/retro_hunt_history.js`（纯模块），回归在 `console/retro_hunt.test.js`、`console/retro_hunt_route.test.js`（含重启场景）与 `console/retro_hunt_history.test.js`。
+
+### 采集覆盖与历史查询容量（2026-10-14）
+
+本地账户采集分别跟踪本地用户和每个配置组；账户域之间独立分页、提交完整快照和保留旧基线。SMB 共享要求所有分页完整后才提交，完整空快照继续参与监控；失败快照不清空基线。监听采集分别跟踪 TCP/UDP 与 IPv4/IPv6 四张表，使用 `listener.address_family` 标注地址族，并以保存的进程上下文生成删除事件。Windows 防火墙规则采集对注册表快照设置枚举与字节上限，并校验读取前后的值数量和 FILETIME 版本；完整的 Missing 结果代表空集合，原始注册表值变化也会产生 modified。FIM 固定监控配置路径；`GetFileReputation` 在同一文件句柄上核验身份并计算 SHA-256，采集器据此比较大小和摘要。权限、读取、身份及超限失败保留基线，只有明确的文件/路径不存在才表示 Missing。FIM 的当前失败和超限文件会在采集器健康字段中标为未覆盖。新增 USB、关键进程与 hook 扫描可靠性：USB 按盘符区分 Failed/Missing/Present，元数据未知时保留既有身份，并以可靠的 8 位十六进制卷序列号变化表示同盘符替换；关键进程只在完整且有界的 Toolhelp 快照上推进缺席阈值；hook 扫描分别提交 IFEO 与 HKCU COM 完整基线。三者健康快照加入现有心跳，支持运行状态/失败覆盖观察；具备健康快照接口的采集器共 28 个，运行时按实际启动的组件报告。Stop 会等待已开始的同步源查询返回。
+
+上述采集器沿用已有开关和轮询设置；USB 为 `enable_usb_monitor`、`usb_poll_ms`，关键进程为 `enable_critical_process_monitor`、`critical_process_poll_ms`、`critical_process_missing_threshold`、`critical_process_images`，hook 扫描为 `hook_scan.enable`、`hook_scan.poll_seconds`、`hook_scan.max_entries`。配置默认关闭，不新增配置键或检测规则。五条全历史只读查询（审计链验证及四条 incident 查询）在每个控制台运行实例内共享两个并发名额；鉴权和参数校验先执行，满载时立即返回 `503`、`code=ledger_query_busy` 和 `Retry-After: 1`，请求不会排队或共享缓存结果。
+
+采集回归以 `edr_local_account_collector_tests`、`edr_local_account_native_read_tests`、`edr_share_collector_tests`、`edr_share_native_read_tests`、`edr_listener_collector_tests`、`edr_firewall_collector_tests`、`edr_fim_collector_tests`、`edr_usb_collector_tests`、`edr_critical_process_collector_tests` 和 `edr_hook_scan_collector_tests` 注册为 CTest；控制台准入回归位于 `console/query_gate.test.js` 与 `console/ledger_query_gate.test.js`。事件字段和健康边界见 [`CODE_WIKI.md`](CODE_WIKI.md) §5.1.1 与 §6.2；本轮正式验收见[采集器续接记录](docs/EDR_CONTINUATION_2026-10-14.md)。
+
+2026-10-14 续接采集器可靠性工作记录与门禁结果见[续接交付记录](docs/EDR_CONTINUATION_2026-10-14.md)；该记录将主构建、完整 CTest、产品 selftest 与最终哈希核验保留为待填门禁，尚未报告通过。
+
+2026-10-14 最终复核：隔离 Release 构建退出码 0；54 个 CTest 中 53 通过、1 个生产隔离恢复测试因权限不足跳过；控制台 182/182；启用配置 selftest 输出 16 条告警并包含 EDR-517/519，禁用配置输出 13 条告警；代理定义 38/38 且无配置问题，配置校验回归 9/9。续接时源码与 10-12 快照一致；收口仅清理两个测试文件的末尾换行并重编验收，最终 1073 个相关源码、配置、规则、测试和 agent 文件在构建及验收前后哈希一致。完整证据及权限/平台边界见[本阶段交付记录](docs/EDR_VALUE_EXPANSION_2026-10-12.md)。
 
 新增行为检测（默认关闭，遵循统一 `*_score` → 规则匹配管道，见 `user/` 同前缀实现文件）：邮箱转发规则 `mailbox_rule`（T1114.003，`mailbox_rule_detector.cpp`，EDR-484/485）、LLMNR/NBT-NS/mDNS 投毒 `llmnr_poison`（T1557.001，`llmnr_poison_detector.cpp`，EDR-486/487，依赖 `enable_listener_monitor=true`）、网络提供程序 DLL 持久化 `netprovider_persist`（T1556.008，`netprovider_persist_detector.cpp`，EDR-488，REG_WRITE 双形状）、密码管理器库窃取 `password_vault`（T1555.005，`password_vault_detector.cpp`，EDR-489/490）、ARP 缓存投毒 `arp_poison`（T1557.002，`arp_poison_detector.cpp`，EDR-493/494，ettercap / bettercap / arpspoof 与 `arp -f` 静态表加载）、云实例元数据凭据窃取 `cloud_metadata`（T1552.005，`cloud_metadata_detector.cpp`，EDR-496/497，169.254.169.254 / 云元数据主机 / 令牌拉取形状）、邮箱委派权限滥用 `mailbox_delegate`（T1098.002，`mailbox_delegate_detector.cpp`，EDR-491/492；`-accessrights` / `-extendedrights` / `-grantsendonbehalfto` 取值只在该授予 cmdlet 自己的语句区间内解析——多语句中后随 `Remove-*` 携带的 FullAccess 不为早前 `Add-*` 背书，PowerShell 反引号续行按软空白处理）、GPP 组策略首选项凭据窃取 `gpp_password`（T1552.006，`gpp_password_detector.cpp`，EDR-500/501，Get-GPPPassword / gpp-decrypt / SYSVOL Groups.xml）、Control Panel 代理执行 `control_panel_proxy`（T1218.002，`control_panel_proxy_detector.cpp`，EDR-502/503，`control.exe` 驱动 `.inf` / 用户可写路径 `.cpl` 与 `Control_RunDLL` 形状）、隐藏本地账户 `hidden_user_account`（T1564.002，`hidden_user_account_detector.cpp`，EDR-504/505，Winlogon `SpecialAccounts\UserList` 写 0，REG_WRITE 双形状 + 命令面）、口令策略侦察 `password_policy_discovery`（T1201，`password_policy_discovery_detector.cpp`，EDR-506/507，AD 策略 cmdlet / `net accounts` / `secedit /export`；带 setter 参数的 `net accounts` 属改策略，归 `account_op`）、MSI 安装包滥用 `msi_package_install`（T1546.016，`msi_package_install_detector.cpp`，EDR-508/509，msiexec 安装动词 + 远程 URL/UNC 或用户可写路径的包）、事件日志枚举 `log_enumeration`（T1654，`log_enumeration_detector.cpp`，EDR-510/511，`wevtutil el` / `Get-WinEvent -ListLog` / 指名安全通道；`clear-log` / `cl` / `sl` / `qe` 刻意不匹配）。账户访问移除 `T1531` 由既有 `account_op` 检测器覆盖，55–74 分带新增 EDR-495（`net user /delete`、`/active:no`）；聚合分低于 55 的事件（如 50 分 `net user /active:yes` 账户启用）不写任何 `account_op_*` 字段。告警外发：`webhook` 段开启后，**所有落盘告警（含自动响应 follow-up 告警）**经告警落盘钩子（`alerter.cpp` 的 `SetSink` 监听器，参数与 `alerts.jsonl` 落盘行同文）转发到 `webhook_notifier.cpp`，以 JSON 信封 POST 到运维配置的 URL，每条恰好一次、不双份——有界队列满时丢最旧、失败**不重试**（只计数并限频记日志）、析构时有界冲刷；sink 跑在事件消费线程上，其异常被 Alerter 收口（首次失败记一条 stderr、此后静默但持续计数），不影响告警落盘；告警内容含主机名与完整告警 JSON，属敏感遥测外发，启用前请确认接收端与传输路径可信。
 
@@ -36,10 +70,10 @@
 
 ```
 采集层(36 采集器) → EventBus(容量 8192, 溢出丢最旧并计数) → 增强(AMSI / SilverFox / 行为评分)
-   → RuleEngine(507 条规则) → 输出(本地 JSONL / 事件日志 / HTTP 上报) → 响应(命名管道, 默认 dry-run)
+   → RuleEngine(537 条规则) → 输出(本地 JSONL / 事件日志 / HTTP 上报) → 响应(命名管道, 默认 dry-run)
 ```
 
-项目级子代理位于 `.cursor/agents/` 与 `.codex/agents/`：Cursor 34 个 / Codex 34 个，职责、触发条件、输入输出和交接约定见 [`AGENTS.md`](AGENTS.md)。七个新增角色与三份补齐镜像已落盘，Codex TOML 显式使用 gpt-6-luna 和 high/xhigh。角色文件存在不代表当前会话已重新加载；本轮实际协作使用显式模型派发。
+项目级子代理位于 `.cursor/agents/` 与 `.codex/agents/`：Cursor 38 个 / Codex 38 个，职责、触发条件、输入输出和交接约定见 [`AGENTS.md`](AGENTS.md)。本轮新增 `edr-behavior-baseline-specialist`、`edr-baseline-persistence-integrity-reviewer`、`edr-rule-lint-gate-specialist`、`edr-console-query-streaming-specialist` 四个角色（双端镜像已落盘，Codex TOML 显式使用 gpt-6-luna 和 high/xhigh）。角色文件存在不代表当前会话已重新加载；本轮实际协作使用显式模型派发。
 
 配置门禁依赖 Python 3.12+ 标准库 tomllib：`py -3.12 scripts/agent_config_check.py --json` 检查双端集合、职责正文、模型及角色思考强度；`node scripts/readme_sync_check.js` 同样调用该校验，缺失/空目录、非法类型或不可用运行时不能静默通过。
 
@@ -47,17 +81,17 @@
 
 ```
 common/    用户态 / 内核态共享头文件（edr_event.h 线格式、edr_ioctl.h）
-.cursor/agents/  项目级子代理（34 个；职责、触发与交接见 AGENTS.md）
+.cursor/agents/  项目级子代理（38 个；职责、触发与交接见 AGENTS.md）
 user/      代理源码：main.cpp、config、event_bus、rule_engine、
            collector_*.cpp、*_detector.cpp、alerter / reporter / response_server / auto_responder
 driver/    内核驱动 edrdrv.sys（proc_notify / reg_notify / event_queue / build_driver.bat）
-rules/     rules.json（507 条）+ silverfox_ioc*.json + threat_intel.json
+rules/     rules.json（537 条，EDR-001~EDR-544）+ silverfox_ioc*.json + threat_intel.json
 config/    edr.config.json 默认配置
-console/   server.js / playbooks.js / incidents.js / response_client.js / public / tray
+console/   server.js / playbooks.js / incidents.js / response_client.js / retro_hunt.js / retro_hunt_history.js / public / tray
            mcp/ 控制台只读调查 MCP（见 console/mcp/README.md）
 tests/     native_tests.cpp + *_tests.cpp
 scripts/   验证 / 部署 / 签名脚本      tools/  Ghidra + ghidra-mcp
-docs/      有证据的 EDR 功能缺口清单与实施计划
+docs/      有证据的 EDR 功能缺口清单与实施计划（含 EDR_AUTH_NETWORK_2026-10-23.md）
 ```
 
 完整目录树见 [`CODE_WIKI.md`](CODE_WIKI.md) §3。
@@ -104,7 +138,11 @@ build\edr.exe --install-service && sc start edr                                 
 | `--config <path>` / `--rules <path>` | 配置 / 规则文件路径 |
 | `--redact=on\|off` | 敏感遥测脱敏（默认 on） |
 | `--baseline` / `--sysinfo` | 生成注册表基线 / 打印环境信息 |
-| `--triage --out <dir>` | 导出只读 triage 诊断包后退出（**包内含完整配置原文，注意分发范围**；详见下文） |
+| `--triage --out <dir>` | 导出只读 triage 诊断包后退出（**配置已脱敏，账本尾部仍需控制分发范围**；详见下文） |
+| `--ioc-scan <path>`（可重复） | 一次性 IOC 文件清查后退出，需配合 `--ioc-feed`；详见下文 |
+| `--ioc-feed <feed.json>` | IOC 清查使用的威胁情报 feed（`threat_intel` 形状，只取 sha256 子集） |
+| `--ioc-report <out.jsonl>` | 可选，逐匹配一行 JSON 写入报告文件 |
+| `--ioc-max-files N` / `--ioc-max-mb N` | 清查文件数上限（默认 20000）/ 单文件大小上限 MB（默认 64） |
 | `--help` / `-h` | 打印用法 |
 
 ### 导出 triage 诊断包（--triage）
@@ -115,12 +153,20 @@ build\edr.exe --triage --out D:\triage\host-a
 
 只读导出，不写 / 不锁 / 不轮转任何运行时状态（建议代理停止后执行）。固定名文件集：
 
-- `config.json`：**完整代理配置原文逐字拷贝——包内含完整配置，注意分发范围**。
+- `config.json`：代理配置副本；字符串值与敏感键按既有导出策略脱敏，manifest 标记 `config_redacted=true`。
 - `rules_summary.json`：规则条数 + 完整规则文件的 SHA-256（规则原文不拷入包）。
 - `alerts.tail.jsonl` / `incidents.tail.jsonl` / `response_audit.tail.jsonl`：三本账各取尾部 N 行（默认 1000）。
 - `manifest.json`：每文件 sha256 / bytes / lines / missing，**最后写出**——没有 manifest.json 的目录是中断的导出，不得信任或分发。
 
 缺文件标记 `missing` 并继续导出；`--out` 目录必须为空（与账本同目录放行，同名包文件拒绝覆盖）；tailLines 合法域 100..100000（当前 CLI 使用默认值 1000，无独立开关）。`--triage` 与 `--selftest` / `--baseline` / `--sysinfo` / 服务动作互斥，一次只允许一个动作。
+
+### IOC 文件清查（--ioc-scan）
+
+```bat
+build\edr.exe --ioc-scan D:\data --ioc-scan E:\downloads --ioc-feed feed.json --ioc-report matches.jsonl
+```
+
+一次性只读扫描：迭代遍历每个根目录（不递归调用、受文件数 / 深度 / 单文件大小上限约束），对流过哈希的文件计算 SHA-256 并与 feed 中 `type:"sha256"` 指标比对，命中则输出文件路径、大小与命中的指标 ID 列表。重解析点（含目录）与 UNC 根默认拒绝，设备路径一律拒绝；权限 / I/O 失败计入错误并采样前 10 个路径。stdout 输出一行 JSON 汇总（`files_seen` / `files_hashed` / `matches` 等计数）；`--ioc-report` 指定时逐匹配一行 JSON 写入（文件会被截断重写）。退出码 0 表示扫描完成（与是否命中无关），2 表示参数或 feed / 报告路径无效。清查不读取配置、不进告警链、不执行任何响应动作；在目标主机上由响应方人工发起，报告含文件路径属敏感信息，注意分发范围。
 
 ### 启动 Web 控制台
 
@@ -155,18 +201,26 @@ set EDR_RESPONSE_COMMAND_KEY_FILE=..\response_key.txt
 ```
 
 > 仅监听本地命名管道（默认 `\\.\pipe\edr-response-v1`），仅允许 SYSTEM / Administrators，HMAC-SHA256 认证 + 命令密钥 + 重放保护。终止 / 挂起 / 恢复校验 `pid + createTime100ns` 并拒绝系统关键进程；删除文件校验 `path` + `sha256` 精确匹配，并校验 agent 自身及目标文件身份、实际 Windows / Program Files / ProgramData / Public 目录（含非 C 盘安装）；系统目录查询失败则拒绝删除。目标在审计 attempt 后被替换或新建会返回 `identity_changed` 且记录 outcome；隔离校验管理 IP 精确匹配。自动终止的快照写入在目标策略/身份核验和持久化 attempt 之后执行，失败会记录 `snapshot_failed` 并停止终止；自动删除缺少告警 SHA-256 时返回 `hash_unavailable`，不调用删除执行器。所有真实动作仍受现有显式开关控制，默认 dry-run；`outcome_unknown` 禁止盲重试。文件身份复核与最终删除之间仍有短暂并发路径竞态。
+> 控制台自身 dry-run 时，转发前核对 native 自报的 `delete_file` / `suspend` / `resume` 能力：为 `real`（配置漂移）则拒绝转发并记录 `local_only`，能力未知则返回 `native_not_ready`，确认为 `dry_run` 才转发并记录 native 结果。
+> 只读远程排查动作 `triage_processes` / `triage_connections` / `triage_file`（实现 `user/response_triage.cpp`，协议解析 `user/response_server.cpp`）：仅读取进程快照（Toolhelp32 + `PROCESS_QUERY_LIMITED_INFORMATION`，扫描上限 4096、结果上限 200）、TCP/UDP 连接表（`GetExtendedTcpTable`/`GetExtendedUdpTable`，结果上限 512）与文件只读事实（`FILE_READ_DATA|FILE_READ_ATTRIBUTES` 打开，拒绝目录 / 重解析点 / 设备与 UNC 路径，>64 MiB 返回 `file_too_large`，绝不跟随符号链接；可选 `sha256` 为期望值并返回 `hash_matched`）。三类动作在 dry-run 与 real 模式下都真实执行（只读，无破坏性），不写入除响应审计账本外的任何端点状态；attempt/outcome 审计记录沿用哈希链且不干扰破坏性动作的 pending 状态，账本写入失败不阻断只读查询（响应 `audit_written:false`）。响应体有界（15 KiB 预算，超出部分置 `truncated`）。控制台提供 `GET /api/response/triage/processes?max_results=N`（1..200）、`GET /api/response/triage/connections?max_results=N`（1..512）及 `POST /api/response/triage/file`（body 为 `{path, sha256?}`），均需 admin API key 与已启用的响应通道基础设施；只读调用不依赖破坏性动作开关。原生不可用或执行失败返回 503，保留原生 `audit_written`；控制台仅审计摘要，追加失败另标 `console_audit_written:false`。动作词表纳入 `console/response_statuses.js`，`/api/response/audit?action=triage_*` 可按动作过滤。原生回归为 CTest 目标 `edr_response_triage_tests`，客户端与路由回归由控制台测试自动发现。
 
 ### 运行测试
 
 ```bat
 ctest --test-dir build --output-on-failure              :: 全部（CTest）
+ctest --test-dir build -R "directory_access|dcsync_audit|wmi_subscription|event_log_bookmark" --output-on-failure
 build\edr_native_tests.exe                              :: 原生测试全量（用法见 --help）
 build\edr_native_tests.exe --credential-detectors       :: 分组专项，可单独或组合使用：
 ::   --detection-rules  --response-path  --browser-extension  --auto-response  --named-pipe-abuse
 ::   --clipboard-theft  --powershell  --startup-watch  --gap-only
 ::   --reporter-delivery  --audit-recovery  --incident-correlation  --response-identity  --response-replay
+py -3.12 -m unittest discover -s tests -p vm_probe_tests.py -v   :: VM 探针回归（外部 VM 调用 mock，本机 CMD 边界实测）
+py -3.12 -m unittest discover -s tests -p vm_login_tests.py -v   :: VM 登录键盘注入回归（外部进程 mock）
+py -3.12 tests/sigma_to_edr_tests.py                    :: Sigma→EDR 转换器单元测试（stdlib 即可；安装 PyYAML 后自动启用端到端 YAML 用例）
 cd console && npm test                                  :: Web 控制台测试
 ```
+
+控制台测试依赖通过 `npm ci --prefix console` 安装（包含开发依赖）。HTTPS 回归复用锁定的 `@peculiar/x509@1.13.0` 与 Node WebCrypto，每次异步生成一次性 localhost/127.0.0.1 证书和私钥，验证受信握手、角色鉴权和不受信证书拒绝；兼容 Node 18+，测试身份不用于部署。VM 登录与探针回归运行 `py -3.12 -m unittest discover -s tests -p "vm_*tests.py" -v`，替换外部 VM 调用，CMD 边界用例仅操作主机自有临时目录。登录保留可打印 ASCII 的大小写及标点，使用 en-US 键盘映射；探针查询来宾实际 TEMP，以唯一文件名和内容标记拒绝旧结果。现场验证边界见[本次续接记录](docs/EDR_CONTINUATION_2026-10-24.md)。
 
 ## 配置说明
 
@@ -183,10 +237,11 @@ cd console && npm test                                  :: Web 控制台测试
 | 行为检测器（2026-10-03 第三批） | `hidden_user_account`、`password_policy_discovery`（各含 `enable` / `min_score` / `dedup_window_seconds` / `state_capacity`，默认 `false` / 55 / 300 / 1024） | 均默认关闭；`hidden_user_account` 同时覆盖 REG_WRITE 双形状与命令面，`password_policy_discovery` 只占「读策略」面 |
 | 关联层 | `correlation.*`（含战役投递 `rollup_enable` / `rollup_min_stage_count` / `rollup_min_score` / `rollup_state_capacity`，默认 `true` / 4 / 85 / 1024）、`lateral_chain.*`、`host_profile.*`、`persist_burst.*` | 告警→incident 折叠、跨向量链、主机画像；跨过战役档时由 `correlation_rollup` 重新投递 `INCIDENT_CORRELATED` 合成事件，使 EDR-443 按整条 kill chain 告警；纯关联不触发响应 |
 | 输出 / 上报 | `alerts_path`、`redact`、`eventlog`、`rules_path`、`reporter`、`health` | 落盘、脱敏、HTTP 上报、队列与丢弃指标心跳 |
-| 健康心跳 dispatch 组件 | （暂无独立配置键，随 `health.enable` 启用） | EventBus 消费线程逐事件类型分发延迟观测：QPC 计时（Scope RAII 包裹 sink 调用）→ 64 直索引槽 + other 桶滚动统计；单次分发 >50ms 限频 stderr 告警（30s 共享冷却）；经健康心跳 `dispatch` 组件输出 4 个数字前缀汇总键 + 最慢类型明细（自带 64 键预算防截断）。当前构造为硬编码 `(true, 50000us, 30s)`，enable / 阈值 / 冷却暂不可配置（技术债） |
+| 健康心跳 dispatch 组件 | `health.dispatch_timing.enable`、`slow_warn_us`、`warn_cooldown_seconds` | 随 `health.enable` 创建；默认启用耗时采样、50ms 慢事件阈值和 30 秒日志冷却。阈值 0 保留耗时统计但关闭慢事件分类；慢事件计数不受日志限频影响。每组件最多 64 键，包含分发汇总和最慢事件类型明细 |
 | 死键（仅接受不生效） | `accessibility_hijack.dedup_window_seconds` / `accessibility_hijack.state_capacity`；`golden_ticket` / `hidden_artifacts` / `input_simulation` / `wifi_cred_theft` 各自的 `min_score` 与 `dedup_window_seconds`；`auto_response.enable_kill` | 解析时接受并在启动 stderr 注记 `accepted but not consumed`：accessibility_hijack 检测器内置去重且使用固定状态容量；四个检测器 ctor 无 `min_score` 门（生效的是 55+ house band），其有效去重键是同段的 `window_seconds`；自动终止的真实门控是 `response_channel.enable_process_termination` |
 | Webhook 告警外发 | `webhook.enable`、`webhook.url`、`webhook.timeout_seconds`、`webhook.queue_capacity` | 默认关闭；URL 由运维配置；所有落盘告警（含自动响应 follow-up）经 Alerter `SetSink` 以 JSON 信封 POST 外发，每条恰好一次，队列满丢最旧，失败不重试（计数 + 限频日志） |
 | 规则热重载 | `rule_reload.enable`、`rule_reload.poll_seconds` | 周期比对规则文件 mtime、大小与 SHA-256 指纹，变化时原子切换规则集；解析失败保留上一版并等文件再变后重试（默认关闭） |
+| 行为学习基线 | `behavior_baseline.enable`、`training_seconds`、`window_seconds`、`dedup_seconds`、`state_capacity`、`min_score`、`pollution_score`、`baseline_path`、`max_age_days`、`max_observations` | 默认关闭；学习子进程、写入目录和网络端点，训练结束后冻结观察集合；偏离仅记录或告警，配置与边界见下文 |
 | 响应 | `response_channel`、`auto_response` | 默认 dry-run |
 
 全部配置段与顶层键的完整索引见下方「事实快照」折叠块。
@@ -204,8 +259,17 @@ cd console && npm test                                  :: Web 控制台测试
 - 运算符：`eq` / `contains` / `regex`（`(?i)` 前缀忽略大小写）/ `not_regex`；`condition` 取 `all`（默认）或 `any`；`action` 取 `alert` 或 `terminate`。
 - EDR-003 与 EDR-003-KILL 保留 ID，但 Temp 目录里的 exe/dll 创建或启动只产生 `alert`；该路径本身不足以授权自动删除或终止。EDR-002 仅匹配 `PROCESS_START`，并用忽略大小写的完整 `rundll32.exe` / 非 Explorer 父进程 basename。规则加载遇到重复 ID 会拒绝，热重载同时比较 mtime、大小和 SHA-256 内容指纹，失败时继续使用上一版规则。
 - 建议用 `condition: "all"` 同时约束事件字段，避免相似路径或参数误报。`EDR-004` 的 `reg_key` 示例为 `{"regex":"(?i)\\\\CurrentVersion\\\\Run(?:Once)?(?:\\\\|$)"}`：大小写不敏感，只接受完整 Run/RunOnce 键段；`Runtime`、`Runaway` 不命中。进程命令规则同时约束 `type`、`image`、`command_line`（如 `EDR-001`、`EDR-464/465/470/472/473`）。
+- Sigma YAML 规则可用 `py -3.12 scripts/sigma_to_edr.py rule.yml --out out.json --id-start NNN --existing rules/rules.json` 导入为本子集；引擎没有 per-rule enabled 字段，导入规则在合并进 rules.json 后才生效。支持 `contains`/`|all`/`endswith`/`startswith`/`re`/`exists` 修饰符、值列表隐式 OR、`keywords`（默认映射 `command_line`，可用 `--keyword-field` 改）、`1 of`/`all of` 及 and/or/not 组合；扁平 `all`/`any` 无法忠实表达的结构（例如 OR 分支各自约束多个字段）会直接报错而不是输出弱化规则。ID 默认 `SIG-<hash8>`（运行时可加载、独立 lint 报 bad_id），`--id-start` 分配 lint 干净的 `SF-NNN` 并对 `--existing` 去重；完整映射表与限制见脚本模块 docstring，配套测试为 `tests/sigma_to_edr_tests.py`。
 - 原生告警、incident 和响应账本在启动续链时逐行校验序号、`chain_prev`、payload SHA-256 与 `chain_hash`；断尾、篡改和顺序错误直接 fail-closed，连续 legacy 前缀保持兼容。
-- `Reporter` 暴露线程安全的 `DroppedCount()` / `QueuedCount()`，`HealthHeartbeat` 输出告警与事件上报队列的 `reporter_queued` / `reporter_dropped` 及 `event_reporter_queued` / `event_reporter_dropped`，指标只读且不参与检测或处置。
+- `Reporter` 暴露线程安全的 `DroppedCount()` / `QueuedCount()` / `GetDeliveryStats()`；`HealthHeartbeat` 分别输出 `reporter_*` 和 `event_reporter_*` 的队列、丢弃、POST 尝试/成功/失败、连续失败、在途状态与最近尝试/成功时间。HTTP 接受与本地 durable ACK 分开统计，指标只读且不参与检测或处置。
+
+## Windows 安装包（2026-10-18）
+
+安装器输出为 `dist/EDR-Setup-1.0.2026.1018-x64.exe`，包含代理、本地 Web 控制台、Node 与 VC++ 运行依赖，可离线安装；内核驱动是独立可选的测试签名 ALL 组件，默认不勾选。正常安装需要管理员权限，程序放在 Program Files，配置、随机访问密钥和日志放在 `%ProgramData%\EDRAgent`。开始菜单提供 Web 控制台入口（`http://127.0.0.1:8080`）和访问密钥的管理员查看入口。
+
+安装复用原生 Windows 服务与系统任务计划程序；修复保留配置和密钥，卸载保留历史数据。自动响应和真实处置保持关闭。驱动选项要求目标测试 VM 已配置证书信任和测试签名；安装器不修改 Secure Boot、启动安全或证书信任。安装 EXE 旁提供公开证书、SHA-256 与载荷 manifest；安装器本身未做商业发布代码签名。
+
+新增 `packaging/windows/` 保存构建、安装/卸载和已安装控制台 launcher；`dist/` 为忽略跟踪的产物。参数与验证范围见[打包说明](packaging/windows/README.md)，用户操作见[中文安装说明](packaging/windows/INSTALL.txt)，产物校验与实测记录见[安装包验收](docs/EDR_INSTALLER_2026-10-18.md)。专属测试为 `tests/installer_package_tests.ps1` 和 `tests/installer_smoke_test.js`；低权限文件验证安装器不执行管理员服务、SYSTEM 任务或真实驱动加载，须与这些环境验收区分。
 
 ## 贡献指南
 
@@ -217,7 +281,15 @@ cd console && npm test                                  :: Web 控制台测试
 
 ## 相关文档
 
+- [未完成任务收尾验收（2026-10-24）](docs/EDR_COMPLETION_2026-10-24.md)：测试证书库接入、VM 脚本回归与当前工作区验证。
+- [显式凭据与网络保护交付记录（2026-10-23）](docs/EDR_AUTH_NETWORK_2026-10-23.md)：Security 4648、Defender 1125/1126、字段契约与验收证据。
+- [遗留收尾与工作区验收（2026-10-24）](docs/EDR_CONTINUATION_2026-10-24.md)：TLS 测试证书、VM 密码保真、来宾 TEMP 路径与探针新鲜度，以及当前回归结果。
+
 [`CODE_WIKI.md`](CODE_WIKI.md)（架构 / 模块 / 事件字段 / 规则索引 / ATT&CK 全表）· [`CLAUDE.md`](CLAUDE.md)（构建与验证约定）· [`rules/SILVERFOX.md`](rules/SILVERFOX.md) · [`console/mcp/README.md`](console/mcp/README.md)（控制台只读调查 MCP）
+
+2026-10-12 采集覆盖与历史查询容量的实现、最终测试矩阵和原生验证限制见[交付记录](docs/EDR_VALUE_EXPANSION_2026-10-12.md)与[阶段计划](docs/superpowers/plans/2026-10-12-edr-coverage-reliability.md)。
+
+2026-10-16 DNS 滑动窗口、进程实例隔离及告警升级的实现与当前验收见 [DNS 检测增强交付记录](docs/EDR_DNS_BEACON_2026-10-16.md)。
 
 本轮审查与代理输入输出契约见 [`docs/EDR_GAP_REVIEW_2026-09-26.md`](docs/EDR_GAP_REVIEW_2026-09-26.md)；已实施步骤和验证门禁见 [`docs/EDR_REMEDIATION_PLAN_2026-09-26.md`](docs/EDR_REMEDIATION_PLAN_2026-09-26.md)。
 
@@ -235,39 +307,39 @@ Reporter 未确认队列容量包含单个 in-flight 项；成功只确认所发
 
 ### 事实快照
 
-最后核对：2026-10-11（由 `node scripts\readme_sync_check.js --fix` 生成）
+最后核对：2026-10-25（由 `node scripts\readme_sync_check.js --fix` 生成）
 
 | 项目 | 实际值 |
 | ---- | ------ |
-| 检测规则条数 | 507（唯一 ID 507 个） |
-| 规则 ID 区间 | EDR-001 ~ EDR-514 |
-| 覆盖 ATT&CK 技术 | 248 个 |
+| 检测规则条数 | 537（唯一 ID 537 个） |
+| 规则 ID 区间 | EDR-001 ~ EDR-544 |
+| 覆盖 ATT&CK 技术 | 249 个 |
 | 覆盖 ATT&CK 战术 | 13 个 |
 | 采集器实现文件 | 36 个（`user/collector_*.cpp`） |
-| 检测器实现文件 | 164 个（`user/*_detector.cpp`） |
+| 检测器实现文件 | 168 个（`user/*_detector.cpp`） |
 | 日志/遥测解析器 | 10 个（`user/*_parser.cpp`） |
-| 单元测试套件文件 | 202 个（`tests/*_tests.cpp`） |
-| CTest 注册目标 | 40 个：`edr_alerter_durability_tests`、`edr_audit_recovery_tests`、`edr_behavior_contract_tests`、`edr_bulwark_feature_tests`、`edr_collector_runtime_health_tests`、`edr_correlation_rollup_tests`、`edr_defender_tests`、`edr_dispatch_timing_tests`、`edr_driver_protocol_tests`、`edr_endpoint_identity_tests`、`edr_etw_health_tests`、`edr_etw_tamper_tests`、`edr_event_delivery_tests`、`edr_event_log_bookmark_tests`、`edr_event_log_replay_config_tests`、`edr_health_snapshot_tests`、`edr_health_snapshot_unit_tests`、`edr_incident_correlation_tests`、`edr_incident_store_health_tests`、`edr_native_tests`、`edr_net_etw_tests`、`edr_production_rule_lint`、`edr_quarantine_restore_native_tests`、`edr_quarantine_restore_tests`、`edr_rat_analyzer_tests`、`edr_reporter_delivery_tests`、`edr_reporter_spool_config_tests`、`edr_reporter_spool_tests`、`edr_response_identity_tests`、`edr_response_stream_replay_tests`、`edr_rule_engine_reload_tests`、`edr_rule_lint_tests`、`edr_service_collector_tests`、`edr_telemetry_contract_tests`、`edr_telemetry_contract_unit_tests`、`edr_telemetry_delivery_integration_tests`、`edr_threat_intel_reload_tests`、`edr_threat_intel_tests`、`edr_triage_cli_tests`、`edr_triage_pack_tests` |
-| 配置顶层键 | 293 个（其中嵌套配置段 177 个） |
-| 控制台 HTTP 路由 | 50 条 |
+| 单元测试套件文件 | 252 个（`tests/*_tests.cpp`） |
+| CTest 注册目标 | 93 个：`edr_alerter_durability_tests`、`edr_audit_recovery_tests`、`edr_behavior_baseline_edge_tests`、`edr_behavior_baseline_tests`、`edr_behavior_contract_tests`、`edr_bulwark_feature_tests`、`edr_collector_runtime_health_tests`、`edr_correlation_rollup_tests`、`edr_credential_handle_delivery_tests`、`edr_critical_process_collector_tests`、`edr_dcsync_audit_tests`、`edr_defender_cfa_tests`、`edr_defender_exclusion_tests`、`edr_defender_network_protection_tests`、`edr_defender_tests`、`edr_dispatch_timing_tests`、`edr_dns_delivery_contract_tests`、`edr_dns_failure_tests`、`edr_doh_abuse_tests`、`edr_driver_protocol_tests`、`edr_endpoint_identity_tests`、`edr_etw_health_tests`、`edr_etw_tamper_tests`、`edr_event_delivery_tests`、`edr_event_log_bookmark_tests`、`edr_event_log_replay_config_tests`、`edr_fim_collector_tests`、`edr_firewall_collector_tests`、`edr_health_snapshot_tests`、`edr_health_snapshot_unit_tests`、`edr_hook_scan_collector_tests`、`edr_incident_correlation_tests`、`edr_incident_store_health_tests`、`edr_ioc_sweep_cli_tests`、`edr_ioc_sweep_tests`、`edr_listener_collector_tests`、`edr_local_account_collector_tests`、`edr_local_account_native_read_tests`、`edr_logon_success_config_tests`、`edr_logon_success_tests`、`edr_lsass_sam_collector_tests`、`edr_lsass_sam_state_tests`、`edr_lsass_snapshot_native_probe_tests`、`edr_native_tests`、`edr_net_etw_tests`、`edr_ntlm_validation_delivery_tests`、`edr_ntlm_validation_detector_tests`、`edr_ntlm_validation_load_tests`、`edr_ntlm_validation_product_tests`、`edr_privilege_escalation_contract_tests`、`edr_process_context_tests`、`edr_process_tree_observation_tests`、`edr_production_rule_lint`、`edr_quarantine_restore_native_tests`、`edr_quarantine_restore_tests`、`edr_rat_analyzer_tests`、`edr_registry_watch_snapshot_tests`、`edr_reporter_delivery_tests`、`edr_reporter_metrics_tests`、`edr_reporter_spool_config_tests`、`edr_reporter_spool_tests`、`edr_response_identity_tests`、`edr_response_stream_replay_tests`、`edr_response_triage_tests`、`edr_rule_engine_reload_tests`、`edr_rule_lint_tests`、`edr_security_audit_visibility_tests`、`edr_security_directory_access_tests`、`edr_security_explicit_credentials_tests`、`edr_security_log_contract_tests`、`edr_security_ntlm_validation_tests`、`edr_service_collector_tests`、`edr_share_collector_tests`、`edr_share_native_read_tests`、`edr_syslog_forwarder_tests`、`edr_sysmon_executable_tests`、`edr_sysmon_file_delete_tests`、`edr_sysmon_parser_contract_tests`、`edr_sysmon_raw_access_product_tests`、`edr_sysmon_raw_access_tests`、`edr_sysmon_sensor_health_tests`、`edr_sysmon_tamper_tests`、`edr_sysmon_wmi_subscription_tests`、`edr_task_content_redaction_tests`、`edr_taskscheduler_runtime_tests`、`edr_telemetry_contract_tests`、`edr_telemetry_contract_unit_tests`、`edr_telemetry_delivery_integration_tests`、`edr_threat_intel_reload_tests`、`edr_threat_intel_tests`、`edr_triage_cli_tests`、`edr_triage_pack_tests`、`edr_usb_collector_tests` |
+| 配置顶层键 | 297 个（其中嵌套配置段 181 个） |
+| 控制台 HTTP 路由 | 57 条 |
 | 驱动源文件 | 13 个，变体 all / minifilter / none / wfp |
-| Agent 配置 | Cursor 34 个 / Codex 34 个；缺失镜像 0，元数据差异 0，模型/effort 问题 0，解析错误 0 |
-| 代理命令行参数 | `--baseline`、`--config`、`--console`、`--help`、`--install-service`、`--out`、`--redact=off`、`--redact=on`、`--rules`、`--selftest`、`--service`、`--sysinfo`、`--triage`、`--uninstall-service`、`-h` |
+| Agent 配置 | Cursor 38 个 / Codex 38 个；缺失镜像 0，元数据差异 0，模型/effort 问题 0，解析错误 0 |
+| 代理命令行参数 | `--baseline`、`--config`、`--console`、`--help`、`--install-service`、`--ioc-feed`、`--ioc-max-dirs`、`--ioc-max-files`、`--ioc-max-mb`、`--ioc-report`、`--ioc-scan`、`--out`、`--redact=off`、`--redact=on`、`--rules`、`--selftest`、`--service`、`--sysinfo`、`--triage`、`--uninstall-service`、`-h` |
 | 测试分组参数 | `--audit-recovery`、`--auto-response`、`--browser-extension`、`--clipboard-theft`、`--credential-detectors`、`--detection-rules`、`--endpoint-identity`、`--gap-only`、`--health-snapshot`、`--incident-correlation`、`--incident-health`、`--named-pipe-abuse`、`--powershell`、`--reporter-delivery`、`--reporter-spool`、`--response-identity`、`--response-path`、`--response-replay`、`--startup-watch`、`--telemetry-contract`、`--telemetry-delivery`、`--telemetry-metrics`、`--threat-intel` |
 | CMake 选项 | `CMAKE_SYSTEM_VERSION`、`EDR_DRIVER_FEATURES`、`EDR_IMONITOR` |
 
-规则严重级分布：high 318 / medium 148 / critical 21 / low 20
+规则严重级分布：high 324 / medium 162 / low 30 / critical 21
 
-规则动作分布：alert 441 / log 65 / terminate 1
+规则动作分布：alert 460 / log 76 / terminate 1
 
-战术分布：Defense Evasion 196、Persistence 98、Privilege Escalation 89、Credential Access 66、Execution 58、Lateral Movement 42、Command and Control 38、Discovery 29、Impact 26、Collection 22、Exfiltration 6、Initial Access 5、Resource Development 4
+战术分布：Defense Evasion 201、Persistence 99、Privilege Escalation 91、Credential Access 70、Execution 64、Command and Control 42、Lateral Movement 42、Impact 30、Discovery 29、Collection 24、Initial Access 6、Exfiltration 6、Resource Development 4
 
 <details>
-<summary>配置段完整索引（177 个嵌套段 + 116 个标量键）</summary>
+<summary>配置段完整索引（181 个嵌套段 + 116 个标量键）</summary>
 
 嵌套配置段（`"段名": { ... }`，检测器段通常含 `enable` / `min_score` / `dedup_window_seconds` / `state_capacity`）：
 
-`accessibility_hijack`、`account_op`、`acl_abuse`、`amsi`、`amsi_bypass`、`anti_analysis`、`anti_forensics`、`api_hook`、`appinit_dll`、`archive_staging`、`arp_poison`、`as_rep_roast`、`attack_chain`、`auto_response`、`av_tamper`、`behavior_enrich`、`bits_abuse`、`boot_provider_persist`、`browser_extension`、`browser_theft`、`c2_beacon`、`canary`、`cert_abuse`、`clipboard_theft`、`cloud_metadata`、`cmstp_bypass`、`com_hijack`、`control_panel_proxy`、`cor_profiler_hijack`、`correlation`、`cred_file_hunt`、`credential_dumping`、`cryptominer`、`data_exfiltration`、`dcsync`、`defense_evasion`、`dev_util_proxy`、`discovery_recon`、`disk_wipe`、`dll_hijack`、`dll_search_order`、`dns_beacon`、`doh_abuse`、`dotnet_proxy_exec`、`downgrade_attack`、`dpapi_abuse`、`driver_load`、`email_collection`、`etw_script_tamper`、`event_log_replay`、`eventlog_tamper`、`file_assoc`、`file_reputation`、`fileless_attack`、`firewall_rule`、`forced_auth`、`golden_ticket`、`gpo_abuse`、`gpp_password`、`handle_guard`、`health`、`hidden_artifacts`、`hidden_user_account`、`hidden_window`、`history_tamper`、`hive_copy`、`hook_persistence`、`hook_scan`、`host_profile`、`hosts_redirect`、`iis_module`、`indirect_exec`、`inject_chain`、`input_simulation`、`iso_mount`、`kerberoast_burst`、`lateral_chain`、`lateral_move`、`lateral_transfer`、`llmnr_poison`、`local_account`、`local_collect`、`log_enumeration`、`logon_brute_force`、`logon_script_persist`、`lolbin_chain`、`lolbin_parent_child`、`lsa_package`、`lsass_dump`、`mailbox_delegate`、`mailbox_rule`、`masquerade`、`memory_scanner`、`motw_bypass`、`msdt_abuse`、`mshta_abuse`、`msi_package_install`、`named_pipe_abuse`、`net_discovery`、`net_share_discovery`、`netprovider_persist`、`netsh_helper`、`network_sniffing`、`nonstandard_port_egress`、`ntds_dit`、`ntlm_relay`、`obfuscation`、`office_persist`、`pass_the_hash`、`password_cracking`、`password_policy_discovery`、`password_spray`、`password_vault`、`path_interception`、`pe_anomaly`、`persist_burst`、`persist_chain`、`port_scan`、`powershell_download_execute`、`powershell_reassembly`、`ppid_spoof`、`private_key`、`privilege_escalation`、`privileged_group`、`process_hollowing`、`ps_profile`、`ransom_burst`、`ransom_ops`、`ransom_precursor`、`rdp_chain`、`rdp_session_hijack`、`reg_cred_hunt`、`reg_modify`、`registry_persistence`、`remote_access`、`remote_exec`、`reporter`、`response_channel`、`rule_reload`、`screensaver_persist`、`script_host_abuse`、`secboot_tamper`、`service_dll_hijack`、`shadow_copy`、`share_change`、`shim_db`、`shortcut_persist`、`signed_binary_abuse`、`silverfox`、`sip_hijack`、`software_discovery`、`ssh_abuse`、`ssh_key_persistence`、`surveillance`、`svc_install`、`svc_path_abuse`、`svc_recovery`、`task_abuse`、`threat_intel`、`ticket_cache_abuse`、`time_change`、`timestomp`、`token_impersonation`、`tunnel_tool`、`uac_bypass_chain`、`usb_exfil`、`web_exfil`、`webhook`、`webshell`、`wifi_cred_theft`、`winlogon_hijack`、`winrm_abuse`、`winrm_config_tamper`、`wmi_exec`、`wmi_persistence`、`wsl_abuse`、`xsl_script`
+`accessibility_hijack`、`account_op`、`acl_abuse`、`amsi`、`amsi_bypass`、`anti_analysis`、`anti_forensics`、`api_hook`、`appinit_dll`、`archive_staging`、`arp_poison`、`as_rep_roast`、`attack_chain`、`auto_response`、`av_tamper`、`behavior_baseline`、`behavior_enrich`、`bits_abuse`、`boot_provider_persist`、`browser_extension`、`browser_theft`、`c2_beacon`、`canary`、`cert_abuse`、`clipboard_theft`、`cloud_metadata`、`cmstp_bypass`、`com_hijack`、`control_panel_proxy`、`cor_profiler_hijack`、`correlation`、`cred_file_hunt`、`credential_dumping`、`cryptominer`、`data_exfiltration`、`dcsync`、`defense_evasion`、`dev_util_proxy`、`discovery_recon`、`disk_wipe`、`dll_hijack`、`dll_search_order`、`dns_beacon`、`dns_failure`、`doh_abuse`、`dotnet_proxy_exec`、`downgrade_attack`、`dpapi_abuse`、`driver_load`、`email_collection`、`etw_script_tamper`、`event_log_replay`、`eventlog_tamper`、`file_assoc`、`file_reputation`、`fileless_attack`、`firewall_rule`、`forced_auth`、`golden_ticket`、`gpo_abuse`、`gpp_password`、`handle_guard`、`health`、`hidden_artifacts`、`hidden_user_account`、`hidden_window`、`history_tamper`、`hive_copy`、`hook_persistence`、`hook_scan`、`host_profile`、`hosts_redirect`、`iis_module`、`indirect_exec`、`inject_chain`、`input_simulation`、`iso_mount`、`kerberoast_burst`、`lateral_chain`、`lateral_move`、`lateral_transfer`、`llmnr_poison`、`local_account`、`local_collect`、`log_enumeration`、`logon_brute_force`、`logon_script_persist`、`logon_success`、`lolbin_chain`、`lolbin_parent_child`、`lsa_package`、`lsass_dump`、`mailbox_delegate`、`mailbox_rule`、`masquerade`、`memory_scanner`、`motw_bypass`、`msdt_abuse`、`mshta_abuse`、`msi_package_install`、`named_pipe_abuse`、`net_discovery`、`net_share_discovery`、`netprovider_persist`、`netsh_helper`、`network_sniffing`、`nonstandard_port_egress`、`ntds_dit`、`ntlm_relay`、`ntlm_validation`、`obfuscation`、`office_persist`、`pass_the_hash`、`password_cracking`、`password_policy_discovery`、`password_spray`、`password_vault`、`path_interception`、`pe_anomaly`、`persist_burst`、`persist_chain`、`port_scan`、`powershell_download_execute`、`powershell_reassembly`、`ppid_spoof`、`private_key`、`privilege_escalation`、`privileged_group`、`process_hollowing`、`ps_profile`、`ransom_burst`、`ransom_ops`、`ransom_precursor`、`rdp_chain`、`rdp_session_hijack`、`reg_cred_hunt`、`reg_modify`、`registry_persistence`、`remote_access`、`remote_exec`、`reporter`、`response_channel`、`rule_reload`、`screensaver_persist`、`script_host_abuse`、`secboot_tamper`、`service_dll_hijack`、`shadow_copy`、`share_change`、`shim_db`、`shortcut_persist`、`signed_binary_abuse`、`silverfox`、`sip_hijack`、`software_discovery`、`ssh_abuse`、`ssh_key_persistence`、`surveillance`、`svc_install`、`svc_path_abuse`、`svc_recovery`、`task_abuse`、`threat_intel`、`ticket_cache_abuse`、`time_change`、`timestomp`、`token_impersonation`、`tunnel_tool`、`uac_bypass_chain`、`usb_exfil`、`web_exfil`、`webhook`、`webshell`、`wifi_cred_theft`、`winlogon_hijack`、`winrm_abuse`、`winrm_config_tamper`、`wmi_exec`、`wmi_persistence`、`wsl_abuse`、`xsl_script`
 
 顶层标量 / 数组键：
 
@@ -276,7 +348,7 @@ Reporter 未确认队列容量包含单个 in-flight 项；成功只确认所发
 </details>
 
 <details>
-<summary>控制台 HTTP 路由清单（50 条，按鉴权角色分组）</summary>
+<summary>控制台 HTTP 路由清单（57 条，按鉴权角色分组）</summary>
 
 | 角色 | 方法 | 路由 |
 | ---- | ---- | ---- |
@@ -297,6 +369,8 @@ Reporter 未确认队列容量包含单个 in-flight 项；成功只确认所发
 | read | GET | `/api/evidence/:requestId/manifest` |
 | read | GET | `/api/export/alerts` |
 | read | GET | `/api/export/events` |
+| read | GET | `/api/hunt/retro` |
+| read | GET | `/api/hunt/retro/:huntId` |
 | read | GET | `/api/incidents` |
 | read | GET | `/api/incidents/:incidentId` |
 | read | GET | `/api/incidents/:incidentId/graph` |
@@ -308,6 +382,7 @@ Reporter 未确认队列容量包含单个 in-flight 项；成功只确认所发
 | read | GET | `/api/rules` |
 | read | GET | `/api/rules/coverage` |
 | read | GET | `/api/rules/coverage/gaps/export` |
+| read | GET | `/api/rules/coverage/navigator` |
 | read | GET | `/api/stats` |
 | read | GET | `/api/stats/health` |
 | read | GET | `/api/stats/mitre` |
@@ -317,6 +392,7 @@ Reporter 未确认队列容量包含单个 in-flight 项；成功只确认所发
 | read | GET | `/api/threat-intel/lookup` |
 | admin | PATCH | `/api/alerts/:caseId/triage` |
 | admin | POST | `/api/alerts/triage/batch` |
+| admin | POST | `/api/hunt/retro` |
 | admin | GET | `/api/playbooks` |
 | admin | POST | `/api/playbooks` |
 | admin | POST | `/api/playbooks/:id/run` |
@@ -329,6 +405,9 @@ Reporter 未确认队列容量包含单个 in-flight 项；成功只确认所发
 | admin | POST | `/api/response/resume` |
 | admin | POST | `/api/response/suspend` |
 | admin | POST | `/api/response/terminate` |
+| admin | GET | `/api/response/triage/connections` |
+| admin | POST | `/api/response/triage/file` |
+| admin | GET | `/api/response/triage/processes` |
 | admin | POST | `/api/response/unisolate` |
 
 鉴权环境变量：`EDR_ADMIN_API_KEY`、`EDR_API_KEY`、`EDR_BIND_HOST`、`EDR_CONSOLE_MODE`、`EDR_CONSOLE_TLS_CERT_FILE`、`EDR_CONSOLE_TLS_KEY_FILE`、`EDR_CONSOLE_TLS_PROXY_MODE`、`EDR_ENABLE_DELETE_FILE`、`EDR_ENABLE_HOST_ISOLATION`、`EDR_ENABLE_PROCESS_RESUME`、`EDR_ENABLE_PROCESS_SUSPEND`、`EDR_ENABLE_PROCESS_TERMINATION`、`EDR_ENABLE_QUARANTINE`、`EDR_EVIDENCE_DIR`、`EDR_HOST_ISOLATION_ALLOWED_PORTS`、`EDR_HOST_ISOLATION_MANAGEMENT_IP`、`EDR_INGEST_API_KEY`、`EDR_READ_API_KEY`、`EDR_RESPONSE_CHANNEL_ENABLE`、`EDR_RESPONSE_COMMAND_KEY_FILE`、`EDR_RESPONSE_PIPE_NAME`、`EDR_RULES_PATH`、`EDR_THREAT_INTEL_API_KEY`、`PORT`
@@ -363,7 +442,7 @@ Reporter 未确认队列容量包含单个 in-flight 项；成功只确认所发
 | `EDR_CONSOLE_TLS_CERT_FILE` / `EDR_CONSOLE_TLS_KEY_FILE` | 同时设置，直接 HTTPS，最低 TLS 1.2；文件为 PEM，启动时校验。 |
 | `EDR_CONSOLE_TLS_PROXY_MODE=loopback` | 外部 TLS 代理方案；控制台仅允许数字 loopback 监听，Express 不信任转发头。生产无 TLS 或显式 loopback 代理契约拒绝启动；非 loopback 直接 HTTP 拒绝。 |
 
-健康组件报告 queue/render/parse/overflow 和最近成功交付时间；ETW 源报告 session loss 查询，查询失败不输出假零丢失。健康快照覆盖八类 Event Log、五类 ETW、driver/file_fallback/net_fallback/proc_poll 及 service_monitor，共 18 个 collector；其余来源报告 `unsupported`，启动失败报告 `unavailable`。Reporter 的 `runtime_state` 区分 `not_started/started/start_failed/worker_failed/stopping/stopped/disabled`；配置启用但启动失败不会伪装成关闭，启动失败、worker 失败和停止期间拒绝接受新项。spool 确认删除失败保留在途项并报告 `worker_failed`。`bus_overflow_observed` 表示本次入队观察到旧事件被淘汰，当前事件仍入队；不是当前来源丢失数。incident `max_records` 是每个 store 实例的追加上限，达到上限报告 `capacity_reached`，后续拒绝追加报告 `truncated`；没有自动轮转。
+健康组件报告 queue/render/parse/overflow 和最近成功交付时间；ETW 源报告 session loss 查询，查询失败不输出假零丢失。健康快照覆盖八类 Event Log、五类 ETW、driver/file_fallback/net_fallback/proc_poll、service_monitor 及 registry_watch，共 19 个 collector；其余来源报告 `unsupported`，启动失败报告 `unavailable`。registry_watch 区分静态配置目标、活动通知句柄、缺失目标、当前读取/通知失败和累计失败；部分目标缺失或读取失败报告 `degraded`，不会被其他目标的成功掩盖。Reporter 的 `runtime_state` 区分 `not_started/started/start_failed/worker_failed/stopping/stopped/disabled`；配置启用但启动失败不会伪装成关闭，启动失败、worker 失败和停止期间拒绝接受新项。spool 确认删除失败保留在途项并报告 `worker_failed`。`bus_overflow_observed` 表示本次入队观察到旧事件被淘汰，当前事件仍入队；不是当前来源丢失数。incident `max_records` 是每个 store 实例的追加上限，达到上限报告 `capacity_reached`，后续拒绝追加报告 `truncated`；没有自动轮转。
 
 健康快照的动态字符串按完整 UTF-8 码点限制到 4096 字节；非法字节替换为 U+FFFD，NUL 等控制字符使用 JSON 转义。组件上限为 256，每组件计数上限为 64，并分别标记截断；一个诊断查询失败或一路 Reporter 故障不会使其他采样字段消失。
 
@@ -382,7 +461,7 @@ PowerShell 分片识别与重组使用相同的 `maxFragments` 边界；只有�
 - 服务采集器仅对完整 SCM 分页快照做 diff，查询失败保留上次基线；初始配置作为基线，二进制路径或启动类型的确认变化才生成 `modified`。配置暂不可读报告 `config_degraded`，首次恢复可读只建立配置基线；枚举/来源失败优先报告 `source_error`。提交计数与总线溢出观测分开。
 - 新增只读 `GET /api/process-hunt?processKey=<规范进程键>` 和 MCP 工具 `edr_process_hunt`，返回同端点子树的平面节点与相关事件。`maxNodes/maxDepth/eventLimit` 默认 200/16/500，上限 1000/64/1000；进程和事件各扫描至多 20000 条，节点与事件各有 2 MiB 字节预算。MCP 对应参数为 `process_key/max_nodes/max_depth/event_limit`。结果含 `truncated/reasons/completeness`，完整性只针对保留窗口；按最近事件优先预算，再按时间升序返回。未知/重复/数组参数或非法上限返回 400，缺少进程返回 404，需要 read 鉴权。
 
-新增 CTest 专组 `edr_service_collector_tests` 和 `edr_threat_intel_tests`；后者亦可在构建目录运行 `Release/edr_native_tests.exe --threat-intel`。控制台与 MCP 测试沿用 `npm test`。本阶段优先级、工作代理职责及实际验收见 [增量扩展记录](docs/EDR_VALUE_EXPANSION_2026-10-04.md)。服务健康新增后覆盖 18 个 collector；尚未接入的来源继续报告 `unsupported`。
+新增 CTest 专组 `edr_service_collector_tests` 和 `edr_threat_intel_tests`；后者亦可在构建目录运行 `Release/edr_native_tests.exe --threat-intel`。控制台与 MCP 测试沿用 `npm test`。本阶段优先级、工作代理职责及实际验收见 [增量扩展记录](docs/EDR_VALUE_EXPANSION_2026-10-04.md)。该批次服务健康新增后覆盖 18 个 collector，registry_watch 加入后为 19 个；2026-10-12 批次加入五类来源后，具备健康快照的实现共 24 个。尚未接入的来源继续报告 `unsupported`。
 
 ## 许可证
 
@@ -396,7 +475,7 @@ PowerShell 分片识别与重组使用相同的 `maxFragments` 边界；只有�
 
 | 配置键 | 默认值 / 范围 | 行为 |
 | --- | --- | --- |
-| `threat_intel.reload_poll_seconds` | `0` / 整数 0–86400 | 0 关闭轮询；例如 30 表示间隔至少 30 秒，在下一条进程启动、映像加载、DNS 或网络连接事件到来时检查。没有此类事件时不主动轮询。 |
+| `threat_intel.reload_poll_seconds` | `0` / 整数 0–86400 | 0 关闭轮询；例如 30 表示间隔至少 30 秒，在下一条进程启动、映像加载、DNS、网络连接或 FIM 变化事件到来时检查。没有此类事件时不主动轮询。 |
 
 每次读取最多 4 MiB，以同一份字节计算 SHA-256 并校验全部指标；大小和修改时间相同的内容替换也能被发现。空指标集、损坏或不可读文件保留上一份有效情报和累计证据；相同损坏内容不会重复解析。成功替换清空旧 IOC 累计状态，防止跨版本混用分数或来源。开启轮询时，启动阶段缺失/损坏的文件可在修复后恢复；文件更新建议先写临时文件再替换原文件。
 
@@ -457,14 +536,160 @@ Visual Studio 构建增加 `--config Release`，CTest 增加 `-C Release`。实�
 
 复用 `obfuscation.enable`：新增重复字符码强转、反引号和多种 PowerShell 构造组合检测；纯高熵、长 Base64、符号比例只判 suspicious，并通过 `obfuscation_hard_signal=false` 区分软证据。EDR-411/412 分别匹配命令与脚本的结构性证据，新增 EDR-513 只做低级别记录，减少浏览器编码参数误报及重复匹配。编码参数按完整参数识别，避免 `-encode-file` 等前缀误匹配。
 
-复用 `dns_beacon.enable`：DNS 查询新增主标签熵、元音比例、连续辅音、数字字母交错及长度组合分析，输出 `dns_dga_score/signals/label`；EDR-514 对 60+ 软证据做低级别记录。原有 DNS 频率/熵累计保持原契约，DGA 词法分析不要求进程映像。两个开关仍默认关闭，新规则不请求终止或隔离，默认 dry-run 保持原样。
+复用 `dns_beacon.enable`：DNS 查询新增主标签熵、元音比例、连续辅音、数字字母交错及长度组合分析，输出 `dns_dga_score/signals/label`；EDR-514 对 60+ 软证据做低级别记录。DGA 词法分析不要求进程映像；频率/熵关联的现行窗口与归因边界见下方“DNS 异常通信关联增强”。两个开关仍默认关闭，新规则不请求终止或隔离，默认 dry-run 保持原样。
 
 新 CTest 目标 `edr_bulwark_feature_tests` 覆盖正反例、生产规则和 EventBus/告警 JSON 集成；可直接运行 `ctest --test-dir <构建目录> -R edr_bulwark_feature_tests --output-on-failure`。功能对照、优先级、字段及检测边界见 [Bulwark 适配记录](docs/EDR_BULWARK_PORT_2026-10-09.md)。
 
 IOC 测试夹具增加独占的进程临时目录及同名文件清理隔离回归，避免全量原生、IOC 分组、IOC 专组并行时，缺失 feed 用例释放的文件名被其他套件取得后相互替换或删除。混淆构造识别也检查操作符边界，`--joiner/--replace-file` 不算构造组合；编码命令支持完整的双引号参数。
 
+### 行为学习基线（2026-10-11）
+
+目录观察需要含 `image` 归因的文件事件，例如 Sysmon Event ID 11；普通 `collector_file_fallback` 目录监视事件缺少该归因，会被跳过。进程和网络观察也要求相应的父进程/进程映像字段。
+
+`user/behavior_baseline_detector.cpp` 按小写映像文件名学习父进程创建的子进程、进程写入目录和连接端点。不同路径的同名程序共享基线，因此本能力适合作为调查线索；软件升级与部署变化也可能产生偏离。默认 `enable=false`，训练 86400 秒，偏离证据窗口 3600 秒，告警去重 600 秒，最多 4096 个映像及每类 64 个观察值。训练结束后冻结集合，新子进程/目录/端点分别计 40/30/30 分；默认输出门限 55，EDR-515 对 55–74 分仅记录，EDR-516 对 75–100 分告警。ATT&CK 标签 T1059/T1005/T1071 用于调查分类，偏离本身不能证明这些攻击行为；规则不请求终止或隔离。
+
+污染保护需要同时开启 `behavior_enrich.enable=true` 来提供 `chain_score`，该上游开关也默认关闭；只开启行为基线时仍可学习与检测偏离，启动日志会提示污染保护缺少输入。`chain_score>=pollution_score`（默认 75）冻结该映像当前年龄周期的训练并持久化污染标记。超过 `max_age_days`（默认 30）清空旧观察重新训练；迟到事件不改变状态，重启后保留最后事件时间以拒绝旧事件重放。去重窗口内更高得分可以升级输出，避免记录级偏离压住后续告警。`baseline_path` 默认为 `%ProgramData%\EDR\behavior_baseline.json`，父目录须已存在且由可信管理员保护，空路径仅使用内存。有效基线通过独占临时文件、flush 与原子替换保存，在正常停机和 `--selftest` 消费线程退出后保存；非法、过期或超过 8 MiB 的文件不发布旧观察。基线文件存储进程名、目录和连接端点，需按本机遥测管理权限。配置整数有范围校验，路径拒绝嵌入 NUL，配置加载失败保留旧配置。
+
+运行 `ctest --test-dir <构建目录> -R edr_behavior_baseline --output-on-failure` 验证 `edr_behavior_baseline_tests` 的训练、评分、配置及生产规则，以及 `edr_behavior_baseline_edge_tests` 的跨重启乱序、污染持久化、失效文件和并发/失败保存边界。模块字段与持久化格式见 CODE_WIKI。
+
+行为学习基线批次的独立 Release 构建、41 项 CTest 通过/1 项权限跳过、163 项控制台测试及六种产品自测记录见 [行为基线交付记录](docs/EDR_DELIVERY_2026-10-11.md)。这些是该批次的历史结果；后续新增能力的当前全量验收见下方增量能力记录。
+
 发布源码同时包含托盘启动脚本，并排除本地签名私钥、环境凭据、测试响应密钥、Python 缓存和托盘构建输出；测试密钥文件由用例自行生成，不作为项目配置分发。
 
-_README 生成日期：2026-10-11，基于当前工作目录源码整理。_
+### 2026-10-11 增量检测与可信查询
+
+`LogonSuccessDetector`（`user/logon_success_detector.cpp`，T1110.001 / T1078）补充单账号爆破成功闭环：同一来源、端点、规范化远端地址和域账号在滑动窗口内多次失败后，以远程类型 3/10 成功登录触发 EDR-517。状态有容量上限，成功保留短期时间标记防止迟到记录重新告警；失败计数饱和在阈值。它与多账号密码喷洒检测分别启用。仅告警，不请求真实处置。
+
+`DnsFailureDetector`（`user/dns_failure_detector.cpp`，T1568.002 / T1071.004）按可靠进程实例关联已完成的 DNS 查询，仅将成功 `0` 和 Windows name-error `9003` 纳入比例；未知状态不计入分母。达到查询量、不同失败名称数和失败比例时 EDR-518 记录；另有足够高熵失败时 EDR-519 告警。统计异常属于调查线索，不等同已确认 C2。默认关闭；需要 `enable_dns_etw=true` 或提供完整状态与可靠进程归因的其他 DNS 遥测。DNS ETW 通过同一进程句柄取得映像及精确创建时间，当前 PID 实例晚于事件或不可查询时不归因。
+
+| 配置段 | 默认值与边界 |
+| --- | --- |
+| `logon_success` | `enable=false`；`window_seconds=300`（30–86400）；`state_capacity=8192`（256–8192）；`min_failures=10`（2–256）。启用 Security 日志后提供 4624/4625。 |
+| `dns_failure` | `enable=false`；`window_seconds=300`（30–86400）；`state_capacity=2048`（256–8192）；`min_queries=20`、`min_distinct_names=10`（各 2–256）；`min_failure_percent=80`（1–100）；`min_high_entropy_failures=5`（1–256）。每实例最多保留 256 条观察。 |
+
+规则启动和热重载对同一份文件内容执行 lint、解析和 SHA-256 指纹。语义错误阻断候选，重载失败继续使用原规则；warnings 输出日志并保持兼容。运行时将规则 ID 命名格式 `bad_id` 视为 advisory，以保留非空自定义 ID；独立 `edr_rule_lint` / CTest 的出厂命名格式校验仍严格。评分区间探针使用与运行引擎一致的 `regex_search`。
+
+控制台 `GET /api/audit/chain/verify` 改为异步稳定快照验链，限制 256 MiB / 单行 64 KiB / 200000 条，超限或不可读返回 503。incident 只读查询在最多 50000 个可信状态上先筛选、统计，再分页，返回 `completeness`；详情也能查询第 1000 条以后的状态。`GET /api/response/audit` 异步读取最多 16 MiB / 20000 条的固定尾部窗口，分块读取与解析让出事件循环，快照变化、短读和 I/O 失败返回 503。同步 helper 保留供既有调用方使用。
+
+registry watcher 改为按目标提交完整快照，读取、枚举或子值查询失败时保留原基线，避免恢复后把已有值误报为新写入。首次成功读取只建立基线；完整 HKU 枚举后才移除卸载用户的动态目标，枚举失败时保留已知目标及缺失基线。状态限制为 2080 个目标（动态 2048）、每目标 4096 个值/16 MiB、总计 65536 个值/64 MiB；超限候选拒绝并报告健康异常。静态通知覆盖、目标缺失情况及读取/通知失败计数反映当前状态，停止后活动通知数归零；沿用原 `enable_reg_watch` 开关。
+
+新增 CTest：`edr_logon_success_tests`、`edr_logon_success_config_tests`（含两项检测配置与 EDR-517/518/519 正反例）、`edr_dns_failure_tests`、`edr_process_context_tests`、`edr_registry_watch_snapshot_tests`。启用新检测器时 `--selftest` 额外注入失败后成功登录、DNS name-error 合成序列，可验证 EDR-517/519 的产品分派与规则接线；默认关闭时保留原自测事件。阶段实施、验证及限制见 [增量能力记录](docs/EDR_VALUE_EXPANSION_2026-10-11.md)。
+
+**2026-10-11 历史验收记录：** 当日独立 Release 构建通过；完整 CTest 为 46 项通过、1 项生产隔离恢复测试因权限跳过，控制台 171/171 通过，新检测器启用/禁用产品自测通过。最后一轮重编 triage/隔离测试 owner 权限改动后重跑完整 CTest、自测与代理校验（38/38、9/9）；构建前后 1063 个相关文件哈希一致，README 同步与空白门禁通过。此数据属于 2026-10-11 批次，不代表 2026-10-12 当前源码的最终验收；当前阶段状态见上方“采集覆盖与历史查询容量”。未实测驱动加载或管理员真实采集，详见对应批次交付记录。
+
+### DNS 异常通信关联增强（2026-10-16）
+
+`dns_beacon` 沿用已有配置和事件管线，按事件时间的 `(当前时间 - window_seconds, 当前时间]` 滑动窗口分别统计查询总数和 `dns_entropy > 3.5` 的查询数；两个配置阈值同时满足才输出分数。状态按来源、端点作用域及可靠进程实例隔离：使用 PID 与精确创建时间，或有效非零进程 GUID；本机遥测缺少端点字段时使用本机作用域。映像路径是可选展示字段，路径别名、重命名或缺失不会拆分同一可靠实例。仅映像名或裸 PID 不参与关联，PID 重用不会继承旧实例计数。无可靠身份时仍可产生独立的 DGA 词法证据。
+
+EDR-244 对 10–19 分、EDR-243 对 20–100 分分别告警；同一事件序列跨入更高分档时再次上报，同档重复抑制，窗口内证据不足后重新武装。这两条规则均为 `action=alert`，统计异常只作为调查线索。检测器保持默认关闭；ReportOnly、未完成查询、缺失时间戳及超过当前时间五分钟的事件不参与分析，乱序事件不倒退已有实例窗口。
+
+保留 `dns_beacon_query_count/high_entropy_count/window_seconds` 诊断字段。全局最多留存 100,000 条观测，达到预算时优先驱逐其他最久未观察的实例，单实例占满时丢弃自身最旧观测，计数成为当前窗口的下界；丢弃证据尚未过期时不会据此提前重新武装。`min_query_count`、`min_high_entropy_count` 的既有 100,000 上限仍可由单实例达到。实例数另受 `state_capacity` 限制；这些预算不等于进程 RSS 上限。
+
+现有 `edr_bulwark_feature_tests` 覆盖生产规则升级和实例隔离，专属 DNS 用例覆盖窗口边界、身份、时间和容量。可运行 `edr_bulwark_feature_tests.exe rules/rules.json beacon` 只验证生产规则关联，或通过 CTest 运行完整目标。
+
+本批最终独立 Release 构建通过，完整 CTest 为 56 项通过、1 项生产隔离恢复测试因权限跳过；25 个 DNS 专属用例、三种配置产品 selftest 和 182 个控制台测试通过。测试证据及容量、权限和真实采集的验收边界见上述交付记录。
+
+### IOC 生命周期（2026-10-18）
+
+现有 `threat_intel` feed 的每个指标新增可选 `valid_from`、`valid_until` 和 `revoked` 字段，覆盖哈希、证书、域名、IPv4/IPv6 和 CIDR。使用事件时间在 `[valid_from, valid_until)` 内匹配；`revoked=true` 不参与匹配。省略时间边界保持原有无期限行为，不新增采集或处置开关。
+
+时间只接受 UTC `YYYY-MM-DDTHH:mm:ss[.1-7位小数]Z`，精度为 Windows FILETIME 的 100ns；非法日期、偏移时区、超过七位小数、非布尔撤销值和倒置/空时间窗口会拒绝整份候选并返回错误。复用既有 JSON、事件日志时间解析与事务替换；已验证 feed 的原子替换规则保持一致。这里是自定义 feed 的生命周期字段，不是完整 STIX/TAXII 导入。
+
+过期证据会从进程关联中移除并重算分数，其他有效证据保留，避免过期哈希继续推动 EDR-439。无时间戳事件仅匹配无时间边界指标，且仅单事件评分；早于同进程已保存状态的事件也只单事件评分，不借用或覆盖未来证据。详情、示例和测试见 [IOC 生命周期](docs/EDR_IOC_LIFECYCLE_2026-10-18.md)。沿用 `edr_threat_intel_tests`、`edr_threat_intel_reload_tests` 和原生聚合测试，并覆盖正式 EDR-439/440 联动。
+
+### 监控文件哈希 IOC（2026-10-18）
+
+通用 `threat_intel` 现在接收 FIM 的 `FILE_INTEGRITY` 事件，使用 `fim_sha256` 匹配已有 SHA-256 情报。新增高危、仅告警规则 EDR-520：在配置监控文件新增或内容变化时发现已知哈希，无需等待文件执行。指标仍受有效期、撤销和最低分阈值约束。
+
+文件事件仅单事件评分，不创建、借用或清理进程关联状态，不根据 PID 推断文件所属进程。仅接受 `added/modified`、`fim_baseline=true`、有效路径和完整 64 位十六进制摘要；删除事件携带的历史摘要不参与匹配。初始基线继续静默，不新增启动扫描或目录递归。需要启用 `enable_fim_monitor`、配置 `fim_watch_files`，并启用现有 `threat_intel` 自建 feed。详情与验证见 [FIM 哈希情报](docs/EDR_FIM_IOC_2026-10-18.md)。
+
+`edr_fim_collector_tests` 的 CTest 调用现在传入正式规则文件，验证真实临时文件创建、原生 SHA-256、IOC 匹配和 EDR-520 告警的完整链路，以及文件删除不误报。原有 IOC 专项与原生聚合测试新增四组回归，覆盖 PID 为空、文件/进程证据隔离、缺失/畸形字段和生命周期约束。
+
+### Defender ASR 与 Sysmon 进程篡改（2026-10-19）
+
+沿用 `enable_defender_log` 的采集、bookmark 与健康链路，新增 ASR 1121 阻断、1122 审核和 1129 警告模式用户放行事件。保留 `asr_rule_id`、检测路径、进程名称与用户；提供方 PID 单独记录为 `defender_provider_pid`，ASR 事件不填充行为进程 PID。EDR-521 为 high/alert，EDR-522 为 low/log，EDR-523 为 medium/alert；规则要求事件来源、ID、操作类型及完整规则 GUID 一致，审核和用户放行不会被描述为阻断。
+
+沿用 `enable_sysmon`，新增 Sysmon 25 进程映像篡改事件，映射为独立的 `PROCESS_TAMPERING`（59）。保留实际进程 PID、可用的 ProcessGuid 和原始 `process_tampering_type`，不以记录时间填写进程创建时间，也不覆盖进程树中的已知祖先和映像。EDR-524 为 high/alert，提供 T1055.012 调查关联；保留原始篡改类型，具体机制仍需调查。四条规则均不请求自动处置。
+
+两项能力要求相应 Windows 日志源已存在并生成事件；不安装或重配置 Defender/Sysmon。采集订阅和测试复用同一查询构造函数；新增 `edr_sysmon_tamper_tests`，Defender 测试沿用原目标，CTest 都传入正式规则路径。字段、配置和验证边界见 [原生防护事件扩展](docs/EDR_NATIVE_PROTECTION_2026-10-19.md)。
+
+### 原生运行证据与检测可靠性（2026-10-19）
+
+沿用 `enable_taskscheduler_log`，采集器补充任务启动/完成（100/102）和动作启动/完成/失败/启动失败（200/201/202/203）。保留任务实例、动作路径、可用返回码和独立的引擎 PID、事件主体 SID。完成记录不直接代表动作成功；引擎 PID 不作为被监控进程身份。新增运行事件不会被任务注册规则或持久化计数器当作新的持久化配置。
+
+沿用 `enable_defender_log`，补充受控文件夹访问的文件修改阻断/审核（1123/1124）与扇区写入阻断/审核（1127/1128），对应 EDR-525–528。阻断规则仅告警，审核规则为低级别日志；原始检测 ID 单独保留，Defender 提供方 PID 不参与处置。日志源与防护策略须已存在并生成事件。
+
+`doh_abuse` 只统计完成查询，按来源、端点、完整映像路径与可靠进程实例隔离。未知身份仅保留单条查询证据，不累加重复或多提供方信号；零时间、矛盾创建时间、过远未来和同实例乱序输入被拒绝。每实例最多 1,024 条、总计最多 100,000 条窗口样本，超限移除最老证据，可能降低灵敏度。查询已知 DoH 域名是调查线索，不能单独证明实际使用 DoH 或绕过监控。开启该检测器时，`--selftest` 增加开始/完成成对的合成 DNS 查询，用于验证计数与生产分派，不发送 DNS 请求。
+
+incident 页面按请求代次更新列表、摘要、详情与攻击链，筛选、翻页、重复打开与关闭详情后返回的过期响应不再覆盖当前结果或认证提示。启动规则 lint 只对 `score` / `*_score` 检查分数区间，按同字段谓词的 AND 语义计算接受集；所有字段仍检查正则类型与编译。该区间检查不分析跨字段 `condition:any` 是否绕过分数条件。
+
+DNS 事件缺少稳定的单次查询标识，EventBus 不再按内容与两秒时间窗口推断重复；开始、完成和连续相同查询均保留，避免开始记录吞掉完成记录、频率或状态变化。其他事件类型继续沿用原有去重。DNS 遥测量可能增加，既有有界队列与健康丢弃指标继续适用。
+
+新增 CTest 目标 `edr_taskscheduler_runtime_tests`、`edr_defender_cfa_tests`、`edr_doh_abuse_tests`、`edr_dns_delivery_contract_tests`，控制台竞态测试位于 `console/incidents_ui.test.js`。字段、设计选择、验证证据与权限边界见[本阶段记录](docs/EDR_RUNTIME_COVERAGE_2026-10-19.md)。
+
+### 原生日志契约、文件删除与外发健康（2026-10-20）
+
+Security 4697 使用原生 `ServiceFileName` 接通服务安装检测；4616 v1 的 UTC 时间转换为 100ns，严格检查日期和小数格式；4672 从 `Subject*` 恢复登录账户与会话 ID，保留 `LOGON_ELEVATED`。4672 不作为进程权限使用证据，提供方 PID 也不作为处置目标。沿用 `enable_security_log`、`svc_install.enable` 和 `time_change.enable`。
+
+沿用 `enable_sysmon`，新增事件 23/26 到 `FILE_DELETE`，保留删除路径、进程 GUID、哈希、可执行标记与事件 23 的归档标记。删除事件不覆盖进程祖先，也不尝试打开已删除文件。启用 `history_tamper.enable` 后，历史文件删除可达现有 EDR-369（T1070.003 / T1562.003，high/alert）；23 的归档标记不证明副本目前仍存在。
+
+`privilege_escalation.enable` 的关联按端点、来源和可靠进程实例隔离，执行 `state_capacity` 上限，并按每个信号的时间过期。缺可靠身份只保留当前事件分数，PID 为零不创建进程状态；零时间、过远未来、错误创建时间和同实例乱序不累积。Sysmon 7/10 与 Security 特权日志使用各自真实字段。该检测是提权调查线索，分数不证明提权成功。原开关、配置范围和 EDR-319 保持原契约。
+
+Syslog 在初始化和解析目的地址成功后报告启动成功，重复启停可用；在途项与待发项共同受队列容量约束。健康快照新增 `syslog_enabled/state/running`、`syslog_pending/in_flight/capacity`、`syslog_enqueued/sent/failed/dropped/rejected/start_failures/last_error`（均为 `syslog_` 前缀键）。关闭时统计为 null，启动失败时保留失败状态。`sent` 仅代表本地 UDP 发送成功；目的地址在启动时解析，地址变更需重启外发通道，UDP 不提供远端确认或重试。
+
+新增 CTest：`edr_security_log_contract_tests`、`edr_privilege_escalation_contract_tests`、`edr_sysmon_file_delete_tests`、`edr_syslog_forwarder_tests`；健康字段由 `edr_health_snapshot_unit_tests` 回归。启用 `history_tamper` 或 `privilege_escalation` 时，`--selftest` 增加相应合成输入以检查生产分派和规则命中，不操作真实文件或权限。详细字段及验收见[本阶段记录](docs/EDR_EVENT_CONTRACTS_2026-10-20.md)。
+
+控制台测试的本机 HTTP 客户端统一使用 Node 原生 `http`，避免 Windows 动态分配的端口触发 Fetch 浏览器端口拒绝表；产品路由与鉴权契约保持原样。
+
+### 传感器状态、任务审计与 HTTP 投递可观测性（2026-10-20）
+
+沿用 `enable_sysmon`，接入 Sysmon 4 服务状态、16 配置更新和 255 内部错误，映射既有 `AUDIT_LOG`。保留服务/Schema 版本、配置引用/哈希和原始错误 ID/描述；不赋予行为进程身份。EDR-531/532 为 low/log，EDR-533 为 medium/alert；配置变化和传感器错误需要调查，不直接判定恶意。
+
+沿用 `enable_security_log`，接入 4698 创建和 4702 更新任务审计，保留任务名、创建/修改主体及登录会话，复用 `TASK_SCHEDULER` 和既有任务名称检测。原生 `TaskContent` / `TaskContentNew` 最多保留 32768 UTF-8 字节，缺失、超限、编码错误分别显式标记，超限不冒充完整定义。v1 客户端和 RPC 字段只作元数据；主体账户不是任务运行账户。默认 `--redact=on` 时任务定义与脚本文本一样导出为 `[redacted]`，显式关闭脱敏才导出原始内容。
+
+Security 4719 保留审计类别、子类别 GUID 与原始策略变化；EDR-529 以 low/log 记录变更。1104 通过 EDR-530 发出 medium/alert 的 Security 日志容量告警。任务创建/更新复用既有 EDR-032/033；本轮五条新规则严格匹配来源、原生 ID、操作和类型，只记录或告警，自动响应仍默认关闭。
+
+HTTP 健康新增两组 `*_attempts/succeeded/failed/consecutive_failures/in_progress/last_attempt_100ns/last_success_100ns`。每次尝试（包括重试/异常）单独计数；同一快照满足 attempts = succeeded + failed + in_progress。时间是 FILETIME 100ns 十进制字符串；尚无对应观察为 null，禁用通道的全部新增指标为 null。成功表示 POST 被 HTTP 接受，不等于后端持久化或 spool ACK 成功；计数在 Reporter 实例的 Stop/Start 之间保留。
+
+新增 `edr_sysmon_sensor_health_tests`、`edr_security_audit_visibility_tests`、`edr_reporter_metrics_tests`、`edr_task_content_redaction_tests`，共用生产规则并纳入 CTest；健康输出继续由 `edr_health_snapshot_unit_tests` 覆盖。启用上述采集开关时，`--selftest` 经原生解析器和生产分派注入对应合成记录。字段、优先级、审查与实际验收见[本阶段交付记录](docs/EDR_SENSOR_AUDIT_DELIVERY_2026-10-20.md)。
+
+### 文件保护证据与 LSASS 句柄观测（2026-10-21）
+
+沿用 `enable_sysmon`，补齐事件 27/28 的 PE 创建阻断与文件粉碎阻断证据（EDR-534/535，medium/alert）；两者映射 `AUDIT_LOG`，不伪装成成功创建或删除。事件 29 映射 `FILE_CREATE`，保留新 PE 创建事实，不单独判定恶意。字段依据微软签名 Sysmon 的只读 schema 4.91 输出核对；订阅查询保持原可选项，27..29 使用区间避开 XPath 复杂度限制。
+
+沿用 `enable_defender_log`，对原生 5007 的具体 Paths/Extensions/Processes 排除键变更输出 EDR-536（medium/alert，T1562.001 调查线索）；同时支持 HKLM 配置与 Policies 范围。只有完整锚定的 `New Value` 才派生排除类别、条目和注册表键，保留原始旧/新值，不推断新增、删除或恶意性。提供方 PID 仅作元数据；冲突重复字段被拒绝。
+
+`enable_lsass_sam_monitor` 的 LSASS 采样使用完整宽度扩展句柄，每轮一次有界系统快照；按本轮已知进程句柄的对象类型过滤，使用 `CompareObjectHandles` 比较目标，支持只有 `PROCESS_VM_READ` 的句柄。事件是 `LSASS_HANDLE_OBSERVED` 句柄观测，不证明发生读内存或 SAM/SECURITY 文件读取。按源/目标进程实例、完整 handle 与权限去重，状态上限 65,536，单调时钟窗口锚定最近实际发布；系统快照上限 64 MiB。Stop 可打断轮询等待，已开始的同步源查询仍需返回。健康快照给出失败、抑制、淘汰与身份缺口，PPL 可见性保持未验证，不用快照成功代表完整覆盖。
+
+进程树只从 `PROCESS_START` 建立祖先与映像，其他遥测保留原父链；未捕获启动的进程不由文件或网络事件补造父关系。LSASS 观测使用既有 `PROCESS_ACCESS` 和公共权限字段，避免误计真实内存读取；源采集器按配置去重，总线不叠加固定内容窗口。
+
+新增 CTest：`edr_sysmon_executable_tests`、`edr_defender_exclusion_tests`、`edr_lsass_sam_state_tests`、`edr_lsass_sam_collector_tests`、`edr_lsass_snapshot_native_probe_tests`、`edr_process_tree_observation_tests`、`edr_credential_handle_delivery_tests`。原生探针只检查系统元数据与自持句柄，环境不可用返回 77 并显式跳过；其余回归不访问真实 LSASS。`--selftest` 随 Sysmon/Defender 开关注入相应原生解析样例。字段、来源、审查与完整验收见[本阶段记录](docs/EDR_EVIDENCE_COVERAGE_2026-10-21.md)。
+
+_README 生成日期：2026-10-25（Sysmon 原始设备读取、严格字段契约与关联状态完整性），基于当前工作目录源码整理。_
 
 GitLab source snapshots: use `-DEDR_IMONITOR=OFF` without the external SDK. To enable iMonitor, clone `https://github.com/wecooperate/iMonitorSDK.git` into `iMonitorSDK` and check out `3f3d8774808c16bb066aea0201f4bed3fb71ae07`. Source snapshots published through the GitLab API do not preserve local Git history or submodule entries.
+
+### 目录复制权限、WMI 生命周期与续读诊断（2026-10-22）
+
+- `security_log_parser.cpp` 与既有 `DcsyncDetector` 新增 Security 4662 目录复制权限访问证据（T1003.006）。订阅在来源侧限定 `ObjectServer=DS` 与 Control Access 位；保留 Subject、64 位 LogonId、对象、权限 GUID 和成功/失败结果，提供方 PID 仅为元数据。`EDR-537` 是非机器、非系统账户的 medium/alert 调查线索，不表示凭据已复制；合法同步账户也可能命中。
+- `sysmon_parser.cpp` 新增 19/20/21 的 filter、consumer、binding 生命周期，保留原生 Operation、查询、目标与两端引用。`EDR-538` 仅对 Created binding 产生 medium/alert（T1546.003）；Deleted/未知操作保留遥测，不推断进程身份或载荷执行，也不向既有 WMI 执行关联添加虚假订阅。
+- `event_log_bookmark.*` 将运行时文件/API/资源故障归为 `unavailable`，内容、身份或信任策略无效归为 `corrupt`；两者都停止订阅并保留检查点及具体错误，不自动跳到未来事件。缺少检查点仍按已有首次续读策略处理。
+
+沿用原开关：4662 需要 `enable_security_log=true`，产生 EDR-537 还需 `dcsync.enable=true`；WMI 生命周期需要 `enable_sysmon=true` 以及 Sysmon 实际采集 WmiEvent。各开关仍默认关闭。域控还需启用 Directory Service Access 审计及匹配对象 SACL；本轮未修改这些系统策略。新增规则均只告警，现有真实响应默认 dry-run 的门控保留。
+
+新增三个独立 CTest 目标：`edr_security_directory_access_tests`、`edr_dcsync_audit_tests`、`edr_sysmon_wmi_subscription_tests`，并扩展现有 bookmark 与 Security 订阅回归。设计、来源、测试和现场边界见[阶段交付记录](docs/EDR_DIRECTORY_WMI_REPLAY_2026-10-22.md)与[实现计划](docs/superpowers/plans/2026-10-22-edr-directory-wmi-replay.md)。
+
+### 显式凭据尝试与网络保护（2026-10-23）
+
+- `security_log_parser.cpp` 接入 Security 4648：严格要求原生 provider、Security channel 与显式 `Version=0`，输出 `LOGON / EXPLICIT_CREDENTIAL_LOGON`。EDR-539 为 low/log，记录显式凭据尝试，重复记录也逐条交付；事件不证明登录成功，不计入成功登录或爆破计数。原生十六进制 `ProcessId` 按 32 位 PID 校验，提供方 PID 独立保存；没有可靠创建时间或父进程证据，不据此建立进程实例或父链。
+- `defender_parser.cpp` 接入 Defender 1125/1126：分别输出 `NETWORK_PROTECTION_AUDIT`（EDR-540，low/log）与 `NETWORK_PROTECTION_BLOCKED`（EDR-541，medium/alert）。原始 `Destination`、检测 `ID`、进程名称与用户保留为证据；不解析 URL 或推断 C2、连接成功，提供方 PID 仅为元数据。
+
+沿用 `enable_security_log` / `enable_defender_log`，默认均为 `false`；无新增配置键、依赖或采集器。实际事件取决于日志读取权限、Audit Logon 与 Defender 网络保护策略，本次实现不修改这些系统策略。新增独立 CTest `edr_security_explicit_credentials_tests`、`edr_defender_network_protection_tests`；针对性运行：`ctest --test-dir build -C Release -R "explicit_credentials|network_protection" --output-on-failure`。产品自测使用原生 XML 走解析、总线、分派、生产规则和 JSONL 输出，验收状态及现场边界见[交付记录](docs/EDR_AUTH_NETWORK_2026-10-23.md)。
+
+## GitHub 发行版 1.3.2026.1020（2026-10-21 验收）
+
+本版发布源码与离线 x64 安装器使用独立 GitHub 副本构建，规则 526 条。公开副本完整 CTest 为 69 通过、1 权限跳过、0 失败，控制台 202/202；本地完整工作区的静态 TLS 样例测试不随公开副本分发。五组产品开关/脱敏矩阵、安装器配置与回滚验证、676 个默认载荷文件哈希和安装/修复/卸载/数据保留验证通过。
+
+发布验收同时修正了源码树外构建时测试规则/情报的相对路径依赖；CMake 将 fixture 配置到构建树。安装版 launcher 新增可选端口参数，验证使用系统分配端口与 IPC readiness；正式安装仍默认 127.0.0.1:8080，现有 Ghidra 进程保持运行。管理员服务、SYSTEM 启动和真实驱动加载仍未验收；可选驱动沿用 10/18 的测试签名产物。
+
+完整功能、附件与验证边界见[本版发行说明](docs/RELEASE_1.3.2026.1020.md)，下载入口为 [GitHub Release](https://github.com/dtyuiuyfgtyuiuyfcgyuio/edr/releases/tag/v1.3.2026.1020)。

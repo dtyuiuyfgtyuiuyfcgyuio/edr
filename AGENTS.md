@@ -68,7 +68,7 @@ node scripts\readme_sync_check.js
 
 ## 子代理编制（项目级 .cursor/agents/）
 
-两个适配器当前均为 34 个角色（Cursor Markdown 与 Codex TOML）；通过 `py -3.12 scripts/agent_config_check.py` 校验 name、职责正文、模型与思考强度。Codex 角色显式使用 gpt-6-luna；当前会话的手动派发需同样显式指定模型，文件存在不代表会话已重新加载。
+两个适配器当前均为 38 个角色（Cursor Markdown 与 Codex TOML）；通过 `py -3.12 scripts/agent_config_check.py` 校验 name、职责正文、模型与思考强度。Codex 角色显式使用 gpt-6-luna；当前会话的手动派发需同样显式指定模型，文件存在不代表会话已重新加载。
 
 2026-10-03 新增角色交接如下。共享 CMake/main/native_tests/Event 字段由主代理串行接线；只读角色不得修改产品或执行真实响应。
 
@@ -111,6 +111,10 @@ node scripts\readme_sync_check.js
 | `edr-rule-reload-integrity-specialist`（`edr-rule-reload-integrity-specialist.md`） | 规则内容指纹与热重载回退 | `user/rule_engine.*`、规则文件更新 / 同元数据替换、解析失败 | 覆盖分析代理的规则变更清单、检测代理的格式约束 | 指纹/重载状态与旧规则保留证据给检测、审计和构建验证代理；动作变更交规则动作安全复核代理 |
 | `edr-reporter-health-observability-specialist`（`edr-reporter-health-observability-specialist.md`） | Reporter/EventBus 丢弃与健康心跳指标 | `user/reporter.*`、`user/health_heartbeat.*` / 队列溢出、健康字段 | 遥测丢失复核代理的窗口、health/reporter 配置 | 只读计数契约与字段交 telemetry-contract、审计和构建代理；不改变检测/响应开关 |
 | `edr-native-audit-replay-verifier`（`edr-native-audit-replay-verifier.md`） | 原生三类 JSONL 启动全历史验链 | `user/alerter.*`、`user/incident_store.*`、`user/response_server.*` / 续链、断尾、篡改 | 审计链恢复代理的策略、审计格式与 requestId/action/outcome 契约 | 首次失败位置、可续写/停止判定和回归测试交审计、响应及主代理；不执行处置 |
+| `edr-behavior-baseline-specialist`（`edr-behavior-baseline-specialist.md`） | 行为基线 detector 与专属测试 | `user/behavior_baseline_detector.*` / 训练、污染、分值 | 配置/规则/事件字段契约与覆盖清单 | detector 与专属测试由本角色负责；config/rules/Event/main/CMake 仅提交契约和 wiring_requests，由主代理交对应 owner 串行修改；持久化证据交基线完整性复核 |
+| `edr-baseline-persistence-integrity-reviewer`（`edr-baseline-persistence-integrity-reviewer.md`） | 只读复核基线 JSON 原子替换、外部临时文件、损坏与漂移拒绝 | `Save`/`Load`/`Serialize` 与并发保存回归 / 基线路径、格式、容量上限变化 | 基线代理的格式变更说明、损坏样例 | 失败行号与反例交基线代理，测试缺口交 build-verifier，共性话题交审计链恢复 |
+| `edr-rule-lint-gate-specialist`（`edr-rule-lint-gate-specialist.md`） | 启动规则检查策略与专属测试 | 启动路径、现有 lint API / D06 缺口 | 生产规则与 `edr-rule-validation-gate-specialist` 的 lint 契约 | 启动策略、测试与 wiring_requests 交主代理；lint 实现、正式目标、历史编号、CI/CTest 归规则校验门禁代理；共享 main/CMake 接线由主代理串行完成 |
+| `edr-console-query-streaming-specialist`（`edr-console-query-streaming-specialist.md`） | incident/审计查询的有界流式读取 | `console/incidents.js`、`console/audit_chain.js` / A06/A07 缺口、同步读阻塞 | 只读路由、LIMITS、完整性复核证据 | 读取策略交 console-api，分页契约交 ledger-scalability，阻断状态交 incident-readback |
 
 协作流转：`edr-detection-specialist` →（`rule IDs/severity`）→ `edr-response-specialist` →（`requestId/action/outcome`）→ `edr-audit-specialist`；`edr-rule-coverage-analyst` → `candidates` → `edr-detection-specialist`；`edr-integration-wirer` 消费 `edr-detection-specialist` 的 `wiring_requests`；`edr-build-verifier` 为所有人做门禁收口，通过后 `edr-docs-sync` 再收尾 `README`；`edr-console-api-specialist` 负责非响应控制台路由并与 `edr-response-specialist` 按 `/api/response/*` 行区间协作；`edr-driver-specialist` 负责 `driver/` 与 `common/` 线格式并将新事件类型交 `edr-detection-specialist` 解析。
 
@@ -125,3 +129,7 @@ node scripts\readme_sync_check.js
 缺口审查流转：`edr-telemetry-loss-reviewer` 用健康和丢弃指标标注检测不可用窗口；`edr-preaction-evidence-specialist` 在响应代理授权后核对“身份/策略→持久化 attempt→证据钩子→动作→outcome”的顺序；`edr-audit-chain-recovery-specialist` 消费完整性复核代理的损坏证据后决定安全续写或停止，并把状态交响应与审计代理。三者的产出由主代理合并进能力缺口清单，交构建验证代理复核。
 
 本轮专责交接：`edr-rule-action-safety-reviewer` 对破坏性规则给出“仅告警/可评估处置/必须阻断”建议，检测代理负责改规则，响应代理核对真实门控；`edr-system-path-policy-specialist` 把实际系统根、拒绝理由和残余竞态交响应、隔离、审计代理；`edr-incident-readback-integrity-specialist` 把损坏文件的行号和查询阻断状态交控制台 API 与审计链恢复代理，编排代理不得将未经验证的 incident 当作处置依据。
+
+2026-10-11 新增角色交接如下（行为基线与两项缺口收口）。共享 CMake/main/native_tests/Event 字段由主代理串行接线；只读角色不得修改产品或执行真实响应。
+
+行为基线与查询流转：`edr-behavior-baseline-specialist` 只拥有 detector 与专属测试，配置、规则、事件字段及 main/CMake 只交契约和 wiring_requests，由主代理交对应 owner 串行接线；字段契约交 `edr-rule-coverage-analyst` 与 `edr-detection-specialist`，`edr-baseline-persistence-integrity-reviewer` 独立只读复核基线文件原子性、漂移与 fail-closed 加载并把反例交回基线代理。`edr-rule-lint-gate-specialist` 只负责启动检查策略、专属测试与接线方案；lint 实现、正式目标和 CI/CTest 由 `edr-rule-validation-gate-specialist` 负责，共享 main/CMake 接线由主代理串行完成。`edr-console-query-streaming-specialist` 只改控制台读取路径，窗口与不完整状态显式返回，链完整性 503 契约交 `edr-incident-readback-integrity-specialist` 保持。新角色的 effort 分别为 high / xhigh / high / high。

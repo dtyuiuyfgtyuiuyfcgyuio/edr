@@ -170,8 +170,12 @@ private:
         if (!ParseDnsEtwEvent(header.EventDescriptor.Id,
                 header.EventDescriptor.Version, header.ProcessId,
                 static_cast<uint64_t>(header.TimeStamp.QuadPart), read, event)) return;
-        const std::string image = ResolveProcessImagePath(event.pid);
-        if (!image.empty()) event.fields[field::kImage] = image;
+        std::string image;
+        uint64_t startTime = 0;
+        if (ResolveProcessContext(event.pid, event.ts100ns, image, startTime)) {
+            event.fields[field::kImage] = std::move(image);
+            event.processStartTime100ns = startTime;
+        }
         m_bus->Push(event);
     }
 

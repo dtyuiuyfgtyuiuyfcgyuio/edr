@@ -4,12 +4,37 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { LIMITS, createRuntime, readJsonLinesTail } = require('./server');
+const { LIMITS, createRuntime, readJsonLinesTail, readJsonLinesTailAsync } = require('./server');
 const { frame, parseFrame } = require('./response_client');
 const { RESPONSE_AUDIT_STATUSES_BY_ACTION } = require('./response_statuses');
 const { appendChainedRecord } = require('./audit_chain');
 
 const quietLogger = { log() {}, warn() {}, error() {} };
+
+// Test a native loopback HTTP server without Fetch's browser port denylist.
+// Windows listen(0) may assign a restricted browser port; no retry/rebind is
+// needed because node:http supports the server's actual assigned address.
+function localHttpRequest(url, { method = 'GET', headers, body } = {}) {
+    return new Promise((resolve, reject) => {
+        const request = http.request(url, { method, headers }, response => {
+            const chunks = [];
+            response.on('data', chunk => chunks.push(chunk));
+            response.on('error', reject);
+            response.on('end', () => {
+                try {
+                    const emptyBody = [204, 205, 304].includes(response.statusCode);
+                    resolve(new Response(emptyBody ? null : Buffer.concat(chunks), {
+                        status: response.statusCode,
+                        statusText: response.statusMessage,
+                        headers: response.headers,
+                    }));
+                } catch (error) { reject(error); }
+            });
+        });
+        request.on('error', reject);
+        request.end(body);
+    });
+}
 
 test('response binary frame authenticates exact payload bytes', () => {
     const key = Buffer.alloc(32, 0x5a);
@@ -29,7 +54,7 @@ async function fixture(t, env = {}, options = {}) {
         fs.rmSync(dataDir, { recursive: true, force: true });
     });
     const base = `http://127.0.0.1:${runtime.server.address().port}`;
-    const send = (url, { key, body, ...options } = {}) => fetch(`${base}${url}`, {
+    const send = (url, { key, body, ...options } = {}) => localHttpRequest(`${base}${url}`, {
         ...options,
         headers: {
             ...(body === undefined ? {} : { 'content-type': 'application/json' }),
@@ -147,6 +172,93 @@ test('all incident routes fail closed when replay crosses the record ceiling', a
     }
 });
 
+test('incident query window includes states beyond the former 1000-result cap', async t => {
+    const runtime = await fixture(t, { EDR_READ_API_KEY: 'reader' });
+    const file = path.join(runtime.dataDir, 'incidents.jsonl');
+    const rows = Array.from({ length: 1005 }, (_, index) => JSON.stringify({
+        id: `case-${index}`,
+        kind: 'open',
+        severity: index === 0 ? 'critical' : 'low',
+        host: index === 0 ? 'old-host' : `host-${index}`,
+        lastSeen100ns: index,
+    }));
+    fs.writeFileSync(file, `${rows.join('\n')}\n`);
+
+    const all = await (await runtime.send('/api/incidents?limit=1000', { key: 'reader' })).json();
+    assert.equal(all.total, 1005);
+    assert.equal(all.summary.total, 1005);
+    assert.equal(all.incidents.length, 1000);
+    assert.equal(all.completeness.status, 'complete');
+    const lastPage = await (await runtime.send('/api/incidents?limit=1000&offset=1000', { key: 'reader' })).json();
+    assert.equal(lastPage.total, 1005);
+    assert.equal(lastPage.incidents.length, 5);
+    assert.equal(lastPage.incidents.at(-1).id, 'case-0');
+    const summary = await (await runtime.send('/api/incidents/summary', { key: 'reader' })).json();
+    assert.equal(summary.total, 1005);
+    assert.equal(summary.completeness.status, 'complete');
+
+    const filtered = await (await runtime.send('/api/incidents?severity=critical', { key: 'reader' })).json();
+    assert.equal(filtered.total, 1);
+    assert.equal(filtered.incidents[0].id, 'case-0');
+
+    const detail = await runtime.send('/api/incidents/case-0', { key: 'reader' });
+    assert.equal(detail.status, 200);
+    assert.equal((await detail.json()).incident.id, 'case-0');
+});
+
+test('incident q filter totals, summary, and pagination include matches beyond 200', async t => {
+    const runtime = await fixture(t, { EDR_READ_API_KEY: 'reader' });
+    const file = path.join(runtime.dataDir, 'incidents.jsonl');
+    const rows = Array.from({ length: 250 }, (_, index) => JSON.stringify({
+        id: `search-case-${index}`,
+        kind: 'open',
+        severity: 'medium',
+        host: `shared-host-${index}`,
+        lastSeen100ns: index,
+    }));
+    fs.writeFileSync(file, `${rows.join('\n')}\n`);
+
+    const firstPage = await (await runtime.send('/api/incidents?q=shared&limit=50', { key: 'reader' })).json();
+    assert.equal(firstPage.total, 250);
+    assert.equal(firstPage.summary.total, 250);
+    assert.equal(firstPage.summary.bySeverity.medium, 250);
+    assert.equal(firstPage.completeness.status, 'complete');
+    assert.equal(firstPage.incidents.length, 50);
+
+    const afterFormerCap = await (await runtime.send('/api/incidents?q=shared&limit=50&offset=200', { key: 'reader' })).json();
+    assert.equal(afterFormerCap.total, 250);
+    assert.equal(afterFormerCap.summary.total, 250);
+    assert.equal(afterFormerCap.completeness.status, 'complete');
+    assert.equal(afterFormerCap.incidents.length, 50);
+    assert.equal(afterFormerCap.incidents[0].id, 'search-case-49');
+    assert.equal(afterFormerCap.incidents.at(-1).id, 'search-case-0');
+});
+
+test('audit chain verification endpoint reports bounded stream limit failures', async t => {
+    const runtime = await fixture(t, { EDR_READ_API_KEY: 'reader' });
+    const file = path.join(runtime.dataDir, 'alerts.jsonl');
+    appendChainedRecord(file, { rule: 'small-record' });
+    const verifiedResponse = await runtime.send('/api/audit/chain/verify?file=alerts', { key: 'reader' });
+    assert.equal(verifiedResponse.status, 200);
+    const verified = await verifiedResponse.json();
+    assert.equal(verified.status, 'verified');
+    assert.equal(verified.valid, true);
+    assert.equal(verified.total, 1);
+    assert.equal(verified.legacyPrefix, 0);
+    assert.ok(Array.isArray(verified.issues));
+
+    fs.writeFileSync(file, `${JSON.stringify({ rule: 'too-large', value: 'x'.repeat(70 * 1024) })}\n`);
+
+    const response = await runtime.send('/api/audit/chain/verify?file=alerts', { key: 'reader' });
+    assert.equal(response.status, 503);
+    const body = await response.json();
+    assert.equal(body.status, 'limit_exceeded');
+    assert.equal(body.limit, 'record_bytes');
+    assert.equal(body.valid, false);
+    assert.equal(body.total, 0);
+    assert.ok(Array.isArray(body.issues));
+});
+
 test('role keys are separate, legacy fallback works, and query keys are rejected', async t => {
     const runtime = await fixture(t, {
         EDR_INGEST_API_KEY: 'ingest-secret',
@@ -187,12 +299,12 @@ test('legacy ruleId records load as canonical rule and conflicting schemas fail'
         fs.rmSync(dataDir, { recursive: true, force: true });
     });
     const base = `http://127.0.0.1:${runtime.server.address().port}`;
-    const loaded = await (await fetch(`${base}/api/alerts`)).json();
+    const loaded = await (await localHttpRequest(`${base}/api/alerts`)).json();
     assert.equal(loaded.alerts[0].rule, 'EDR-OLD');
     assert.equal('ruleId' in loaded.alerts[0], false);
     assert.equal(loaded.total >= 1, true);
     const before = fs.readFileSync(path.join(dataDir, 'alerts.jsonl'), 'utf8');
-    const conflict = await fetch(`${base}/ingest`, {
+    const conflict = await localHttpRequest(`${base}/ingest`, {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ rule: 'NEW', ruleId: 'OLD', severity: 'high' }),
     });
@@ -301,7 +413,7 @@ test('alert triage is admin-only, exact, durable, and reflected in alert statist
     assert.equal((await runtime.send('/api/alerts/alert-does-not-exist/triage', {
         method: 'PATCH', key: 'admin-key', body: { status: 'resolved' },
     })).status, 404);
-    const duplicate = await fetch(`${runtime.base}/api/alerts/${created.caseId}/triage`, {
+    const duplicate = await localHttpRequest(`${runtime.base}/api/alerts/${created.caseId}/triage`, {
         method: 'PATCH',
         headers: { 'content-type': 'application/json', 'x-api-key': 'admin-key' },
         body: '{"status":"investigating","status":"resolved"}',
@@ -345,7 +457,7 @@ test('triage state and stable case identity survive a console restart', async t 
     const first = createRuntime({ dataDir, env, logger: quietLogger });
     await first.start(0, '127.0.0.1');
     const firstBase = `http://127.0.0.1:${first.server.address().port}`;
-    const ingest = await fetch(`${firstBase}/ingest`, {
+    const ingest = await localHttpRequest(`${firstBase}/ingest`, {
         method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'sensor-key' },
         body: JSON.stringify({
             id: 'restart-alert', rule: 'EDR-RESTART', severity: 'high',
@@ -353,7 +465,7 @@ test('triage state and stable case identity survive a console restart', async t 
         }),
     });
     const caseId = (await ingest.json()).alert.caseId;
-    await fetch(`${firstBase}/api/alerts/${caseId}/triage`, {
+    await localHttpRequest(`${firstBase}/api/alerts/${caseId}/triage`, {
         method: 'PATCH', headers: { 'content-type': 'application/json', 'x-api-key': 'admin-key' },
         body: JSON.stringify({ status: 'false_positive', note: 'Known administrator activity.' }),
     });
@@ -363,7 +475,7 @@ test('triage state and stable case identity survive a console restart', async t 
     await second.start(0, '127.0.0.1');
     t.after(() => new Promise(resolve => second.server.close(resolve)));
     const secondBase = `http://127.0.0.1:${second.server.address().port}`;
-    const alerts = await (await fetch(`${secondBase}/api/alerts`, { headers: { 'x-api-key': 'read-key' } })).json();
+    const alerts = await (await localHttpRequest(`${secondBase}/api/alerts`, { headers: { 'x-api-key': 'read-key' } })).json();
     assert.equal(alerts.alerts[0].caseId, caseId);
     assert.equal(alerts.alerts[0].triage.status, 'false_positive');
     assert.equal(alerts.alerts[0].triage.note, 'Known administrator activity.');
@@ -796,9 +908,174 @@ test('delete_file is forced dry-run, validates target sha256, and mirrors quaran
     assert.ok(audit.some(entry => entry.action === 'delete_file' && entry.effective_mode === 'dry_run'));
 });
 
+test('delete_file dry branch refuses native dispatch when delete_file capability is real', async t => {
+    const calls = [];
+    const fake = {
+        async readiness() {
+            return { ok: true, effective_mode: 'dry_run', status: 'ready',
+                capabilities: { delete_file: 'real' },
+                audit: { available: true, pending: false, writable: true } };
+        },
+        async deleteFile(value) {
+            calls.push(['deleteFile', value]);
+            return { ok: true, effective_mode: 'real', status: 'deleted',
+                path: value.target.path, deleted: true, win32_error: 0, requestId: 'native-d' };
+        },
+    };
+    const runtime = await fixture(t, {
+        EDR_ADMIN_API_KEY: 'admin-secret', EDR_RESPONSE_CHANNEL_ENABLE: 'true',
+    }, { responseClient: fake });
+    const response = await runtime.send('/api/response/delete_file', {
+        method: 'POST', key: 'admin-secret',
+        body: { reason: 'capability drift', target: { path: 'C:\\sample.exe', sha256: 'a'.repeat(64) } },
+    });
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.effective_mode, 'dry_run');
+    assert.equal(body.status, 'local_only');
+    assert.deepEqual(calls, []);
+    const audit = fs.readFileSync(path.join(runtime.dataDir, 'audit.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+    assert.deepEqual(audit.filter(entry => entry.action === 'delete_file').map(entry => entry.status), ['local_only']);
+});
+
+test('delete_file dry branch dispatches only after native dry-run capability is confirmed', async t => {
+    const calls = [];
+    const fake = {
+        async readiness() {
+            return { ok: true, effective_mode: 'dry_run', status: 'ready',
+                capabilities: { delete_file: 'dry_run' },
+                audit: { available: true, pending: false, writable: true } };
+        },
+        async deleteFile(value) {
+            calls.push(['deleteFile', value]);
+            return { ok: true, effective_mode: 'dry_run', status: 'accepted',
+                path: value.target.path, deleted: false, win32_error: 0, requestId: 'native-d' };
+        },
+    };
+    const runtime = await fixture(t, {
+        EDR_ADMIN_API_KEY: 'admin-secret', EDR_RESPONSE_CHANNEL_ENABLE: 'true',
+    }, { responseClient: fake });
+    const response = await runtime.send('/api/response/delete_file', {
+        method: 'POST', key: 'admin-secret',
+        body: { reason: 'dry-run check', target: { path: 'C:\\sample.exe', sha256: 'a'.repeat(64) } },
+    });
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.equal(body.effective_mode, 'dry_run');
+    assert.equal(body.status, 'accepted');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0][0], 'deleteFile');
+});
+
+test('delete_file dry branch fails closed when native delete_file capability is unknown', async t => {
+    const calls = [];
+    const fake = {
+        async readiness() { return { ok: true, effective_mode: 'dry_run', status: 'ready' }; },
+        async deleteFile() { calls.push('deleteFile'); },
+    };
+    const runtime = await fixture(t, {
+        EDR_ADMIN_API_KEY: 'admin-secret', EDR_RESPONSE_CHANNEL_ENABLE: 'true',
+    }, { responseClient: fake });
+    const response = await runtime.send('/api/response/delete_file', {
+        method: 'POST', key: 'admin-secret',
+        body: { reason: 'unknown capability', target: { path: 'C:\\sample.exe', sha256: 'a'.repeat(64) } },
+    });
+    assert.equal(response.status, 503);
+    const body = await response.json();
+    assert.equal(body.ok, false);
+    assert.equal(body.status, 'native_not_ready');
+    assert.deepEqual(calls, []);
+});
+
+test('suspend/resume dry branch refuses native dispatch when the native capability is real', async t => {
+    for (const action of ['suspend', 'resume']) {
+        const calls = [];
+        const fake = {
+            async readiness() {
+                return { ok: true, effective_mode: 'dry_run', status: 'ready',
+                    capabilities: { suspend: 'real', resume: 'real' },
+                    audit: { available: true, pending: false, writable: true } };
+            },
+        };
+        fake[action] = async value => {
+            calls.push([action, value]);
+            return { ok: true, effective_mode: 'real',
+                status: action === 'suspend' ? 'suspended' : 'resumed', win32_error: 0 };
+        };
+        const runtime = await fixture(t, {
+            EDR_ADMIN_API_KEY: 'admin-secret', EDR_RESPONSE_CHANNEL_ENABLE: 'true',
+        }, { responseClient: fake });
+        const response = await runtime.send(`/api/response/${action}`, {
+            method: 'POST', key: 'admin-secret',
+            body: { reason: 'capability drift', target: { pid: 1234, createTime100ns: '123' } },
+        });
+        assert.equal(response.status, 200, action);
+        const body = await response.json();
+        assert.equal(body.ok, true, action);
+        assert.equal(body.effective_mode, 'dry_run', action);
+        assert.equal(body.status, 'local_only', action);
+        assert.deepEqual(calls, [], action);
+        const audit = fs.readFileSync(path.join(runtime.dataDir, 'audit.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+        assert.deepEqual(audit.filter(entry => entry.action === action).map(entry => entry.status), ['local_only'], action);
+    }
+});
+
+test('suspend/resume dry branch dispatches only after native dry-run capability is confirmed', async t => {
+    for (const action of ['suspend', 'resume']) {
+        const calls = [];
+        const fake = {
+            async readiness() {
+                return { ok: true, effective_mode: 'dry_run', status: 'ready',
+                    capabilities: { suspend: 'dry_run', resume: 'dry_run' },
+                    audit: { available: true, pending: false, writable: true } };
+            },
+        };
+        fake[action] = async value => {
+            calls.push([action, value]);
+            return { ok: true, effective_mode: 'dry_run', status: 'accepted', win32_error: 0 };
+        };
+        const runtime = await fixture(t, {
+            EDR_ADMIN_API_KEY: 'admin-secret', EDR_RESPONSE_CHANNEL_ENABLE: 'true',
+        }, { responseClient: fake });
+        const response = await runtime.send(`/api/response/${action}`, {
+            method: 'POST', key: 'admin-secret',
+            body: { reason: 'dry-run check', target: { pid: 1234, createTime100ns: '123' } },
+        });
+        assert.equal(response.status, 200, action);
+        const body = await response.json();
+        assert.equal(body.effective_mode, 'dry_run', action);
+        assert.equal(body.status, 'accepted', action);
+        assert.equal(calls.length, 1, action);
+        assert.equal(calls[0][0], action, action);
+    }
+});
+
+test('suspend/resume dry branch fails closed when the native capability is unknown', async t => {
+    for (const action of ['suspend', 'resume']) {
+        const calls = [];
+        const fake = {
+            async readiness() { return { ok: true, effective_mode: 'dry_run', status: 'ready' }; },
+        };
+        fake[action] = async () => { calls.push(action); };
+        const runtime = await fixture(t, {
+            EDR_ADMIN_API_KEY: 'admin-secret', EDR_RESPONSE_CHANNEL_ENABLE: 'true',
+        }, { responseClient: fake });
+        const response = await runtime.send(`/api/response/${action}`, {
+            method: 'POST', key: 'admin-secret',
+            body: { reason: 'unknown capability', target: { pid: 1234, createTime100ns: '123' } },
+        });
+        assert.equal(response.status, 503, action);
+        const body = await response.json();
+        assert.equal(body.ok, false, action);
+        assert.equal(body.status, 'native_not_ready', action);
+        assert.deepEqual(calls, [], action);
+    }
+});
+
 test('response API rejects duplicate JSON keys', async t => {
     const runtime = await fixture(t, { EDR_ADMIN_API_KEY: 'admin-secret' });
-    const response = await fetch(`${runtime.base}/api/response/terminate`, {
+    const response = await localHttpRequest(`${runtime.base}/api/response/terminate`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-api-key': 'admin-secret' },
         body: '{"reason":"one","reason":"two","target":{"pid":10,"createTime100ns":"123"}}',
@@ -968,6 +1245,105 @@ test('bounded audit tail reader limits bytes and reports UTF-8, oversized, and c
     assert.equal(result.truncated_tail, true);
 });
 
+test('async audit tail reader preserves bounded tail parsing semantics', async t => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'edr-console-audit-async-tail-'));
+    const file = path.join(dataDir, 'audit.jsonl');
+    t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+    const content = Buffer.concat([
+        Buffer.from(`${JSON.stringify({ action: 'old' })}\n`, 'utf8'),
+        Buffer.from(`${JSON.stringify({ action: 'new', reason: '边界' })}\r\n{bad}\n`, 'utf8'),
+        Buffer.from([0xff, 0xfe, 0x0a]),
+        Buffer.from(`{"oversized":"${'x'.repeat(200)}"}\n{"truncated":`, 'utf8'),
+    ]);
+    fs.writeFileSync(file, content);
+    const options = { maxBytes: 4096, maxLineBytes: 128, maxRecords: 20, maxPhysicalLines: 50 };
+    assert.deepEqual(await readJsonLinesTailAsync(file, options), readJsonLinesTail(file, options));
+});
+
+test('async audit tail reader rejects a file that changes after its captured snapshot', async t => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'edr-console-audit-snapshot-'));
+    const file = path.join(dataDir, 'audit.jsonl');
+    t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+    fs.writeFileSync(file, `${JSON.stringify({ action: 'before' })}\n`);
+    const promisesFs = require('node:fs/promises');
+    const originalOpen = promisesFs.open;
+    promisesFs.open = async (...args) => {
+        const handle = await originalOpen(...args);
+        if (args[0] !== file) return handle;
+        const originalRead = handle.read.bind(handle);
+        let changed = false;
+        handle.read = async (...readArgs) => {
+            const result = await originalRead(...readArgs);
+            if (!changed) {
+                changed = true;
+                fs.appendFileSync(file, `${JSON.stringify({ action: 'after' })}\n`);
+            }
+            return result;
+        };
+        return handle;
+    };
+    try {
+        await assert.rejects(readJsonLinesTailAsync(file), error =>
+            error.code === 'EDR_AUDIT_SNAPSHOT_CHANGED');
+    } finally {
+        promisesFs.open = originalOpen;
+    }
+});
+
+test('async audit tail reader rejects a short read instead of returning partial records', async t => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'edr-console-audit-short-read-'));
+    const file = path.join(dataDir, 'audit.jsonl');
+    t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+    fs.writeFileSync(file, `${JSON.stringify({ action: 'record' })}\n`);
+    const promisesFs = require('node:fs/promises');
+    const originalOpen = promisesFs.open;
+    promisesFs.open = async (...args) => {
+        const handle = await originalOpen(...args);
+        if (args[0] === file) handle.read = async () => ({ bytesRead: 0, buffer: Buffer.alloc(0) });
+        return handle;
+    };
+    try {
+        await assert.rejects(readJsonLinesTailAsync(file), error =>
+            error.code === 'EDR_AUDIT_SHORT_READ');
+    } finally {
+        promisesFs.open = originalOpen;
+    }
+});
+
+test('response audit route returns unavailable for an unreadable ledger path', async t => {
+    const runtime = await fixture(t, { EDR_ADMIN_API_KEY: 'admin-key' });
+    fs.mkdirSync(runtime.files.audit);
+    const response = await runtime.send('/api/response/audit', { key: 'admin-key' });
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), {
+        error: 'response audit ledger unavailable', status: 'unavailable',
+    });
+});
+
+test('response audit async scan yields while parsing a large captured window', async t => {
+    const records = Array.from({ length: 20000 }, (_, index) => JSON.stringify({
+        timestamp: `2026-07-30T12:${String(Math.floor(index / 60) % 60).padStart(2, '0')}:${String(index % 60).padStart(2, '0')}.000Z`,
+        action: 'terminate', status: 'planned', reason: `record-${index}`,
+    }));
+    const runtime = await fixture(t, { EDR_ADMIN_API_KEY: 'admin-key' });
+    fs.writeFileSync(path.join(runtime.dataDir, 'audit.jsonl'), `${records.join('\n')}\n`);
+
+    let ticks = 0;
+    const timer = setInterval(() => { ticks += 1; }, 0);
+    let response;
+    try {
+        response = await runtime.send('/api/response/audit?limit=1000', { key: 'admin-key' });
+    } finally {
+        clearInterval(timer);
+    }
+    const responseText = await response.text();
+    assert.equal(response.status, 200, responseText);
+    const body = JSON.parse(responseText);
+    assert.equal(body.total, 20000);
+    assert.equal(body.records.length, 1000);
+    assert.ok(ticks > 0, 'the event loop should run while reading and parsing the audit window');
+});
+
 test('response audit API scans a bounded tail of a sparse large ledger', async t => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'edr-console-audit-sparse-'));
     const file = path.join(dataDir, 'audit.jsonl');
@@ -990,7 +1366,7 @@ test('response audit API scans a bounded tail of a sparse large ledger', async t
         await new Promise(resolve => runtime.server.close(resolve));
         fs.rmSync(dataDir, { recursive: true, force: true });
     });
-    const response = await fetch(
+    const response = await localHttpRequest(
         `http://127.0.0.1:${runtime.server.address().port}/api/response/audit`,
         { headers: { 'x-api-key': 'admin-key' } });
     assert.equal(response.status, 200);
@@ -1106,7 +1482,7 @@ test('stats health aggregates endpoint state, risk, and critical endpoints', asy
         fs.rmSync(dataDir, { recursive: true, force: true });
     });
     const base = `http://127.0.0.1:${runtime.server.address().port}`;
-    const send = (url, { key, body, ...options } = {}) => fetch(`${base}${url}`, {
+    const send = (url, { key, body, ...options } = {}) => localHttpRequest(`${base}${url}`, {
         ...options,
         headers: {
             ...(body === undefined ? {} : { 'content-type': 'application/json' }),
@@ -1326,7 +1702,7 @@ test('batch triage updates many alerts and reports missing cases', async t => {
     assert.equal((await runtime.send('/api/alerts/triage/batch', {
         method: 'POST', key: 'admin-key', body: { caseIds: [first.caseId], status: 'bogus' },
     })).status, 400);
-    const duplicate = await fetch(`${runtime.base}/api/alerts/triage/batch`, {
+    const duplicate = await localHttpRequest(`${runtime.base}/api/alerts/triage/batch`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-api-key': 'admin-key' },
         body: '{"caseIds":["x"],"status":"resolved","status":"resolved"}',
@@ -1383,7 +1759,7 @@ test('health endpoint is unauthenticated and reports liveness', async t => {
         EDR_READ_API_KEY: 'read-key',
         EDR_ADMIN_API_KEY: 'admin-key',
     });
-    const res = await fetch(`${runtime.base}/api/health`);
+    const res = await localHttpRequest(`${runtime.base}/api/health`);
     assert.equal(res.status, 200);
     const body = await res.json();
     assert.equal(body.status, 'ok');
@@ -1415,7 +1791,7 @@ test('alert export supports assignee, priority, rule, and time filters', async t
     const res = await runtime.send('/api/export/alerts?assignee=carol', { key: 'read-key' });
     assert.equal(res.status, 200);
     const csv = await res.text();
-    /* fetch().text() decodes UTF-8 and consumes the BOM; the server emits
+    /* localHttpRequest().text() decodes UTF-8 and consumes the BOM; the server emits
      * \uFEFF for Excel compatibility, so accept both forms. */
     assert.ok(csv.startsWith('timestamp,rule') || csv.startsWith('\uFEFFtimestamp,rule'));
     assert.ok(csv.includes('EDR-EXPORT-A'));

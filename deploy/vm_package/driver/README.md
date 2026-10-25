@@ -23,7 +23,7 @@ requires:
 
 ## Deploy (manual, in the VM, as Administrator)
 ```powershell
-cd C:\Users\vboxuser\edrvm\driver      # or wherever the package landed
+cd C:\Users\<VM-user>\edrvm\driver      # or wherever the package landed
 .\install_load_verify.ps1
 # If test-signing was previously OFF, reboot, then re-run (steps 4-6).
 ```

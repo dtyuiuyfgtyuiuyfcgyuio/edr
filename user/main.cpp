@@ -30,6 +30,8 @@
 #include "auto_responder.h"
 #include "c2_beacon_detector.h"
 #include "dns_beacon_detector.h"
+#include "dns_failure_detector.h"
+#include "behavior_baseline_detector.h"
 #include "lateral_movement_detector.h"
 #include "port_scan_detector.h"
 #include "persistence_chain_detector.h"
@@ -50,6 +52,8 @@
 #include "ransom_burst_detector.h"
 #include "collector_rdp.h"
 #include "logon_brute_force_detector.h"
+#include "logon_success_detector.h"
+#include "ntlm_validation_detector.h"
 #include "password_spray_detector.h"
 #include "kerberoast_detector.h"
 #include "process_hollowing_detector.h"
@@ -180,6 +184,9 @@
 #include "credential_dumping_detector.h"
 #include "data_exfiltration_detector.h"
 #include "privilege_escalation_detector.h"
+#include "sysmon_parser.h"
+#include "security_log_parser.h"
+#include "defender_parser.h"
 #include "ntlm_relay_detector.h"
 #include "browser_theft_detector.h"
 #include "browser_extension_detector.h"
@@ -223,6 +230,7 @@
 #include "security_baseline.h"
 #include "system_snapshot.h"
 #include "triage_pack.h"
+#include "ioc_sweep.h"
 #include "edr_event.h"
 #include "event_bus.h"
 #include "reporter.h"
@@ -249,10 +257,14 @@ public:
     C2BeaconDetector* c2beacon = nullptr;
     RansomBurstDetector* ransom = nullptr;
     LogonBruteForceDetector* logonBrute = nullptr;
+    LogonSuccessDetector* logonSuccess = nullptr;
+    NtlmValidationDetector* ntlmValidation = nullptr;
     PasswordSprayDetector* passwordSpray = nullptr;
     KerberoastDetector* kerberoast = nullptr;
     ProcessHollowingDetector* hollowing = nullptr;
     DnsBeaconDetector* dnsBeacon = nullptr;
+    DnsFailureDetector* dnsFailure = nullptr;
+    BehaviorBaselineDetector* behaviorBaseline = nullptr;
     LateralMovementDetector* lateralMove = nullptr;
     PortScanDetector* portScan = nullptr;
     PersistenceChainDetector* persistChain = nullptr;
@@ -414,10 +426,7 @@ public:
         DispatchTimingScope duration(timing, event.type);
         if (DeliverReportOnlyEvent(event, reporter, redact, rules)) return;
         // Add process tree enrichment
-        if (processTree && event.pid > 0) {
-            processTree->AddParentChild(event.ppid, event.pid,
-                event.fields.count("image") ? event.fields.at("image") : "");
-        }
+        if (processTree) processTree->Observe(event);
 
         const bool scanWithAmsi = amsi && amsi->IsEligible(event);
         const bool enrichWithBehavior =
@@ -432,6 +441,10 @@ public:
             ransom && ransom->Inspects(event.type);
         const bool enrichWithLogonBrute =
             logonBrute && logonBrute->Inspects(event.type);
+        const bool enrichWithLogonSuccess =
+            logonSuccess && logonSuccess->Inspects(event.type);
+        const bool enrichWithNtlmValidation =
+            ntlmValidation && ntlmValidation->Inspects(event.type);
         const bool enrichWithPasswordSpray =
             passwordSpray && passwordSpray->Inspects(event.type);
         const bool enrichWithKerberoast =
@@ -440,6 +453,10 @@ public:
             hollowing && hollowing->Inspects(event.type);
         const bool enrichWithDnsBeacon =
             dnsBeacon && dnsBeacon->Inspects(event.type);
+        const bool enrichWithDnsFailure =
+            dnsFailure && dnsFailure->Inspects(event.type);
+        const bool enrichWithBehaviorBaseline =
+            behaviorBaseline && behaviorBaseline->Inspects(event.type);
         const bool enrichWithLateralMove =
             lateralMove && lateralMove->Inspects(event.type);
         const bool enrichWithPortScan =
@@ -752,9 +769,9 @@ public:
             usbExfil && usbExfil->Inspects(event.type);
        if (scanWithAmsi || silverfox || enrichWithBehavior ||
             enrichWithInjector || enrichWithAttacker || enrichWithC2Beacon ||
-            enrichWithRansom || enrichWithLogonBrute ||
+            enrichWithRansom || enrichWithLogonBrute || enrichWithLogonSuccess || enrichWithNtlmValidation ||
             enrichWithPasswordSpray || enrichWithKerberoast ||
-            enrichWithHollowing || enrichWithDnsBeacon || enrichWithLateralMove ||
+            enrichWithHollowing || enrichWithDnsBeacon || enrichWithDnsFailure || enrichWithBehaviorBaseline || enrichWithLateralMove ||
             enrichWithPortScan ||
             enrichWithPersistChain || enrichWithLolbin || enrichWithLolbinChain ||
             enrichWithPowerShellDownloadExecute || enrichWithDllHijack ||
@@ -851,6 +868,10 @@ public:
                 ransom->Enrich(enriched);
             if (enrichWithLogonBrute)
                 logonBrute->Enrich(enriched);
+            if (enrichWithLogonSuccess)
+                logonSuccess->Enrich(enriched);
+            if (enrichWithNtlmValidation)
+                ntlmValidation->Enrich(enriched);
             if (enrichWithPasswordSpray)
                 passwordSpray->Enrich(enriched);
             if (enrichWithKerberoast)
@@ -859,6 +880,10 @@ public:
                 hollowing->Enrich(enriched);
             if (enrichWithDnsBeacon)
                 dnsBeacon->Enrich(enriched);
+            if (enrichWithDnsFailure)
+                dnsFailure->Enrich(enriched);
+            if (enrichWithBehaviorBaseline)
+                behaviorBaseline->Enrich(enriched);
             if (enrichWithLateralMove)
                 lateralMove->Enrich(enriched);
             if (enrichWithPortScan)
@@ -1257,9 +1282,32 @@ struct Options {
     bool rulesGiven = false;
     std::string rulesPath;
     char action = 0; /* 0 = run, 'I' = install-service, 'U' = uninstall-service,
-                        'B' = security baseline, 'T' = triage pack */
+                        'B' = security baseline, 'T' = triage pack,
+                        'C' = IOC file sweep */
     std::string triageOut;
+    /* --ioc-scan is repeatable; each occurrence adds one sweep root. */
+    std::vector<std::wstring> iocScanRoots;
+    std::string iocFeed;
+    std::string iocReport;
+    size_t iocMaxFiles = 20000;
+    bool iocMaxFilesGiven = false;
+    uint64_t iocMaxMb = 64;
+    bool iocMaxMbGiven = false;
+    size_t iocMaxDirectories = 10000;
+    bool iocArgumentsGiven = false;
 };
+
+static bool ParseIocLimit(const wchar_t* text, uint64_t limit, uint64_t& result) {
+    result = 0;
+    if (!text || !*text) return false;
+    for (const wchar_t* p = text; *p; ++p) {
+        if (*p < L'0' || *p > L'9') return false;
+        const uint64_t digit = static_cast<uint64_t>(*p - L'0');
+        if (result > (limit - digit) / 10) return false;
+        result = result * 10 + digit;
+    }
+    return result != 0;
+}
 
 static bool ParseArgs(int argc, wchar_t** argv, Config& cfg, Options& opt) {
     for (int i = 1; i < argc; i++) {
@@ -1315,6 +1363,39 @@ static bool ParseArgs(int argc, wchar_t** argv, Config& cfg, Options& opt) {
                 return false;
             }
             opt.action = 'T';
+        } else if (arg == "--ioc-scan" && i + 1 < argc) {
+            /* Repeatable: every occurrence adds one sweep root. */
+            if (opt.action != 0 && opt.action != 'C') {
+                std::fprintf(stderr, "only one action may be specified\n");
+                return false;
+            }
+            opt.action = 'C';
+            opt.iocScanRoots.push_back(argv[++i]);
+        } else if (arg == "--ioc-feed" && i + 1 < argc) {
+            opt.iocArgumentsGiven = true;
+            opt.iocFeed = WideToUtf8(argv[++i]);
+        } else if (arg == "--ioc-report" && i + 1 < argc) {
+            opt.iocArgumentsGiven = true;
+            opt.iocReport = WideToUtf8(argv[++i]);
+        } else if ((arg == "--ioc-max-files" || arg == "--ioc-max-mb" ||
+                    arg == "--ioc-max-dirs") && i + 1 < argc) {
+            uint64_t parsed = 0;
+            const uint64_t maximum = arg == "--ioc-max-mb" ? 4096 : 1000000;
+            if (!ParseIocLimit(argv[++i], maximum, parsed)) {
+                std::fprintf(stderr, "%s requires an integer in 1..%llu\n", arg.c_str(),
+                    static_cast<unsigned long long>(maximum));
+                return false;
+            }
+            opt.iocArgumentsGiven = true;
+            if (arg == "--ioc-max-files") {
+                opt.iocMaxFiles = static_cast<size_t>(parsed);
+                opt.iocMaxFilesGiven = true;
+            } else if (arg == "--ioc-max-dirs") {
+                opt.iocMaxDirectories = static_cast<size_t>(parsed);
+            } else {
+                opt.iocMaxMb = parsed;
+                opt.iocMaxMbGiven = true;
+            }
         } else if (arg == "--out") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "--out requires a directory argument\n");
@@ -1327,12 +1408,23 @@ static bool ParseArgs(int argc, wchar_t** argv, Config& cfg, Options& opt) {
                 "edr.exe [--console] [--service] [--selftest]\n"
                 "        [--config <path>] [--rules <path>] [--redact=on|off]\n"
                 "        [--baseline] [--sysinfo] [--install-service] "
-                "[--uninstall-service] [--triage [--out <dir>]]\n");
+                "[--uninstall-service] [--triage [--out <dir>]]\n"
+                "        [--ioc-scan <path>]... [--ioc-feed <feed.json>] "
+                "[--ioc-report <out.jsonl>] [--ioc-max-files N] "
+                "[--ioc-max-mb N] [--ioc-max-dirs N]\n");
             return false;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", arg.c_str());
             return false;
         }
+    }
+    if (opt.iocArgumentsGiven && opt.action != 'C') {
+        std::fprintf(stderr, "IOC options require --ioc-scan <path>\n");
+        return false;
+    }
+    if (opt.action == 'C' && (cfg.selftest || cfg.runAsService || !opt.triageOut.empty())) {
+        std::fprintf(stderr, "--ioc-scan conflicts with --selftest, --service or --out\n");
+        return false;
     }
     return true;
 }
@@ -1542,6 +1634,316 @@ static void InjectSelftestEvents(EventBus& bus) {
     }
 }
 
+static void InjectAuditSelftestEvents(EventBus& bus, const Config& cfg) {
+    auto publish = [&](const wchar_t* xml,
+                       bool (*parse)(const std::wstring&, Event&),
+                       const char* label) {
+        Event event;
+        if (!parse(xml, event))
+            throw std::runtime_error(std::string("selftest audit fixture rejected: ") + label);
+        event.fields["selftest"] = label;
+        bus.Push(event);
+    };
+    if (cfg.enableSysmon) {
+        publish(L"<Event><System><Provider Name='Microsoft-Windows-Sysmon'/>"
+                L"<EventID>9</EventID><Version>2</Version>"
+                L"<Execution ProcessID='9001'/>"
+                L"<Channel>Microsoft-Windows-Sysmon/Operational</Channel>"
+                L"</System><EventData><Data Name='ProcessId'>4406</Data>"
+                L"<Data Name='ProcessGuid'>{15932a11-1245-4a78-b456-123456789abc}</Data>"
+                L"<Data Name='Image'>C:\\EDR-Selftest\\disk-observer.exe</Data>"
+                L"<Data Name='Device'>\\Device\\HarddiskVolume3</Data>"
+                L"<Data Name='User'>EDR-Selftest</Data></EventData></Event>",
+                ParseSysmonXml, "sysmon_raw_access_read");
+        publish(L"<Event><System><EventID>4</EventID></System><EventData>"
+                L"<Data Name='State'>Started</Data><Data Name='Version'>15</Data>"
+                L"<Data Name='SchemaVersion'>4.90</Data></EventData></Event>",
+                ParseSysmonXml, "sysmon_service_state");
+        publish(L"<Event><System><EventID>16</EventID></System><EventData>"
+                L"<Data Name='Configuration'>C:\\EDR-Selftest\\sysmon.xml</Data>"
+                L"<Data Name='ConfigurationFileHash'>SHA256=selftest</Data>"
+                L"</EventData></Event>", ParseSysmonXml, "sysmon_config_change");
+        publish(L"<Event><System><EventID>255</EventID></System><EventData>"
+                L"<Data Name='ID'>selftest</Data>"
+                L"<Data Name='Description'>Synthetic sensor error</Data>"
+                L"</EventData></Event>", ParseSysmonXml, "sysmon_error");
+        for (unsigned id : {27u, 28u, 29u}) {
+            const std::wstring xml =
+                L"<Event><System><EventID>" + std::to_wstring(id) +
+                L"</EventID><Version>5</Version></System><EventData>"
+                L"<Data Name='RuleName'>EDR selftest native file evidence</Data>"
+                L"<Data Name='ProcessGuid'>{15932a11-1245-4a78-b456-123456789abc}</Data>"
+                L"<Data Name='ProcessId'>4405</Data>"
+                L"<Data Name='Image'>C:\\EDR-Selftest\\file-observer.exe</Data>"
+                L"<Data Name='User'>EDR-Selftest</Data>"
+                L"<Data Name='TargetFilename'>C:\\EDR-Selftest\\native-created.exe</Data>" +
+                (id == 28 ? L"<Data Name='IsExecutable'>true</Data>" : L"") +
+                L"</EventData></Event>";
+            const std::string label = "sysmon_file_event_" + std::to_string(id);
+            publish(xml.c_str(), ParseSysmonXml, label.c_str());
+        }
+        for (unsigned id : {19u, 20u, 21u}) {
+            const std::wstring payload = id == 19
+                ? L"<Data Name='EventNamespace'>root\\cimv2</Data>"
+                  L"<Data Name='Name'>EDR-Selftest-Filter</Data>"
+                  L"<Data Name='Query'>SELECT * FROM __InstanceCreationEvent</Data>"
+                : id == 20
+                ? L"<Data Name='Name'>EDR-Selftest-Consumer</Data>"
+                  L"<Data Name='Type'>Command Line</Data>"
+                  L"<Data Name='Destination'>C:\\EDR-Selftest\\maintenance.exe</Data>"
+                : L"<Data Name='Consumer'>CommandLineEventConsumer.Name=&quot;EDR-Selftest-Consumer&quot;</Data>"
+                  L"<Data Name='Filter'>__EventFilter.Name=&quot;EDR-Selftest-Filter&quot;</Data>";
+            for (const wchar_t* operation : {L"Created", L"Deleted", L"Updated"}) {
+                if (id != 21 && std::wstring(operation) != L"Created") continue;
+                const std::wstring xml =
+                    L"<Event><System><EventID>" + std::to_wstring(id) +
+                    L"</EventID><Version>3</Version><Execution ProcessID='9002'/>"
+                    L"</System><EventData><Data Name='RuleName'>EDR selftest</Data>"
+                    L"<Data Name='UtcTime'>2026-10-22 01:00:00.0000000</Data>"
+                    L"<Data Name='User'>EXAMPLE\\EDR-Selftest</Data>"
+                    L"<Data Name='Operation'>" + operation + L"</Data>" + payload +
+                    L"</EventData></Event>";
+                const std::string label = "sysmon_wmi_event_" + std::to_string(id);
+                publish(xml.c_str(), ParseSysmonXml, label.c_str());
+            }
+        }
+    }
+    if (cfg.enableDefenderLog) {
+        for (unsigned id : {1125u, 1126u}) {
+            const std::wstring xml =
+                L"<Event><System><Provider Name='Microsoft-Windows-Windows Defender'/>"
+                L"<EventID>" + std::to_wstring(id) + L"</EventID><Version>0</Version>"
+                L"<Execution ProcessID='9001'/>"
+                L"<Channel>Microsoft-Windows-Windows Defender/Operational</Channel>"
+                L"</System><EventData><Data Name='ID'>selftest-network-id</Data>"
+                L"<Data Name='User'>EXAMPLE\\EDR-Selftest</Data>"
+                L"<Data Name='Process Name'>C:\\EDR-Selftest\\network-observer.exe</Data>"
+                L"<Data Name='Destination'>https://edr-selftest.invalid/</Data>"
+                L"</EventData></Event>";
+            publish(xml.c_str(), ParseDefenderXml, "defender_network_protection");
+        }
+        publish(L"<Event><System><EventID>5007</EventID><Version>0</Version>"
+                L"<Execution ProcessID='9001'/></System><EventData>"
+                L"<Data Name='Old Value'>Default\\Unrelated = 0x0</Data>"
+                L"<Data Name='New Value'>HKLM\\SOFTWARE\\Microsoft\\Windows Defender"
+                L"\\Exclusions\\Paths\\C:\\EDR-Selftest = 0x0</Data>"
+                L"</EventData></Event>", ParseDefenderXml, "defender_exclusion_change");
+        publish(L"<Event><System><EventID>5007</EventID><Version>0</Version>"
+                L"<Execution ProcessID='9001'/></System><EventData>"
+                L"<Data Name='Old Value'>Default\\ProductAppDataPath = 0x0</Data>"
+                L"<Data Name='New Value'>HKLM\\SOFTWARE\\Microsoft\\Windows Defender"
+                L"\\ProductAppDataPath = C:\\ProgramData\\Microsoft\\Windows Defender</Data>"
+                L"</EventData></Event>", ParseDefenderXml, "defender_ordinary_config_change");
+    }
+    if (cfg.enableSecurityLog) {
+        // Repeated attempts are distinct audit records, not successful logons.
+        for (unsigned attempt = 0; attempt != 2; ++attempt) {
+            publish(L"<Event><System><Provider Name='Microsoft-Windows-Security-Auditing'/>"
+                L"<EventID>4648</EventID><Version>0</Version>"
+                L"<Execution ProcessID='9001'/><Channel>Security</Channel>"
+                L"</System><EventData>"
+                L"<Data Name='SubjectUserName'>EDR-Selftest</Data>"
+                L"<Data Name='SubjectDomainName'>EXAMPLE</Data>"
+                L"<Data Name='SubjectUserSid'>S-1-5-21-1-2-3-1001</Data>"
+                L"<Data Name='SubjectLogonId'>0x1234</Data>"
+                L"<Data Name='TargetUserName'>EDR-TargetUser</Data>"
+                L"<Data Name='TargetDomainName'>EXAMPLE</Data>"
+                L"<Data Name='TargetServerName'>EDR-TARGET</Data>"
+                L"<Data Name='TargetInfo'>EDR-TARGET</Data>"
+                L"<Data Name='ProcessId'>0x309</Data>"
+                L"<Data Name='ProcessName'>C:\\EDR-Selftest\\credential-observer.exe</Data>"
+                L"<Data Name='IpAddress'>192.0.2.10</Data>"
+                L"<Data Name='IpPort'>0</Data></EventData></Event>",
+                ParseSecurityLogXml, "security_explicit_credentials");
+        }
+        publish(L"<Event><System><EventID>4719</EventID></System><EventData>"
+                L"<Data Name='SubjectUserName'>EDR-Selftest</Data>"
+                L"<Data Name='SubjectLogonId'>0x1234</Data>"
+                L"<Data Name='CategoryId'>%%8273</Data>"
+                L"<Data Name='SubcategoryId'>%%12807</Data>"
+                L"<Data Name='AuditPolicyChanges'>%%8448</Data>"
+                L"</EventData></Event>", ParseSecurityLogXml, "audit_policy_change");
+        publish(L"<Event><System><EventID>1104</EventID></System></Event>",
+                ParseSecurityLogXml, "security_log_full");
+        publish(L"<Event><System><EventID>4698</EventID><Version>1</Version>"
+                L"</System><EventData>"
+                L"<Data Name='SubjectUserName'>EDR-Selftest</Data>"
+                L"<Data Name='SubjectLogonId'>0x1234</Data>"
+                L"<Data Name='TaskName'>\\EDR-Selftest\\MaintenanceCreate</Data>"
+                L"<Data Name='ClientProcessId'>4242</Data>"
+                L"<Data Name='ParentProcessId'>1111</Data>"
+                L"<Data Name='ClientProcessStartKey'>123456789</Data>"
+                L"<Data Name='TaskContent'>&lt;Task&gt;&lt;Actions&gt;"
+                L"&lt;Exec&gt;&lt;Command&gt;maintenance.exe&lt;/Command&gt;"
+                L"&lt;/Exec&gt;&lt;/Actions&gt;&lt;/Task&gt;</Data>"
+                L"</EventData></Event>", ParseSecurityLogXml, "security_task_create");
+        publish(L"<Event><System><EventID>4702</EventID></System><EventData>"
+                L"<Data Name='SubjectUserName'>EDR-Selftest</Data>"
+                L"<Data Name='SubjectLogonId'>0x1234</Data>"
+                L"<Data Name='TaskName'>\\EDR-Selftest\\MaintenanceUpdate</Data>"
+                L"<Data Name='TaskContentNew'>&lt;Task&gt;&lt;Actions&gt;"
+                L"&lt;Exec&gt;&lt;Command&gt;maintenance-v2.exe&lt;/Command&gt;"
+                L"&lt;/Exec&gt;&lt;/Actions&gt;&lt;/Task&gt;</Data>"
+                L"</EventData></Event>", ParseSecurityLogXml, "security_task_update");
+        struct DirectoryFixture {
+            const wchar_t* keywords;
+            const wchar_t* user;
+            const wchar_t* mask;
+            const wchar_t* properties;
+        };
+        for (const DirectoryFixture& fixture : {
+                DirectoryFixture{L"0x8020000000000000", L"EDR-Selftest", L"0x100",
+                    L"%%7688 {1131f6ad-9c07-11d1-f79f-00c04fc2dcd2}"},
+                DirectoryFixture{L"0x8010000000000000", L"EDR-Selftest", L"0x100",
+                    L"%%7688 {1131f6aa-9c07-11d1-f79f-00c04fc2dcd2}"},
+                DirectoryFixture{L"0x8000000000000000", L"EDR-Selftest", L"0x100",
+                    L"%%7688 {1131f6ad-9c07-11d1-f79f-00c04fc2dcd2}"},
+                DirectoryFixture{L"0x8020000000000000", L"DC01$", L"0x100",
+                    L"%%7688 {1131f6ad-9c07-11d1-f79f-00c04fc2dcd2}"},
+                DirectoryFixture{L"0x8020000000000000", L"EDR-Selftest", L"0x100",
+                    L"%%7688 {1131f6ad-9c07-11d1-f79f-00c04fc2dcd3}"},
+                DirectoryFixture{L"0x8020000000000000", L"EDR-Selftest", L"0x10", L"-"}}) {
+            const std::wstring xml =
+                L"<Event><System><Provider Name='Microsoft-Windows-Security-Auditing'/>"
+                L"<EventID>4662</EventID><Version>0</Version><Keywords>" +
+                std::wstring(fixture.keywords) + L"</Keywords>"
+                L"<Execution ProcessID='9002'/><Channel>Security</Channel>"
+                L"</System><EventData>"
+                L"<Data Name='SubjectUserSid'>S-1-5-21-100-200-300-1001</Data>"
+                L"<Data Name='SubjectUserName'>" + fixture.user + L"</Data>"
+                L"<Data Name='SubjectDomainName'>EXAMPLE</Data>"
+                L"<Data Name='SubjectLogonId'>0x123456789abcdef0</Data>"
+                L"<Data Name='ObjectServer'>DS</Data>"
+                L"<Data Name='ObjectType'>%{19195a5b-6da0-11d0-afd3-00c04fd930c9}</Data>"
+                L"<Data Name='ObjectName'>DC=example,DC=test</Data>"
+                L"<Data Name='OperationType'>Object Access</Data>"
+                L"<Data Name='AccessList'>%%7688</Data><Data Name='AccessMask'>" +
+                fixture.mask + L"</Data><Data Name='Properties'>" +
+                fixture.properties + L"</Data></EventData></Event>";
+            publish(xml.c_str(), ParseSecurityLogXml, "security_directory_access");
+        }
+    }
+}
+
+static void InjectCorrelationSelftestEvents(EventBus& bus, const Config& cfg) {
+    const uint64_t now = Now100ns();
+    if (cfg.ntlmValidationEnable && cfg.enableSecurityLog) {
+        for (unsigned index = 1; index <= 13; ++index) {
+            const std::wstring xml = L"<Event><System>"
+                L"<Provider Name='Microsoft-Windows-Security-Auditing'/>"
+                L"<EventID>4776</EventID><Version>0</Version>"
+                L"<TimeCreated SystemTime='2026-10-24T01:00:00Z'/>"
+                L"<EventRecordID>" + std::to_wstring(90000 + index) + L"</EventRecordID>"
+                L"<Execution ProcessID='9001'/><Channel>Security</Channel>"
+                L"<Computer>EDR-SELFTEST</Computer></System><EventData>"
+                L"<Data Name='PackageName'>MICROSOFT_AUTHENTICATION_PACKAGE_V1_0</Data>"
+                L"<Data Name='TargetUserName'>user" + std::to_wstring(index % 5) + L"</Data>"
+                L"<Data Name='Workstation'>EDR-CLIENT</Data>"
+                L"<Data Name='Status'>" + std::wstring(index == 13 ? L"0x0" : L"0xC000006A") +
+                L"</Data></EventData></Event>";
+            Event event;
+            if (!ParseSecurityLogXml(xml, event))
+                throw std::runtime_error("selftest Security 4776 fixture rejected");
+            event.ts100ns += index * 10000000ULL;
+            event.fields["selftest"] = "ntlm_validation";
+            if (!bus.Push(event))
+                throw std::runtime_error("selftest Security 4776 queue rejected");
+        }
+    }
+    if (cfg.historyTamperEnable) {
+        Event deletion;
+        if (!ParseSysmonXml(
+            L"<Event><System><EventID>26</EventID></System><EventData>"
+            L"<Data Name='ProcessId'>4403</Data>"
+            L"<Data Name='ProcessGuid'>{1ee68881-433f-4214-a356-69b992f6d003}</Data>"
+            L"<Data Name='Image'>C:\\EDR-Selftest\\history-test.exe</Data>"
+            L"<Data Name='TargetFilename'>C:\\EDR-Selftest\\ConsoleHost_history.txt</Data>"
+            L"</EventData></Event>", deletion))
+            throw std::runtime_error("selftest Sysmon file-deletion fixture rejected");
+        deletion.fields["selftest"] = "sysmon_file_delete";
+        bus.Push(deletion);
+    }
+    if (cfg.privEscEnable) {
+        Event access;
+        access.type = EDR_EVT_PROCESS_ACCESS;
+        access.pid = 4404;
+        access.ts100ns = now;
+        access.processStartTime100ns = now - 10000000ULL;
+        access.source = "selftest";
+        access.fields[field::kSource] = access.source;
+        access.fields[field::kType] = "PROCESS_ACCESS";
+        access.fields[field::kImage] = "C:\\EDR-Selftest\\privilege-test.exe";
+        access.fields[field::kTargetImage] = "C:\\Windows\\System32\\lsass.exe";
+        access.fields[field::kAccessMask] = "0x40";
+        bus.Push(access);
+        Event privilege = access;
+        privilege.type = EDR_EVT_PRIVILEGE;
+        privilege.ts100ns = now + 1;
+        privilege.fields[field::kType] = "PRIVILEGE";
+        privilege.fields[field::kPrivileges] = "SeDebugPrivilege";
+        bus.Push(privilege);
+    }
+    if (cfg.logonSuccessEnable) {
+        for (uint32_t index = 0; index <= cfg.logonSuccessMinFailures; ++index) {
+            Event event;
+            event.type = EDR_EVT_LOGON;
+            event.ts100ns = now + index;
+            event.source = "security_log";
+            event.fields[field::kSource] = event.source;
+            event.fields[field::kType] = "LOGON";
+            event.fields[field::kOperationType] =
+                index == cfg.logonSuccessMinFailures ? "LOGON" : "LOGON_FAILURE";
+            event.fields[field::kLogonType] = "3";
+            event.fields[field::kSrcIp] = "192.0.2.90";
+            event.fields[field::kTargetDomain] = "EDR-SELFTEST";
+            event.fields[field::kTargetUser] = "test-account";
+            bus.Push(event);
+        }
+    }
+    if (cfg.dnsFailureEnable) {
+        const uint32_t count = std::max({cfg.dnsFailureMinQueries,
+            cfg.dnsFailureMinDistinctNames, cfg.dnsFailureMinHighEntropyFailures});
+        for (uint32_t index = 0; index < count; ++index) {
+            Event event;
+            event.type = EDR_EVT_DNS_QUERY;
+            event.ts100ns = now + index;
+            event.pid = 4401;
+            event.processStartTime100ns = now - 10000000ULL;
+            event.source = "dns_etw";
+            event.fields[field::kSource] = event.source;
+            event.fields[field::kType] = "DNS_QUERY";
+            event.fields[field::kImage] = "C:\\EDR-Selftest\\dns-client.exe";
+            event.fields["dns_phase"] = "completed";
+            event.fields[field::kDnsQueryStatus] = "9003";
+            event.fields[field::kDnsQueryName] =
+                "q" + std::to_string(index) + ".edr-selftest.example.com";
+            event.fields[field::kDnsEntropy] = "4.2";
+            bus.Push(event);
+        }
+    }
+    if (cfg.dohAbuseEnable) {
+        for (uint32_t index = 0; index < cfg.dohAbuseMinRepeatCount; ++index) {
+            Event event;
+            event.type = EDR_EVT_DNS_QUERY;
+            event.ts100ns = now + index;
+            event.pid = 4402;
+            event.processStartTime100ns = now - 10000000ULL;
+            event.source = "dns_etw";
+            event.fields[field::kSource] = event.source;
+            event.fields[field::kType] = "DNS_QUERY";
+            event.fields[field::kImage] = "C:\\EDR-Selftest\\doh-client.exe";
+            event.fields[field::kDnsQueryName] = "dns.google";
+            event.fields[field::kDnsQueryStatus] = "0";
+            event.fields["dns_phase"] = "completed";
+            Event started = event;
+            started.disposition = EventDisposition::ReportOnly;
+            started.fields["dns_phase"] = "started";
+            bus.Push(started);
+            bus.Push(event);
+        }
+    }
+}
+
 class Agent {
 public:
     int Run(Config& cfg, const std::function<void()>& onReady = {}) {
@@ -1699,8 +2101,8 @@ public:
             m_syslogForwarder = std::make_unique<SyslogForwarder>(
                 cfg.syslogHost, cfg.syslogPort, cfg.syslogFacility, hostname);
             if (!m_syslogForwarder->Start()) {
-                std::fprintf(stderr, "[edr] syslog forwarder enabled but start failed; disabled\n");
-                m_syslogForwarder.reset();
+                std::fprintf(stderr, "[edr] syslog forwarder start failed (error=%d); health retains failure state\n",
+                    m_syslogForwarder->GetStatsSnapshot().lastError);
             } else {
                 std::fprintf(stderr,
                     "[edr] syslog forwarder armed (%s:%lu facility=%lu)\n",
@@ -1953,11 +2355,25 @@ public:
             m_dispatch.logonBrute = m_logonBrute.get();
             std::fprintf(stderr, "[edr] logon brute-force detector ready\n");
         }
-        if ((cfg.passwordSprayEnable || cfg.kerberoastBurstEnable) &&
+        if (cfg.logonSuccessEnable) {
+            m_logonSuccess = std::make_unique<LogonSuccessDetector>(
+                cfg.logonSuccessEnable, cfg.logonSuccessWindowSeconds,
+                cfg.logonSuccessStateCapacity, cfg.logonSuccessMinFailures);
+            m_dispatch.logonSuccess = m_logonSuccess.get();
+            std::fprintf(stderr, "[edr] logon success-after-failures detector ready\n");
+        }
+        if (cfg.ntlmValidationEnable) {
+            NtlmValidationDetectorOptions options;
+            options.enabled = true;
+            m_ntlmValidation = std::make_unique<NtlmValidationDetector>(options);
+            m_dispatch.ntlmValidation = m_ntlmValidation.get();
+            std::fprintf(stderr, "[edr] NTLM credential-validation correlation ready\n");
+        }
+        if ((cfg.passwordSprayEnable || cfg.kerberoastBurstEnable || cfg.logonSuccessEnable || cfg.ntlmValidationEnable) &&
             !cfg.enableSecurityLog) {
             std::fprintf(stderr,
                 "[edr] warning: credential correlation is enabled but "
-                "enable_security_log=false; Security 4624/4625/4769 "
+                "enable_security_log=false; Security 4624/4625/4769/4776 "
                 "telemetry will be unavailable\n");
         }
         if (cfg.passwordSprayEnable) {
@@ -1990,6 +2406,18 @@ public:
             m_dispatch.hollowing = m_hollowing.get();
             std::fprintf(stderr, "[edr] process hollowing detector ready\n");
         }
+        if (cfg.dnsFailureEnable) {
+            if (!cfg.enableDnsEtw)
+                std::fprintf(stderr, "[edr] warning: dns_failure needs completed DNS "
+                    "status and reliable process attribution; enable_dns_etw=false\n");
+            m_dnsFailure = std::make_unique<DnsFailureDetector>(
+                cfg.dnsFailureEnable, cfg.dnsFailureWindowSeconds,
+                cfg.dnsFailureStateCapacity, cfg.dnsFailureMinQueries,
+                cfg.dnsFailureMinDistinctNames, cfg.dnsFailureMinFailurePercent,
+                cfg.dnsFailureMinHighEntropyFailures);
+            m_dispatch.dnsFailure = m_dnsFailure.get();
+            std::fprintf(stderr, "[edr] DNS name-error burst detector ready\n");
+        }
         if (cfg.dnsBeaconEnable) {
             m_dns = std::make_unique<DnsBeaconDetector>(
                 cfg.dnsBeaconEnable, cfg.dnsBeaconWindowSeconds,
@@ -1997,6 +2425,30 @@ public:
                 cfg.dnsBeaconMinHighEntropyCount);
             m_dispatch.dnsBeacon = m_dns.get();
             std::fprintf(stderr, "[edr] dns beacon detector ready\n");
+        }
+        if (cfg.behaviorBaselineEnable) {
+            if (!cfg.behaviorEnrichEnable)
+                std::fprintf(stderr,
+                    "[edr] behavior baseline pollution guard needs "
+                    "behavior_enrich.enable for chain_score input\n");
+            BehaviorBaselineDetector::Options options;
+            options.enabled = cfg.behaviorBaselineEnable;
+            options.trainingSeconds = cfg.behaviorBaselineTrainingSeconds;
+            options.windowSeconds = cfg.behaviorBaselineWindowSeconds;
+            options.dedupSeconds = cfg.behaviorBaselineDedupSeconds;
+            options.stateCapacity = cfg.behaviorBaselineStateCapacity;
+            options.minScore = cfg.behaviorBaselineMinScore;
+            options.pollutionScore = cfg.behaviorBaselinePollutionScore;
+            options.maxObservations = cfg.behaviorBaselineMaxObservations;
+            options.maxAgeDays = cfg.behaviorBaselineMaxAgeDays;
+            options.baselinePath = cfg.behaviorBaselinePath;
+            m_behaviorBaseline =
+                std::make_unique<BehaviorBaselineDetector>(options);
+            m_dispatch.behaviorBaseline = m_behaviorBaseline.get();
+            std::fprintf(stderr,
+                "[edr] behavior baseline detector ready (%zu entries"
+                " loaded from disk)\n",
+                m_behaviorBaseline->LoadedEntries());
         }
         if (cfg.lateralMoveEnable) {
             m_lateral = std::make_unique<LateralMovementDetector>(
@@ -3368,12 +3820,18 @@ public:
 
         if (cfg.selftest) {
             InjectSelftestEvents(m_bus);
+            InjectAuditSelftestEvents(m_bus, cfg);
+            InjectCorrelationSelftestEvents(m_bus, cfg);
             /* Let the single consumer drain, then shut down. */
             for (int i = 0; i < 100 && m_bus.Pending() > 0; i++) {
                 Sleep(10);
             }
             Sleep(200); /* allow sink callbacks to flush */
             m_bus.Stop();
+            if (m_behaviorBaseline && !cfg.behaviorBaselinePath.empty() &&
+                !m_behaviorBaseline->Save())
+                std::fprintf(stderr, "[edr] behavior baseline save failed: %s\n",
+                    m_behaviorBaseline->LastError().c_str());
             if (m_dispatchTiming) {
                 std::fprintf(stderr, "[edr-dispatch] selftest dispatched_events=%llu\n",
                     static_cast<unsigned long long>(m_dispatchTiming->TotalEvents()));
@@ -3555,6 +4013,24 @@ if (cfg.enablePrivilegeEsc)
                 m_reporter.get(), m_eventReporter.get(), [this] {
                     std::vector<HealthComponent> components;
                     components.push_back(SampleDispatchTimingHealth(m_dispatchTiming.get()));
+                    if (m_ntlmValidation) {
+                        const auto stats = m_ntlmValidation->GetStats();
+                        HealthComponent ntlm;
+                        ntlm.name = "ntlm_validation";
+                        ntlm.state = (stats.source_evictions || stats.failure_observations_evicted ||
+                            stats.record_ids_evicted) ? "coverage_limited" : "available";
+                        ntlm.countersAvailable = true;
+                        ntlm.counters = {{"retained_sources", stats.retained_sources},
+                            {"retained_failure_observations", stats.retained_failure_observations},
+                            {"eligible_events", stats.eligible_events},
+                            {"rejected_events", stats.rejected_events},
+                            {"duplicate_events", stats.duplicate_events},
+                            {"out_of_order_events", stats.out_of_order_events},
+                            {"source_evictions", stats.source_evictions},
+                            {"failure_observations_evicted", stats.failure_observations_evicted},
+                            {"record_ids_evicted", stats.record_ids_evicted}};
+                        components.push_back(std::move(ntlm));
+                    }
                     for (size_t i = 0; i < m_collectors.size(); ++i)
                         components.push_back(SampleCollectorHealth(
                             m_collectorNames[i], m_collectors[i].get()));
@@ -3643,6 +4119,12 @@ if (cfg.enablePrivilegeEsc)
             c->Stop();
         }
         m_bus.Stop();
+        /* The consumer thread has joined, so the learned baseline is stable:
+         * persist it atomically after the last event has been enriched. */
+        if (m_behaviorBaseline && !cfg.behaviorBaselinePath.empty() &&
+            !m_behaviorBaseline->Save())
+            std::fprintf(stderr, "[edr] behavior baseline save failed: %s\n",
+                m_behaviorBaseline->LastError().c_str());
         /* The consumer thread has joined, so no incident can arrive now; a
          * final manual flush closes every chain that is still open and gives
          * the store its last records before the file handle goes away. */
@@ -3704,10 +4186,14 @@ private:
     std::unique_ptr<C2BeaconDetector> m_c2;
     std::unique_ptr<RansomBurstDetector> m_ransom;
     std::unique_ptr<LogonBruteForceDetector> m_logonBrute;
+    std::unique_ptr<LogonSuccessDetector> m_logonSuccess;
+    std::unique_ptr<NtlmValidationDetector> m_ntlmValidation;
     std::unique_ptr<PasswordSprayDetector> m_passwordSpray;
     std::unique_ptr<KerberoastDetector> m_kerberoast;
     std::unique_ptr<ProcessHollowingDetector> m_hollowing;
     std::unique_ptr<DnsBeaconDetector> m_dns;
+    std::unique_ptr<DnsFailureDetector> m_dnsFailure;
+    std::unique_ptr<BehaviorBaselineDetector> m_behaviorBaseline;
     std::unique_ptr<LateralMovementDetector> m_lateral;
     std::unique_ptr<PortScanDetector> m_portScan;
     std::unique_ptr<PersistenceChainDetector> m_persistChain;
@@ -4240,6 +4726,22 @@ int wmain(int argc, wchar_t** argv) {
         if (triageRc != 0)
             std::fprintf(stderr, "[triage] failed: %s\n", triageError.c_str());
         return triageRc == 0 ? 0 : 1;
+    }
+    if (opt.action == 'C') {
+        /* Standalone IOC file sweep: read-only, no config/rules/alert chain. */
+        if (opt.iocScanRoots.empty() || opt.iocFeed.empty()) {
+            std::fprintf(stderr,
+                "--ioc-scan requires at least one path and --ioc-feed <feed.json>\n");
+            return 1;
+        }
+        edr::IocSweepCliOptions cli;
+        cli.roots = opt.iocScanRoots;
+        cli.feed_path = opt.iocFeed;
+        cli.report_path = opt.iocReport;
+        cli.max_directories = opt.iocMaxDirectories;
+        if (opt.iocMaxFilesGiven) cli.max_files = opt.iocMaxFiles;
+        if (opt.iocMaxMbGiven) cli.max_file_mb = opt.iocMaxMb;
+        return RunIocSweepCli(cli);
     }
     if (opt.action == 'I') return InstallService(opt) ? 0 : 1;
     if (opt.action == 'U') return UninstallService() ? 0 : 1;

@@ -33,6 +33,10 @@ edr::Event Domain(const std::string& name) {
     event.type = EDR_EVT_DNS_QUERY;
     event.pid = 42;
     event.ts100ns = 100000000000ULL;
+    event.processStartTime100ns = 90000000000ULL;
+    event.source = "dns_etw";
+    event.fields[edr::field::kSource] = event.source;
+    event.fields["dns_phase"] = "completed";
     event.fields[edr::field::kType] = "DNS_QUERY";
     event.fields[edr::field::kImage] = "C:\\test.exe";
     event.fields[edr::field::kDnsQueryName] = name;
@@ -142,8 +146,12 @@ void Domains(edr::RuleEngine& engine) {
     }
     auto noImage = Domain("qzxvbnmkjhgfdstrpl.com");
     noImage.fields.erase(edr::field::kImage);
+    noImage.pid = 0;
+    noImage.processStartTime100ns = 0;
     detector.Enrich(noImage);
     PORT_CHECK(Has(noImage, "dns_dga_score"));
+    PORT_CHECK(!Has(noImage, edr::field::kDnsBeaconScore));
+    PORT_CHECK(Hits(engine, noImage) == std::vector<std::string>{"EDR-514"});
     auto unrelated = Domain("qzxvbnmkjhgfdstrpl.com");
     unrelated.type = EDR_EVT_NET_CONNECT;
     detector.Enrich(unrelated);
@@ -165,6 +173,58 @@ void Domains(edr::RuleEngine& engine) {
     boundary.fields["dns_dga_score"] = "60";
     PORT_CHECK(Hits(engine, boundary) == std::vector<std::string>{"EDR-514"});
     RunDnsBeaconDetectorTests();
+}
+
+std::vector<std::string> BeaconHits(edr::RuleEngine& engine, edr::Event& event,
+                                  edr::DnsBeaconDetector& detector) {
+    detector.Enrich(event);
+    std::vector<std::string> hits;
+    engine.SetAlertCallback([&](const edr::Alert& alert) {
+        if (alert.ruleId == "EDR-243" || alert.ruleId == "EDR-244") {
+            PORT_CHECK(alert.action == "alert");
+            hits.push_back(alert.ruleId);
+        }
+    });
+    engine.OnEvent(event);
+    engine.SetAlertCallback({});
+    return hits;
+}
+
+void BeaconRules(edr::RuleEngine& engine) {
+    std::cout << "[dns_beacon_rules] sliding window and production band upgrade\n";
+    edr::DnsBeaconDetector detector(true, 30, 64, 10, 5);
+    for (uint32_t index = 1; index <= 25; ++index) {
+        auto event = Domain("query" + std::to_string(index) + ".example.com");
+        event.ts100ns += index;
+        event.fields[edr::field::kDnsEntropy] = "4.2";
+        const auto hits = BeaconHits(engine, event, detector);
+        if (index == 10 || index == 20) {
+            PORT_CHECK(hits == std::vector<std::string>{index == 10 ? "EDR-244" : "EDR-243"});
+            PORT_CHECK(event.fields.at(edr::field::kDnsBeaconQueryCount) == std::to_string(index));
+        } else {
+            PORT_CHECK(hits.empty());
+        }
+    }
+    // Traffic stays active, but queries outside (now - window, now] cannot
+    // contribute to a second episode. A new ten-query burst must rearm.
+    for (uint32_t index = 1; index <= 10; ++index) {
+        auto event = Domain("next" + std::to_string(index) + ".example.com");
+        event.ts100ns += 31ULL * 10000000ULL + index;
+        event.fields[edr::field::kDnsEntropy] = "4.2";
+        const auto hits = BeaconHits(engine, event, detector);
+        PORT_CHECK(hits == (index == 10 ? std::vector<std::string>{"EDR-244"}
+                                        : std::vector<std::string>{}));
+    }
+
+    std::cout << "[dns_beacon_rules] process-instance isolation\n";
+    edr::DnsBeaconDetector instances(true, 30, 64, 10, 5);
+    for (uint32_t index = 1; index <= 10; ++index) {
+        auto event = Domain("instance" + std::to_string(index) + ".example.com");
+        event.ts100ns += index;
+        if (index > 5) event.processStartTime100ns += 10000000ULL;
+        event.fields[edr::field::kDnsEntropy] = "4.2";
+        PORT_CHECK(BeaconHits(engine, event, instances).empty());
+    }
 }
 
 void Delivery(edr::RuleEngine& engine) {
@@ -231,10 +291,11 @@ int main(int argc, char** argv) {
         edr::RuleEngine engine;
         engine.LoadFromFile(argv[1]);
         const std::string group = argc > 2 ? argv[2] : "all";
-        if (group != "all" && group != "command" && group != "dns")
+        if (group != "all" && group != "command" && group != "dns" && group != "beacon")
             throw std::runtime_error("unknown test group: " + group);
         if (group == "all" || group == "command") Commands(engine);
         if (group == "all" || group == "dns") Domains(engine);
+        if (group == "all" || group == "dns" || group == "beacon") BeaconRules(engine);
         if (group == "all") Delivery(engine);
         std::cout << "Bulwark feature tests passed: " << group << '\n';
         return 0;

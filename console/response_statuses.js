@@ -167,6 +167,16 @@ const RESUME_NATIVE_STATUSES = Object.freeze([
     'audit_failed',
 ]);
 
+/* Read-only native triage actions. They execute in both dry-run and real
+ * modes and never mutate the endpoint, so their native vocabulary carries
+ * neither acceptance nor destructive-outcome statuses. */
+const TRIAGE_PROCESSES_NATIVE_STATUSES = Object.freeze(['ok', 'error', 'replay']);
+const TRIAGE_CONNECTIONS_NATIVE_STATUSES = Object.freeze(['ok', 'error', 'replay']);
+const TRIAGE_FILE_NATIVE_STATUSES = Object.freeze([
+    'ok', 'invalid_path', 'not_found', 'access_denied', 'directory',
+    'reparse_rejected', 'file_too_large', 'hash_failed', 'replay',
+]);
+
 function combined(...groups) {
     return Object.freeze([...new Set(groups.flat())].sort());
 }
@@ -180,6 +190,9 @@ const RESPONSE_AUDIT_STATUSES_BY_ACTION = Object.freeze({
     delete_file: combined(CONSOLE_RESPONSE_STATUSES, DELETE_FILE_NATIVE_STATUSES),
     suspend: combined(CONSOLE_RESPONSE_STATUSES, SUSPEND_NATIVE_STATUSES),
     resume: combined(CONSOLE_RESPONSE_STATUSES, RESUME_NATIVE_STATUSES),
+    triage_processes: combined(CONSOLE_RESPONSE_STATUSES, TRIAGE_PROCESSES_NATIVE_STATUSES),
+    triage_connections: combined(CONSOLE_RESPONSE_STATUSES, TRIAGE_CONNECTIONS_NATIVE_STATUSES),
+    triage_file: combined(CONSOLE_RESPONSE_STATUSES, TRIAGE_FILE_NATIVE_STATUSES),
 });
 
 const RESPONSE_AUDIT_STATUSES = combined(
@@ -209,6 +222,9 @@ module.exports = {
     RESUME_NATIVE_STATUSES,
     SUSPEND_NATIVE_STATUSES,
     TERMINATE_NATIVE_STATUSES,
+    TRIAGE_CONNECTIONS_NATIVE_STATUSES,
+    TRIAGE_FILE_NATIVE_STATUSES,
+    TRIAGE_PROCESSES_NATIVE_STATUSES,
     UNISOLATE_NATIVE_STATUSES,
     responseAuditStatusSupported,
 };

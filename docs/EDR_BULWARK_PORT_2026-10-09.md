@@ -12,6 +12,8 @@
 | 行为学习基线 | P2 | 已有 `security_baseline` 配置检查，未等同于 Bulwark 的子进程/目录/网络行为学习；需训练、污染防护、持久化和漂移策略 | 留作独立功能阶段，不混入本次词法检测 |
 | 勒索诱饵、C2 周期、IOC 规则 | 已有重叠 | 项目已存在 honeypot/ransom/C2Beacon/ThreatIntel 及 IOC 热更新路径 | 复用已有能力，未重复添加同类检测器 |
 
+2026-10-11 后续阶段已实现上表暂缓的行为学习基线：默认关闭，包含训练/冻结、污染保护、漂移重训和原子持久化，接入 EDR-515/516。该后续阶段的验证与运行边界见 [交付记录](EDR_DELIVERY_2026-10-11.md)。本页其余结果仍描述 2026-10-09 的词法检测阶段。
+
 参考实现为 `cpp/shared/src/engine/CommandObfuscationAnalyzer.cpp` 和 `DgaDomainAnalyzer.cpp`。仅适配分析方法及证据分类，未引入 Qt、Bulwark 驱动、云信誉查询、自动上传或其阻断策略。
 
 ## 命令与脚本混淆

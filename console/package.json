@@ -11,5 +11,8 @@
   "dependencies": {
     "express": "^4.21.0",
     "ws": "^8.21.1"
+  },
+  "devDependencies": {
+    "@peculiar/x509": "1.13.0"
   }
 }

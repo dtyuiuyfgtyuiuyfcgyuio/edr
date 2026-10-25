@@ -482,6 +482,33 @@ void TestAttackChainExpiryBetweenSweepsAndLateEvidence() {
     auto recent = AttackEvent(EDR_EVT_REG_WRITE, 100, base + 9000000);
     DispatchAttack(lateDetector, recent);
     DT_CHECK(recent.fields.at(edr::field::kAttackChainScore) == "55");
+
+    /* A stop event delivered out of order within the window must not retire
+     * state that was already advanced by a later event for the same process. */
+    edr::AttackChainDetector stopOrdering(8, 60);
+    auto stopAnchor = AttackEvent(EDR_EVT_REG_WRITE, 300, base);
+    DispatchAttack(stopOrdering, stopAnchor);
+    auto newerStage = AttackEvent(EDR_EVT_NET_CONNECT, 300,
+                                  base + 10000000);
+    DispatchAttack(stopOrdering, newerStage);
+    auto staleStop = AttackEvent(EDR_EVT_PROCESS_STOP, 300,
+                                 base + 5000000);
+    DispatchAttack(stopOrdering, staleStop);
+    DT_CHECK(stopOrdering.StateCount() == 1);
+    auto afterStaleStop = AttackEvent(EDR_EVT_PRIVILEGE, 300,
+                                      base + 15000000);
+    DispatchAttack(stopOrdering, afterStaleStop);
+    DT_CHECK(afterStaleStop.fields.count(edr::field::kAttackChainScore) == 0);
+
+    /* A late ordinary event does not move the instance watermark backwards
+     * or cause a subsequent fresh event to lose prior tactic evidence. */
+    auto staleOrdinary = AttackEvent(EDR_EVT_REG_WRITE, 300,
+                                     base + 7000000);
+    DispatchAttack(stopOrdering, staleOrdinary);
+    auto fourthStage = AttackEvent(EDR_EVT_PROCESS_START, 300,
+                                   base + 20000000);
+    DispatchAttack(stopOrdering, fourthStage);
+    DT_CHECK(fourthStage.fields.at(edr::field::kAttackChainScore) == "70");
 }
 
 void TestDetectorConfigStrictAtomic() {

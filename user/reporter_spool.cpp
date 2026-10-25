@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "config.h"
+#include "owner_only_sd.h"
 
 namespace edr {
 namespace {
@@ -237,10 +238,11 @@ bool ReporterSpool::VerifyProtectedObject(HANDLE handle, bool setAcl,
 
     if (setAcl) {
         PSECURITY_DESCRIPTOR expected = nullptr;
-        if (!ConvertStringSecurityDescriptorToSecurityDescriptorA(
-                kDaclSddl, SDDL_REVISION_1, &expected, nullptr)) {
+        std::string aclError;
+        expected = CreateOwnerOnlyDescriptor(aclError);
+        if (expected == nullptr) {
             CloseHandle(ownerToken);
-            error = WinError("could not create owner-only spool ACL", GetLastError());
+            error = WinError("could not create owner-only spool ACL", ERROR_INVALID_ACL);
             return false;
         }
         BOOL present = FALSE, defaulted = FALSE;
@@ -316,10 +318,12 @@ bool ReporterSpool::PrepareDirectoryLocked() {
     }
     SECURITY_ATTRIBUTES attributes = {};
     attributes.nLength = sizeof(attributes);
-    PSECURITY_DESCRIPTOR sd = nullptr;
-    if (!ConvertStringSecurityDescriptorToSecurityDescriptorA(
-            kDaclSddl, SDDL_REVISION_1, &sd, nullptr)) {
-        return FailLocked(WinError("could not create spool security descriptor", GetLastError()));
+    std::string sdError;
+    PSECURITY_DESCRIPTOR sd = CreateOwnerOnlyDescriptor(sdError);
+    if (sd == nullptr) {
+        return FailLocked(sdError.empty()
+            ? "could not create spool security descriptor"
+            : "could not create spool security descriptor: " + sdError);
     }
     attributes.lpSecurityDescriptor = sd;
     if (!CreateDirectoryW(m_directory.c_str(), &attributes) &&
@@ -346,11 +350,23 @@ bool ReporterSpool::PrepareDirectoryLocked() {
     if (!VerifyProtectedObject(m_directoryHandle, true, error)) return FailLocked(error);
 
     /* A delete-on-close exclusive file serializes writers without leaving an
-     * unowned lock artifact after a process crash. */
+     * unowned lock artifact after a process crash. The lock carries the
+     * owner-pinned descriptor so the elevated default owner (Administrators)
+     * cannot fail the owner-only verification below. */
     const std::wstring lockPath = m_directory + L"\\.reporter.lock";
+    std::string lockSdError;
+    PSECURITY_DESCRIPTOR lockSd = CreateOwnerOnlyDescriptor(lockSdError);
+    if (lockSd == nullptr)
+        return FailLocked(lockSdError.empty()
+            ? "could not create spool lock ACL"
+            : "could not create spool lock ACL: " + lockSdError);
+    SECURITY_ATTRIBUTES lockAttributes{};
+    lockAttributes.nLength = sizeof(lockAttributes);
+    lockAttributes.lpSecurityDescriptor = lockSd;
     m_lockHandle = CreateFileW(lockPath.c_str(), DELETE | READ_CONTROL | WRITE_DAC,
-        0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_DELETE_ON_CLOSE |
+        0, &lockAttributes, CREATE_NEW, FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_DELETE_ON_CLOSE |
             FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    LocalFree(lockSd);
     if (m_lockHandle == INVALID_HANDLE_VALUE)
         return FailLocked(WinError("spool is locked or lock file is unavailable", GetLastError()));
     if (!VerifyProtectedObject(m_lockHandle, true, error)) return FailLocked(error);
@@ -570,10 +586,12 @@ bool ReporterSpool::Store(const std::string& body, ReporterSpoolItem& item) {
     const std::wstring path = ItemPath(id);
     if (path.empty()) return FailLocked("could not form spool record path");
 
-    PSECURITY_DESCRIPTOR sd = nullptr;
-    if (!ConvertStringSecurityDescriptorToSecurityDescriptorA(
-            kDaclSddl, SDDL_REVISION_1, &sd, nullptr))
-        return FailLocked(WinError("could not create spool record ACL", GetLastError()));
+    std::string aclError;
+    PSECURITY_DESCRIPTOR sd = CreateOwnerOnlyDescriptor(aclError);
+    if (sd == nullptr)
+        return FailLocked(aclError.empty()
+            ? "could not create spool record ACL"
+            : "could not create spool record ACL: " + aclError);
     SECURITY_ATTRIBUTES attributes = {};
     attributes.nLength = sizeof(attributes);
     attributes.lpSecurityDescriptor = sd;

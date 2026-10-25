@@ -101,6 +101,14 @@ vm_screenshot*.png
 /.pi/
 /.workbuddy/
 .repo_memory/
+.avlcode/
+.cache/
+.commandcode/
+.idea/
+.memorax-code/
+.mimosa/
+.superpowers/
+.workbuddy-ai/
 
 # Local credentials and generated publish artifacts
 *.pfx
@@ -117,4 +125,5 @@ __pycache__/
 /deploy/vm_package/driver/*.cat
 /console/tray/bin/
 /console/tray/obj/
+/dist/
 *.csproj.user

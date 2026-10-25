@@ -92,12 +92,18 @@ static std::string SemanticKey(const Event& ev) {
         AppendField(key, ev, field::kHashes);
         break;
     case 8:
-        AppendField(key, ev, field::kTargetHost);
-        AppendField(key, ev, field::kDnsQueryName);
-        AppendField(key, ev, field::kDnsQueryType);
-        AppendField(key, ev, field::kDnsServerIp);
-        break;
+        // DNS content and time do not identify one query. A started record,
+        // its completion and another identical query are distinct evidence;
+        // collapsing them loses completion/status and frequency observations.
+        // The current event model carries no stable per-query ID.
+        return {};
     case 10:
+        // Explicit credential attempts are separate audit records even when
+        // account, process and target repeat. Content is not a record ID.
+        if ((FieldValue(ev, field::kSecurityEventId) == "4648" ||
+             FieldValue(ev, field::kSecurityEventId) == "4776") &&
+            (ev.source == "security_log" ||
+             FieldValue(ev, field::kSource) == "security_log")) return {};
         AppendField(key, ev, field::kTargetUser);
         AppendField(key, ev, field::kTargetDomain);
         AppendField(key, ev, field::kSrcIp);
@@ -448,6 +454,7 @@ const char* EventTypeName(uint16_t type) {
     case 56: return "RAT_ANALYZER";
     case 57: return "RDP_SESSION";
     case 58: return "INCIDENT_CORRELATED";
+    case 59: return "PROCESS_TAMPERING";
     default: return "UNKNOWN";
     }
 }

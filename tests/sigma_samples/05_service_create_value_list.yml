@@ -1,0 +1,18 @@
+# Sigma pipeline sample (e): value list combined with |endswith.
+# Exercises: implicit OR of the list values on a single |endswith field
+# (alternation of anchored regexes on Image).
+# Note: a value list on one field ANDed with a constraint on a DIFFERENT
+# field is rejected by the converter (OR-across-terms limitation), so this
+# sample intentionally constrains only one field.
+title: Service Creation or Remote Execution Tooling
+id: c24f0b3a-27b5-4d26-ae1b-84a9d3e2b9a1
+logsource:
+    product: windows
+    service: process_creation
+detection:
+    selection:
+        Image|endswith:
+            - '\sc.exe'
+            - '\psexec.exe'
+            - '\wmic.exe'
+    condition: selection

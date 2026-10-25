@@ -11,8 +11,12 @@
  *   - Invoke-DCSync (PowerShell)            -> 85
  *   - standalone dcsync.py / pydcsync       -> 80
  *
- * Alerts are deduplicated per normalized command text inside the dedup
- * window.
+ * The detector also marks Security 4662 directory-object-access records
+ * when the access mask includes control-access and Properties contains an
+ * exact directory-replication right GUID. Audit marks are stateless facts,
+ * do not change the legacy score/verdict fields, and do not claim that
+ * credentials were copied. Only command findings use normalized-text
+ * deduplication.
  *
  * Thread-safety: no internal synchronization; only the single EventBus
  * consumer thread calls Enrich (see main.cpp).

@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstdint>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -21,6 +22,7 @@
 #include <utility>
 
 #include "event_log_bookmark.h"
+#include "owner_only_sd.h"
 #include "event_bus.h"
 
 namespace {
@@ -61,9 +63,12 @@ std::wstring TempPath(const wchar_t* suffix) {
         L"edr-event-bookmark-" +
         std::to_wstring(GetCurrentProcessId()) + L"-" +
         std::to_wstring(next.fetch_add(1));
-    PSECURITY_DESCRIPTOR descriptor = nullptr;
-    ELB_CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorW(
-        L"D:P(A;;FA;;;OW)", SDDL_REVISION_1, &descriptor, nullptr) != FALSE);
+    /* The private parent must be owned by the current token user: the store
+     * verifies owner == token user, and the platform default owner is the
+     * Administrators group for elevated tokens. */
+    std::string sdError;
+    PSECURITY_DESCRIPTOR descriptor = edr::CreateOwnerOnlyDescriptor(sdError);
+    ELB_CHECK(descriptor != nullptr);
     SECURITY_ATTRIBUTES attributes{};
     attributes.nLength = sizeof(attributes);
     attributes.lpSecurityDescriptor = descriptor;
@@ -86,7 +91,8 @@ void RemoveIfPresent(const std::wstring& path) {
 }
 
 void SetWeakDirectoryDacl(const std::wstring& path) {
-    HANDLE directory = CreateFileW(path.c_str(), READ_CONTROL | WRITE_DAC,
+    HANDLE directory = CreateFileW(path.c_str(),
+        READ_CONTROL | WRITE_DAC | WRITE_OWNER,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
         OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS |
         FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
@@ -101,9 +107,24 @@ void SetWeakDirectoryDacl(const std::wstring& path) {
     ELB_CHECK(GetSecurityDescriptorDacl(descriptor, &daclPresent, &dacl,
                                         &daclDefaulted) != FALSE &&
               daclPresent != FALSE && dacl != nullptr);
+    /* The weak DACL deliberately keeps WD readable; the owner stays pinned to
+     * the token user so the store's owner check still passes and the test
+     * isolates the DACL weakness. */
+    HANDLE token = nullptr;
+    ELB_CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) != FALSE);
+    DWORD userBytes = 0;
+    ELB_CHECK(GetTokenInformation(token, TokenUser, nullptr, 0, &userBytes) == FALSE &&
+              userBytes > 0);
+    std::vector<unsigned char> userBuffer(userBytes);
+    ELB_CHECK(GetTokenInformation(token, TokenUser, userBuffer.data(), userBytes,
+                                  &userBytes) != FALSE);
+    const PSID userSid =
+        reinterpret_cast<const TOKEN_USER*>(userBuffer.data())->User.Sid;
+    CloseHandle(token);
     const DWORD result = SetSecurityInfo(directory, SE_FILE_OBJECT,
-        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-        nullptr, nullptr, dacl, nullptr);
+        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
+        PROTECTED_DACL_SECURITY_INFORMATION,
+        userSid, nullptr, dacl, nullptr);
     LocalFree(descriptor);
     CloseHandle(directory);
     ELB_CHECK(result == ERROR_SUCCESS);
@@ -131,6 +152,42 @@ void ReplaceFirstByte(const std::wstring& path) {
     const char changed = static_cast<char>(original ^ 0x5a);
     ELB_CHECK(WriteFile(file, &changed, 1, &transferred, nullptr) != FALSE &&
               transferred == 1);
+    ELB_CHECK(FlushFileBuffers(file) != FALSE);
+    CloseHandle(file);
+}
+
+uint32_t TestCheckpointCrc32(const char* bytes, size_t size) {
+    uint32_t crc = 0xffffffffu;
+    for (size_t i = 0; i < size; ++i) {
+        crc ^= static_cast<unsigned char>(bytes[i]);
+        for (unsigned int bit = 0; bit < 8; ++bit)
+            crc = (crc >> 1) ^ (0xedb88320u &
+                static_cast<uint32_t>(-static_cast<int32_t>(crc & 1u)));
+    }
+    return ~crc;
+}
+
+void RewriteCheckpointPayload(const std::wstring& path,
+                              const std::function<void(std::string&)>& edit) {
+    std::string bytes = ReadAll(path);
+    ELB_CHECK(bytes.size() >= 16);
+    std::string payload = bytes.substr(16);
+    edit(payload);
+    const uint32_t crc = TestCheckpointCrc32(payload.data(), payload.size());
+    for (unsigned int i = 0; i < 4; ++i)
+        bytes[12 + i] = static_cast<char>((crc >> (i * 8)) & 0xffu);
+    bytes.replace(16, std::string::npos, payload);
+
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+        nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    ELB_CHECK(file != INVALID_HANDLE_VALUE);
+    LARGE_INTEGER start{};
+    ELB_CHECK(SetFilePointerEx(file, start, nullptr, FILE_BEGIN) != FALSE);
+    DWORD written = 0;
+    ELB_CHECK(WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()),
+                        &written, nullptr) != FALSE &&
+              static_cast<size_t>(written) == bytes.size());
+    ELB_CHECK(SetEndOfFile(file) != FALSE);
     ELB_CHECK(FlushFileBuffers(file) != FALSE);
     CloseHandle(file);
 }
@@ -486,6 +543,220 @@ void TestCorruptCheckpointFailsClosedInsteadOfStartingAtFutureEvents() {
     RemoveIfPresent(path);
 }
 
+void TestCheckpointLoadAndSubscriptionFailuresAreClassified() {
+    const std::wstring path = TempPath(L"-failure-classification.chk");
+    RemoveIfPresent(path);
+    auto fake = std::make_shared<FakeWinEvt>();
+    {
+        edr::EventLogBookmarkStore writer(path, L"Application", true, 8,
+                                          fake->Api());
+        ELB_CHECK(writer.Open());
+        edr::EventLogBookmarkStore::Token token = 0;
+        ELB_CHECK(writer.Capture(fake->AddEvent(L"Application", 101), token));
+        ELB_CHECK(writer.Complete(token, true));
+    }
+    const std::string originalBytes = ReadAll(path);
+
+    auto makeFailingApi = [&](DWORD error, bool throws) {
+        auto api = fake->Api();
+        const auto create = api.createBookmark;
+        api.createBookmark = [create, error, throws](const wchar_t* xml) {
+            if (xml != nullptr) {
+                SetLastError(error);
+                if (throws) throw std::runtime_error("injected WinEvt failure");
+                return static_cast<EVT_HANDLE>(nullptr);
+            }
+            return create(xml);
+        };
+        return api;
+    };
+
+    for (const auto failure : {
+             std::pair<DWORD, bool>{ERROR_NOT_ENOUGH_MEMORY, true},
+             std::pair<DWORD, bool>{ERROR_NOT_ENOUGH_MEMORY, false}}) {
+        edr::EventLogBookmarkStore unavailable(path, L"Application", true, 8,
+            makeFailingApi(failure.first, failure.second));
+        std::string error;
+        ELB_CHECK(!unavailable.Open(&error));
+        const auto status = unavailable.GetStatus();
+        ELB_CHECK(status.state ==
+                  edr::EventLogBookmarkStore::State::Unavailable);
+        ELB_CHECK(!error.empty() && !status.lastError.empty());
+        if (!failure.second) {
+            ELB_CHECK(status.lastError.find("win32=" +
+                std::to_string(failure.first) + ")") != std::string::npos);
+        }
+        DWORD flags = 99;
+        EVT_HANDLE bookmark = reinterpret_cast<EVT_HANDLE>(1);
+        ELB_CHECK(!unavailable.PrepareSubscription(flags, bookmark));
+        ELB_CHECK(flags == 0 && bookmark == nullptr);
+        ELB_CHECK(ReadAll(path) == originalBytes);
+    }
+
+    {
+        edr::EventLogBookmarkStore corruptXml(path, L"Application", true, 8,
+            makeFailingApi(ERROR_EVT_MALFORMED_XML_TEXT, false));
+        ELB_CHECK(!corruptXml.Open());
+        ELB_CHECK(corruptXml.GetStatus().state ==
+                  edr::EventLogBookmarkStore::State::Corrupt);
+        ELB_CHECK(ReadAll(path) == originalBytes);
+    }
+
+    {
+        auto api = fake->Api();
+        const auto create = api.createBookmark;
+        bool failResumeCreation = false;
+        api.createBookmark = [create, &failResumeCreation](const wchar_t* xml) {
+            if (xml != nullptr && failResumeCreation) {
+                SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+                return static_cast<EVT_HANDLE>(nullptr);
+            }
+            return create(xml);
+        };
+        edr::EventLogBookmarkStore resumeFailure(path, L"Application", true,
+                                                 8, api);
+        ELB_CHECK(resumeFailure.Open());
+        failResumeCreation = true;
+        DWORD flags = 99;
+        EVT_HANDLE bookmark = reinterpret_cast<EVT_HANDLE>(1);
+        ELB_CHECK(!resumeFailure.PrepareSubscription(flags, bookmark));
+        ELB_CHECK(flags == 0 && bookmark == nullptr);
+        ELB_CHECK(resumeFailure.GetStatus().state ==
+                  edr::EventLogBookmarkStore::State::Unavailable);
+        ELB_CHECK(!resumeFailure.GetStatus().lastError.empty());
+        ELB_CHECK(resumeFailure.GetStatus().lastError.find(
+            "win32=" + std::to_string(ERROR_NOT_ENOUGH_MEMORY) + ")") !=
+            std::string::npos);
+        ELB_CHECK(ReadAll(path) == originalBytes);
+    }
+
+    for (const auto failure : {
+             std::pair<DWORD, bool>{ERROR_NOT_ENOUGH_MEMORY, true},
+             std::pair<DWORD, bool>{ERROR_EVT_MALFORMED_XML_TEXT, false}}) {
+        auto api = fake->Api();
+        const auto create = api.createBookmark;
+        bool failResumeCreation = false;
+        api.createBookmark = [create, &failResumeCreation, failure](
+                                 const wchar_t* xml) {
+            if (xml != nullptr && failResumeCreation) {
+                SetLastError(failure.first);
+                if (failure.second)
+                    throw std::runtime_error("injected resume callback exception");
+                return static_cast<EVT_HANDLE>(nullptr);
+            }
+            return create(xml);
+        };
+        edr::EventLogBookmarkStore resumeFailure(path, L"Application", true,
+                                                 8, api);
+        ELB_CHECK(resumeFailure.Open());
+        failResumeCreation = true;
+        DWORD flags = 99;
+        EVT_HANDLE bookmark = reinterpret_cast<EVT_HANDLE>(1);
+        ELB_CHECK(!resumeFailure.PrepareSubscription(flags, bookmark));
+        ELB_CHECK(flags == 0 && bookmark == nullptr);
+        const auto expected = failure.first == ERROR_EVT_MALFORMED_XML_TEXT
+            ? edr::EventLogBookmarkStore::State::Corrupt
+            : edr::EventLogBookmarkStore::State::Unavailable;
+        ELB_CHECK(resumeFailure.GetStatus().state == expected);
+        ELB_CHECK(!resumeFailure.GetStatus().lastError.empty());
+        if (!failure.second) {
+            const std::string expectedError = "win32=" +
+                std::to_string(failure.first) + ")";
+            ELB_CHECK(resumeFailure.GetStatus().lastError.find(expectedError) !=
+                std::string::npos);
+        }
+        ELB_CHECK(ReadAll(path) == originalBytes);
+    }
+
+    RemoveIfPresent(path);
+}
+
+void TestCheckpointSharingViolationIsUnavailable() {
+    const std::wstring path = TempPath(L"-sharing-violation.chk");
+    RemoveIfPresent(path);
+    auto fake = std::make_shared<FakeWinEvt>();
+    {
+        edr::EventLogBookmarkStore writer(path, L"Application", true, 8,
+                                          fake->Api());
+        ELB_CHECK(writer.Open());
+        edr::EventLogBookmarkStore::Token token = 0;
+        ELB_CHECK(writer.Capture(fake->AddEvent(L"Application", 111), token));
+        ELB_CHECK(writer.Complete(token, true));
+    }
+    const std::string originalBytes = ReadAll(path);
+    HANDLE exclusive = CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr,
+        OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    ELB_CHECK(exclusive != INVALID_HANDLE_VALUE);
+
+    edr::EventLogBookmarkStore unavailable(path, L"Application", true, 8,
+                                            fake->Api());
+    std::string error;
+    ELB_CHECK(!unavailable.Open(&error));
+    ELB_CHECK(unavailable.GetStatus().state ==
+              edr::EventLogBookmarkStore::State::Unavailable);
+    ELB_CHECK(!error.empty());
+    ELB_CHECK(unavailable.GetStatus().lastError.find("win32=" +
+        std::to_string(ERROR_SHARING_VIOLATION) + ")") != std::string::npos);
+    DWORD flags = 99;
+    EVT_HANDLE bookmark = reinterpret_cast<EVT_HANDLE>(1);
+    ELB_CHECK(!unavailable.PrepareSubscription(flags, bookmark));
+    ELB_CHECK(flags == 0 && bookmark == nullptr);
+    CloseHandle(exclusive);
+    ELB_CHECK(ReadAll(path) == originalBytes);
+    RemoveIfPresent(path);
+}
+
+void TestCheckpointChannelAndBookmarkXmlCorruptionAreCorrupt() {
+    const std::wstring path = TempPath(L"-identity-corruption.chk");
+    RemoveIfPresent(path);
+    auto fake = std::make_shared<FakeWinEvt>();
+    {
+        edr::EventLogBookmarkStore writer(path, L"Application", true, 8,
+                                          fake->Api());
+        ELB_CHECK(writer.Open());
+        edr::EventLogBookmarkStore::Token token = 0;
+        ELB_CHECK(writer.Capture(fake->AddEvent(L"Application", 121), token));
+        ELB_CHECK(writer.Complete(token, true));
+    }
+
+    RewriteCheckpointPayload(path, [](std::string& payload) {
+        const size_t channelEnd = payload.find('\0');
+        ELB_CHECK(channelEnd == std::string("Application").size());
+        payload[channelEnd - 1] = 'x';
+    });
+    const std::string wrongChannelBytes = ReadAll(path);
+    edr::EventLogBookmarkStore wrongChannel(path, L"Application", true, 8,
+                                             fake->Api());
+    ELB_CHECK(!wrongChannel.Open());
+    ELB_CHECK(wrongChannel.GetStatus().state ==
+              edr::EventLogBookmarkStore::State::Corrupt);
+    ELB_CHECK(ReadAll(path) == wrongChannelBytes);
+
+    /* Restore a valid channel in place, then damage the XML while preserving
+     * the checkpoint's payload checksum to reach bookmark-identity parsing. */
+    RewriteCheckpointPayload(path, [](std::string& payload) {
+        const size_t channelEnd = payload.find('\0');
+        ELB_CHECK(channelEnd == std::string("Application").size());
+        payload[channelEnd - 1] = 'n';
+    });
+    RewriteCheckpointPayload(path, [](std::string& payload) {
+        const size_t recordEnd = payload.find('\0', payload.find('\0') + 1);
+        ELB_CHECK(recordEnd != std::string::npos);
+        const size_t xmlStart = recordEnd + 1;
+        const size_t bookmark = payload.find("<Bookmark ", xmlStart);
+        ELB_CHECK(bookmark != std::string::npos);
+        payload[bookmark] = '?';
+    });
+    const std::string malformedXmlBytes = ReadAll(path);
+    edr::EventLogBookmarkStore malformedXml(path, L"Application", true, 8,
+                                              fake->Api());
+    ELB_CHECK(!malformedXml.Open());
+    ELB_CHECK(malformedXml.GetStatus().state ==
+              edr::EventLogBookmarkStore::State::Corrupt);
+    ELB_CHECK(ReadAll(path) == malformedXmlBytes);
+    RemoveIfPresent(path);
+}
+
 void TestStaleBookmarkAndNonIncreasingRecordIdReportReset() {
     const std::wstring path = TempPath(L"-reset.chk");
     RemoveIfPresent(path);
@@ -564,8 +835,9 @@ void TestCheckpointDirectoryCannotBeRenamedDuringAtomicSave() {
     const std::wstring directory = ancestorDirectory + L"\\state";
     const std::wstring path = directory + L"\\checkpoint";
     PSECURITY_DESCRIPTOR descriptor = nullptr;
-    ELB_CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorW(
-        L"D:P(A;;FA;;;OW)", SDDL_REVISION_1, &descriptor, nullptr) != FALSE);
+    std::string stateSdError;
+    descriptor = edr::CreateOwnerOnlyDescriptor(stateSdError);
+    ELB_CHECK(descriptor != nullptr);
     SECURITY_ATTRIBUTES attributes{};
     attributes.nLength = sizeof(attributes);
     attributes.lpSecurityDescriptor = descriptor;
@@ -684,6 +956,9 @@ void RunEventLogBookmarkTests() {
     TestUnconsumedFragmentReceiptFailsClosedWhenEventIsDestroyed();
     TestFailedEarlierProcessingLatchesGapWithoutSkippingCheckpoint();
     TestCorruptCheckpointFailsClosedInsteadOfStartingAtFutureEvents();
+    TestCheckpointLoadAndSubscriptionFailuresAreClassified();
+    TestCheckpointSharingViolationIsUnavailable();
+    TestCheckpointChannelAndBookmarkXmlCorruptionAreCorrupt();
     TestStaleBookmarkAndNonIncreasingRecordIdReportReset();
     TestCheckpointWriteFailureIsVisibleAndStopsSubscription();
     TestCheckpointDirectoryCannotBeRenamedDuringAtomicSave();

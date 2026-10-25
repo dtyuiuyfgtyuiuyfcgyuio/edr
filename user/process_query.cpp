@@ -81,6 +81,29 @@ std::string ResolveProcessImagePath(DWORD pid) {
     return WideToUtf8(path, size);
 }
 
+bool ResolveProcessContext(DWORD pid, uint64_t eventTime100ns,
+                           std::string& image, uint64_t& startTime100ns) {
+    image.clear();
+    startTime100ns = 0;
+    if (pid == 0) return false;
+    std::vector<wchar_t> path(32768);
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return false;
+    FILETIME created{}, exited{}, kernel{}, user{};
+    DWORD size = static_cast<DWORD>(path.size());
+    const BOOL haveTime = GetProcessTimes(process, &created, &exited, &kernel, &user);
+    const BOOL haveImage = haveTime && QueryFullProcessImageNameW(process, 0, path.data(), &size);
+    CloseHandle(process);
+    if (!haveTime || !haveImage || size == 0) return false;
+    const uint64_t start = (static_cast<uint64_t>(created.dwHighDateTime) << 32) |
+                          created.dwLowDateTime;
+    if (start == 0 || (eventTime100ns != 0 && start > eventTime100ns)) return false;
+    image = WideToUtf8(path.data(), size);
+    if (image.empty()) return false;
+    startTime100ns = start;
+    return true;
+}
+
 std::string ImageBaseName(const std::string& imagePath) {
     if (imagePath.empty()) return {};
 

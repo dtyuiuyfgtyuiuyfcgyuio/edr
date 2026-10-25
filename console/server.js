@@ -1,9 +1,11 @@
 const crypto = require('crypto');
 const express = require('express');
 const fs = require('fs');
+const fsPromises = require('node:fs/promises');
 const http = require('http');
 const https = require('https');
 const path = require('path');
+const { setImmediate: yieldToLoop } = require('node:timers/promises');
 const { ResponseClient, assertResponseAuditWritable } = require('./response_client');
 const {
     RESPONSE_AUDIT_STATUSES,
@@ -16,6 +18,10 @@ const { resolveWithinBase } = require('./path_guard');
 const { TECHNIQUE_CONFIG_MAP } = require('./technique_config_map');
 const { resolveDeploymentSecurity, assertBindAllowed } = require('./deployment_security');
 const { buildProcessHunt } = require('./process_hunt');
+const { parseIocSet, runRetroHunt } = require('./retro_hunt');
+const { readHuntHistory } = require('./retro_hunt_history');
+const { buildNavigatorLayer } = require('./navigator_layer');
+const { createQueryGate, LedgerQueryBusyError } = require('./query_gate');
 
 const LIMITS = Object.freeze({
     bodyBytes: 256 * 1024,
@@ -33,6 +39,8 @@ const LIMITS = Object.freeze({
     auditScanBytes: 16 * 1024 * 1024,
     auditLineBytes: 64 * 1024,
     auditReadChunkBytes: 64 * 1024,
+    auditVerifyBytes: 256 * 1024 * 1024,
+    auditVerifyRecords: 200000,
 });
 
 class ValidationError extends Error {}
@@ -564,6 +572,142 @@ function readJsonLinesTailImpl(file, options = {}) {
     }
 }
 
+function sameAuditSnapshot(left, right) {
+    return left.dev === right.dev && left.ino === right.ino &&
+        left.size === right.size && left.mtimeNs === right.mtimeNs &&
+        left.ctimeNs === right.ctimeNs;
+}
+
+function auditReadError(code, message) {
+    const error = new Error(message);
+    error.code = code;
+    return error;
+}
+
+/* Async equivalent of readJsonLinesTailImpl. Capture the EOF and bounded byte
+ * range once, read by explicit position from one handle, then reject any
+ * short read or metadata change rather than returning a mixed snapshot. */
+async function readJsonLinesTailAsyncImpl(file, options = {}) {
+    const maxBytes = options.maxBytes ?? LIMITS.auditScanBytes;
+    const maxLineBytes = options.maxLineBytes ?? LIMITS.auditLineBytes;
+    const maxRecords = options.maxRecords ?? LIMITS.auditEvents;
+    const maxPhysicalLines = options.maxPhysicalLines ?? Math.max(maxRecords * 5, 100000);
+    const metadata = {
+        scanned_bytes: 0,
+        window_truncated: false,
+        malformed_count: 0,
+        oversized_count: 0,
+        invalid_utf8_count: 0,
+        truncated_tail: false,
+    };
+    let descriptor;
+    try {
+        descriptor = await fsPromises.open(file, 'r');
+        const before = await descriptor.stat({ bigint: true });
+        if (!before.isFile()) throw auditReadError('EDR_AUDIT_UNAVAILABLE', 'audit path is not a file');
+        if (before.size > BigInt(Number.MAX_SAFE_INTEGER))
+            throw auditReadError('EDR_AUDIT_UNAVAILABLE', 'audit file size is not safely addressable');
+
+        const size = Number(before.size);
+        const bytesToRead = Math.min(size, maxBytes);
+        const start = size - bytesToRead;
+        const buffer = Buffer.allocUnsafe(bytesToRead);
+        let total = 0;
+        let chunksSinceYield = 0;
+        while (total < bytesToRead) {
+            const length = Math.min(bytesToRead - total, LIMITS.auditReadChunkBytes);
+            const { bytesRead } = await descriptor.read(buffer, total, length, start + total);
+            if (bytesRead === 0)
+                throw auditReadError('EDR_AUDIT_SHORT_READ', 'audit snapshot ended before its captured range');
+            total += bytesRead;
+            chunksSinceYield += 1;
+            if (chunksSinceYield >= 16) {
+                chunksSinceYield = 0;
+                await yieldToLoop();
+            }
+        }
+
+        const after = await descriptor.stat({ bigint: true });
+        const named = await fsPromises.stat(file, { bigint: true });
+        if (!sameAuditSnapshot(before, after) || !sameAuditSnapshot(before, named))
+            throw auditReadError('EDR_AUDIT_SNAPSHOT_CHANGED', 'audit snapshot changed during read');
+
+        metadata.scanned_bytes = total;
+        metadata.window_truncated = start > 0;
+        const data = total === buffer.length ? buffer : buffer.subarray(0, total);
+        if (!data.length) return { records: [], ...metadata };
+
+        let contentStart = 0;
+        if (start > 0) {
+            const newline = data.indexOf(0x0a);
+            if (newline < 0) return { records: [], ...metadata };
+            contentStart = newline + 1;
+        }
+        const hasFinalNewline = data[data.length - 1] === 0x0a;
+        let lineEnd = hasFinalNewline ? data.length - 1 : data.length;
+        let physicalLines = 0;
+        let sinceParseYield = 0;
+        const records = [];
+        const decoder = new TextDecoder('utf-8', { fatal: true });
+
+        while (lineEnd > contentStart && records.length < maxRecords &&
+               physicalLines < maxPhysicalLines) {
+            let separator = data.lastIndexOf(0x0a, lineEnd - 1);
+            if (separator < contentStart - 1) separator = contentStart - 1;
+            const lineStart = separator + 1;
+            let actualEnd = lineEnd;
+            if (actualEnd > lineStart && data[actualEnd - 1] === 0x0d)
+                actualEnd -= 1;
+            physicalLines += 1;
+            sinceParseYield += 1;
+            if (actualEnd > lineStart) {
+                const lineBytes = actualEnd - lineStart;
+                if (lineBytes > maxLineBytes) {
+                    metadata.oversized_count += 1;
+                } else {
+                    try {
+                        const text = decoder.decode(data.subarray(lineStart, actualEnd));
+                        try {
+                            records.push(JSON.parse(text));
+                        } catch (_) {
+                            metadata.malformed_count += 1;
+                            if (!hasFinalNewline && lineEnd === data.length)
+                                metadata.truncated_tail = true;
+                        }
+                    } catch (_) {
+                        metadata.invalid_utf8_count += 1;
+                        if (!hasFinalNewline && lineEnd === data.length)
+                            metadata.truncated_tail = true;
+                    }
+                }
+            }
+            if (separator < contentStart) break;
+            lineEnd = separator;
+            if (sinceParseYield >= 512) {
+                sinceParseYield = 0;
+                await yieldToLoop();
+            }
+        }
+        if (records.length >= maxRecords || physicalLines >= maxPhysicalLines)
+            metadata.window_truncated = true;
+        return { records, ...metadata };
+    } catch (error) {
+        if (error.code === 'ENOENT' && descriptor === undefined)
+            return { records: [], ...metadata };
+        error.message = `response audit read failed: ${error.message}`;
+        throw error;
+    } finally {
+        if (descriptor) {
+            try { await descriptor.close(); } catch (_) { /* best-effort close after read failure */ }
+        }
+    }
+}
+
+/* Direct-importers entry point; runtime call sites install a contained wrapper. */
+function readJsonLinesTailAsync(file, options = {}) {
+    return readJsonLinesTailAsyncImpl(file, options);
+}
+
 /* --------------------- Threat Intelligence Integration --------------------- */
 
 const threatIntelCache = new Map();
@@ -656,6 +800,11 @@ function createRuntime(options = {}) {
     const env = options.env || process.env;
     const dataDir = options.dataDir || __dirname;
     const logger = options.logger || console;
+    // Local dependency injection for deterministic disk-reader tests. These
+    // functions cannot be selected or configured through an HTTP request.
+    const verifyLedger = options.ledgerReaders?.verifyFileStream || require('./audit_chain').verifyFileStream;
+    const loadIncidentLedger = options.ledgerReaders?.loadIncidentsAsync || incidents.loadIncidentsAsync;
+    const ledgerQueryGate = createQueryGate();
     const deploymentSecurity = resolveDeploymentSecurity(env);
     const evidenceDir = env.EDR_EVIDENCE_DIR || 'C:\\ProgramData\\EDR\\evidence';
     const responseFoundationEnabled = env.EDR_RESPONSE_CHANNEL_ENABLE === 'true';
@@ -689,6 +838,7 @@ function createRuntime(options = {}) {
         audit: path.join(dataDir, 'audit.jsonl'),
         triage: path.join(dataDir, 'triage.jsonl'),
         playbooks: path.join(dataDir, 'playbooks.jsonl'),
+        retro_hunts: path.join(dataDir, 'retro_hunts.jsonl'),
     };
     /* Sink-side containment for the JSONL persistence layer: every ledger
      * path this runtime touches must resolve inside dataDir, so even a
@@ -705,6 +855,7 @@ function createRuntime(options = {}) {
     const appendJsonLine = (file, value) => appendJsonLineImpl(withinDataDir(file), value);
     const readJsonLines = (file, maxLines) => readJsonLinesImpl(withinDataDir(file), maxLines);
     const readJsonLinesTail = (file, options) => readJsonLinesTailImpl(withinDataDir(file), options);
+    const readJsonLinesTailAsync = (file, options) => readJsonLinesTailAsyncImpl(withinDataDir(file), options);
     /* Detection rule catalog used by the coverage report: explicit option,
      * then env override, then the conventional repo layouts. Resolved to a
      * concrete existing file so /api/rules/coverage can stat it later. */
@@ -1388,6 +1539,125 @@ function createRuntime(options = {}) {
         } catch (error) { next(error); }
     });
 
+    /* Retrospective IOC hunt: stream-scans the historical events ledger
+     * (files.events) against an admin-supplied IOC set. Complements the
+     * native threat intel detector, which only matches future events. All
+     * scan bounds live in the retro_hunt module; this layer adds admission
+     * control (max 2 concurrent hunts), a bounded in-memory history ring
+     * (last 20 runs, matches excluded from list responses) and a one-line
+     * JSON summary ledger (retro_hunts.jsonl). The list route merges the
+     * persisted ledger tail (read via retro_hunt_history) underneath the
+     * in-memory ring so history survives a console restart. Responses only
+     * ever carry the events file's basename, never an absolute server path. */
+    const RETRO_HUNT_CONCURRENCY = 2;
+    const RETRO_HUNT_HISTORY = 20;
+    const RETRO_HUNT_MIN_BYTES = 10 * 1024 * 1024;
+    const RETRO_HUNT_MAX_BYTES = 512 * 1024 * 1024;
+    let retroHuntActive = 0;
+    const retroHuntRuns = new Map(); /* huntId -> full result, insertion-ordered */
+
+    function retroHuntSummaries() {
+        return [...retroHuntRuns.values()].reverse().map(result => {
+            const { matches, ...summary } = result;
+            return { ...summary, match_count: matches.length };
+        });
+    }
+
+    app.post('/api/hunt/retro', auth('admin'), async (req, res, next) => {
+        try {
+            if (Object.keys(req.query).length) throw new ValidationError('query parameters are not accepted');
+            rejectDuplicateJsonKeys(req.rawJsonBody || '');
+            if (!isObject(req.body)) throw new ValidationError('request body must be an object');
+            exactKeys(req.body, ['iocs', 'max_bytes'], 'request body');
+            const maxBytes = req.body.max_bytes === undefined ? 32 * 1024 * 1024 : req.body.max_bytes;
+            if (!Number.isSafeInteger(maxBytes) || maxBytes < RETRO_HUNT_MIN_BYTES || maxBytes > RETRO_HUNT_MAX_BYTES) {
+                throw new ValidationError(`max_bytes must be an integer in [${RETRO_HUNT_MIN_BYTES}, ${RETRO_HUNT_MAX_BYTES}]`);
+            }
+            /* parseIocSet signals bad input with TypeError/RangeError; the
+             * console API contract is ValidationError -> 400. */
+            let iocs;
+            try {
+                iocs = parseIocSet(req.body.iocs);
+            } catch (error) {
+                if (error instanceof TypeError || error instanceof RangeError) {
+                    throw new ValidationError(error.message);
+                }
+                throw error;
+            }
+            if (retroHuntActive >= RETRO_HUNT_CONCURRENCY) {
+                return res.status(503).set('Retry-After', '1').json({
+                    error: 'retro hunt capacity is busy', code: 'retro_hunt_busy',
+                });
+            }
+            retroHuntActive += 1;
+            try {
+                const result = await runRetroHunt({ eventsPath: files.events, iocs, maxBytes });
+                retroHuntRuns.set(result.hunt_id, result);
+                while (retroHuntRuns.size > RETRO_HUNT_HISTORY) {
+                    retroHuntRuns.delete(retroHuntRuns.keys().next().value);
+                }
+                /* The summary ledger is best-effort: a persistence failure
+                 * must not fail an already-completed hunt response. */
+                try {
+                    const { matches, ...summary } = result;
+                    appendJsonLine(files.retro_hunts, { ...summary, match_count: matches.length });
+                } catch (persistError) {
+                    logger.warn(`[edr-console] retro hunt summary append failed: ${persistError.message}`);
+                }
+                return res.json(result);
+            } finally {
+                retroHuntActive -= 1;
+            }
+        } catch (error) { return next(error); }
+    });
+
+    app.get('/api/hunt/retro', auth('read'), async (req, res, next) => {
+        try {
+            if (Object.keys(req.query).length) throw new ValidationError('query parameters are not accepted');
+            /* History merge semantics: the persisted ledger tail (runs from
+             * previous console lifetimes, read bounded by retro_hunt_history)
+             * fills the list underneath the in-memory ring. The ledger is
+             * appended in hunt-completion order, so every memory entry is
+             * newer than every history-only entry and appending the deduped
+             * history after the memory summaries keeps the result
+             * newest-first. Memory wins on hunt_id conflicts (it is
+             * authoritative and may carry runtime-only fields), and every
+             * entry is labelled source 'memory' | 'history' so operators can
+             * tell restart-surviving rows apart. */
+            const memory = retroHuntSummaries().map(summary => ({ ...summary, source: 'memory' }));
+            const history = await readHuntHistory({
+                historyPath: withinDataDir(files.retro_hunts),
+                limit: RETRO_HUNT_HISTORY,
+            });
+            const seen = new Set(memory.map(summary => summary.hunt_id));
+            const merged = memory.concat(history.hunts
+                .filter(entry => !seen.has(entry.hunt_id))
+                .map(entry => ({ ...entry, source: 'history' })));
+            return res.json({ hunts: merged.slice(0, RETRO_HUNT_HISTORY) });
+        } catch (error) { return next(error); }
+    });
+
+    app.get('/api/hunt/retro/:huntId', auth('read'), async (req, res, next) => {
+        try {
+            const huntId = boundedString(req.params.huntId, 'huntId', 64, true);
+            /* Detail source decision: an in-memory hit returns the full hunt
+             * result (matches array included) labelled source 'memory'; a
+             * persisted-only hit returns the stored summary exactly as
+             * appended to retro_hunts.jsonl (never a matches array) labelled
+             * source 'history'. Callers must treat a 'history' detail hit as
+             * summary-only. */
+            const result = retroHuntRuns.get(huntId);
+            if (result) return res.json({ ...result, source: 'memory' });
+            const history = await readHuntHistory({
+                historyPath: withinDataDir(files.retro_hunts),
+                limit: RETRO_HUNT_HISTORY,
+            });
+            const entry = history.hunts.find(hunt => hunt.hunt_id === huntId);
+            if (entry) return res.json({ ...entry, source: 'history' });
+            return res.status(404).json({ error: 'hunt not found' });
+        } catch (error) { return next(error); }
+    });
+
     function dryRunResponse(action) {
         return async (req, res, next) => {
             try {
@@ -1624,7 +1894,29 @@ function createRuntime(options = {}) {
                 if (!enableReal || !responseFoundationEnabled || !responseClient) {
                     if (responseFoundationEnabled && responseClient) {
                         try {
-                            await responseClient.readiness();
+                            const readiness = await responseClient.readiness();
+                            const capabilityMode = readiness && readiness.capabilities &&
+                                readiness.capabilities[capabilityKey];
+                            if (capabilityMode !== 'dry_run') {
+                                /* A console dry-run must never forward a suspend/resume to a
+                                 * native channel whose matching capability is real. */
+                                if (capabilityMode === 'real') {
+                                    const audit = {
+                                        timestamp: new Date().toISOString(), action,
+                                        effective_mode: 'dry_run', status: 'local_only', reason, target, requestedBy,
+                                    };
+                                    appendJsonLine(files.audit, audit);
+                                    return res.json({ ok: true, action,
+                                        effective_mode: 'dry_run', status: 'local_only',
+                                        target, audit_timestamp: audit.timestamp });
+                                }
+                                const audit = {
+                                    timestamp: new Date().toISOString(), action,
+                                    effective_mode: 'dry_run', status: 'native_not_ready', reason, target, requestedBy,
+                                };
+                                appendJsonLine(files.audit, audit);
+                                return res.status(503).json({ ok: false, action, effective_mode: 'dry_run', status: 'native_not_ready', target });
+                            }
                             const result = await responseClient[clientMethod]({ reason, target });
                             if (result.effective_mode === 'dry_run') {
                                 let consoleAuditWritten = true;
@@ -1830,7 +2122,29 @@ function createRuntime(options = {}) {
             if (!realDeleteFileEnabled || !responseFoundationEnabled || !responseClient) {
                 if (responseFoundationEnabled && responseClient) {
                     try {
-                        await responseClient.readiness();
+                        const readiness = await responseClient.readiness();
+                        const deleteFileMode = readiness && readiness.capabilities &&
+                            readiness.capabilities.delete_file;
+                        if (deleteFileMode !== 'dry_run') {
+                            /* A console dry-run must never forward a delete to a
+                             * native channel whose delete_file capability is real. */
+                            if (deleteFileMode === 'real') {
+                                const audit = {
+                                    timestamp: new Date().toISOString(), action: 'delete_file',
+                                    effective_mode: 'dry_run', status: 'local_only', reason, target, requestedBy,
+                                };
+                                appendJsonLine(files.audit, audit);
+                                return res.json({ ok: true, action: 'delete_file',
+                                    effective_mode: 'dry_run', status: 'local_only',
+                                    target, audit_timestamp: audit.timestamp });
+                            }
+                            const audit = {
+                                timestamp: new Date().toISOString(), action: 'delete_file',
+                                effective_mode: 'dry_run', status: 'native_not_ready', reason, target, requestedBy,
+                            };
+                            appendJsonLine(files.audit, audit);
+                            return res.status(503).json({ ok: false, action: 'delete_file', effective_mode: 'dry_run', status: 'native_not_ready', target });
+                        }
                         const result = await responseClient.deleteFile({ reason, target });
                         if (result.effective_mode === 'dry_run') {
                             let consoleAuditWritten = true;
@@ -2010,7 +2324,119 @@ function createRuntime(options = {}) {
         }
     });
 
-    const RESPONSE_AUDIT_ACTIONS = new Set(['terminate', 'quarantine', 'restore_quarantine', 'isolate', 'unisolate', 'delete_file', 'suspend', 'resume']);
+    /* Read-only native triage runs in dry-run and real modes without any
+     * destructive-action readiness gate. Audit only the bounded summary, not
+     * the process/connection rows or file path and digest. */
+    function writeTriageAuditSummary(action, result, req) {
+        const summary = {
+            timestamp: new Date().toISOString(),
+            action,
+            effective_mode: result?.effective_mode || 'real',
+            status: result?.status || 'native_unavailable',
+            requestedBy: sourceIdentity(req.get('x-api-key')),
+        };
+        for (const field of ['requestId', 'ok', 'audit_written', 'count',
+            'max_results', 'truncated', 'size_bytes', 'hash_matched']) {
+            if (result?.[field] !== undefined) summary[field] = result[field];
+        }
+        try {
+            appendJsonLine(files.audit, summary);
+            return true;
+        } catch (_) {
+            logger.error('[edr-console] native triage summary audit failed');
+            return false;
+        }
+    }
+
+    function triageQueryRoute(action, maxLimit, clientMethod) {
+        return async (req, res, next) => {
+            try {
+                exactKeys(req.query, ['max_results'], 'query');
+                let maxResults;
+                const rawMaxResults = req.query.max_results;
+                if (rawMaxResults !== undefined) {
+                    if (typeof rawMaxResults !== 'string' ||
+                        !/^[1-9][0-9]*$/.test(rawMaxResults))
+                        throw new ValidationError(
+                            `max_results must be an integer in [1, ${maxLimit}]`);
+                    maxResults = Number(rawMaxResults);
+                    if (!Number.isSafeInteger(maxResults) || maxResults > maxLimit)
+                        throw new ValidationError(
+                            `max_results must be an integer in [1, ${maxLimit}]`);
+                }
+                if (!responseFoundationEnabled || !responseClient) {
+                    const consoleAuditWritten = writeTriageAuditSummary(action, null, req);
+                    return res.status(503).json({ ok: false, action,
+                        effective_mode: 'real', status: 'native_unavailable',
+                        console_audit_written: consoleAuditWritten });
+                }
+                let result;
+                try {
+                    result = await responseClient[clientMethod]({ maxResults });
+                } catch (_) {
+                    logger.warn('[edr-console] native triage unavailable');
+                    const consoleAuditWritten = writeTriageAuditSummary(action, null, req);
+                    return res.status(503).json({ ok: false, action,
+                        effective_mode: 'real', status: 'native_unavailable',
+                        console_audit_written: consoleAuditWritten });
+                }
+                const consoleAuditWritten = writeTriageAuditSummary(action, result, req);
+                return res.status(result?.ok === true ? 200 : 503).json({
+                    ...result, action, console_audit_written: consoleAuditWritten,
+                });
+            } catch (error) { return next(error); }
+        };
+    }
+
+    app.get('/api/response/triage/processes', auth('admin'),
+        triageQueryRoute('triage_processes', 200, 'triageProcesses'));
+    app.get('/api/response/triage/connections', auth('admin'),
+        triageQueryRoute('triage_connections', 512, 'triageConnections'));
+    app.post('/api/response/triage/file', auth('admin'), async (req, res, next) => {
+        try {
+            if (Object.keys(req.query).length)
+                throw new ValidationError('query parameters are not accepted');
+            rejectDuplicateJsonKeys(req.rawJsonBody || '');
+            if (!isObject(req.body)) throw new ValidationError('request body must be an object');
+            exactKeys(req.body, ['path', 'sha256'], 'request body');
+            if (typeof req.body.path !== 'string')
+                throw new ValidationError('path must be a string');
+            const targetPath = boundedString(req.body.path, 'path', 4096, true);
+            if (!/^[A-Za-z]:[\\/]/.test(targetPath))
+                throw new ValidationError('path must be an absolute local drive path');
+            let sha256;
+            if (req.body.sha256 !== undefined) {
+                if (typeof req.body.sha256 !== 'string')
+                    throw new ValidationError('sha256 must be a string');
+                sha256 = boundedString(req.body.sha256, 'sha256', 64, true);
+                if (!/^[a-f0-9]{64}$/i.test(sha256))
+                    throw new ValidationError('sha256 must be 64 hex characters');
+            }
+            const action = 'triage_file';
+            if (!responseFoundationEnabled || !responseClient) {
+                const consoleAuditWritten = writeTriageAuditSummary(action, null, req);
+                return res.status(503).json({ ok: false, action,
+                    effective_mode: 'real', status: 'native_unavailable',
+                    console_audit_written: consoleAuditWritten });
+            }
+            let result;
+            try {
+                result = await responseClient.triageFile({ path: targetPath, sha256 });
+            } catch (_) {
+                logger.warn('[edr-console] native triage unavailable');
+                const consoleAuditWritten = writeTriageAuditSummary(action, null, req);
+                return res.status(503).json({ ok: false, action,
+                    effective_mode: 'real', status: 'native_unavailable',
+                    console_audit_written: consoleAuditWritten });
+            }
+            const consoleAuditWritten = writeTriageAuditSummary(action, result, req);
+            return res.status(result?.ok === true ? 200 : 503).json({
+                ...result, action, console_audit_written: consoleAuditWritten,
+            });
+        } catch (error) { return next(error); }
+    });
+
+    const RESPONSE_AUDIT_ACTIONS = new Set(['terminate', 'quarantine', 'restore_quarantine', 'isolate', 'unisolate', 'delete_file', 'suspend', 'resume', 'triage_processes', 'triage_connections', 'triage_file']);
     const RESPONSE_AUDIT_STATUS_SET = new Set(RESPONSE_AUDIT_STATUSES);
     const SECRET_AUDIT_KEYS = new Set([
         'apikey', 'xapikey', 'authorization', 'commandkey', 'token',
@@ -2055,7 +2481,7 @@ function createRuntime(options = {}) {
         return result;
     }
 
-    app.get('/api/response/audit', auth('admin'), (req, res, next) => {
+    app.get('/api/response/audit', auth('admin'), async (req, res, next) => {
         try {
             exactKeys(req.query, ['limit', 'offset', 'action', 'status', 'phase', 'since', 'until', 'runId', 'caseId'], 'query');
             const parseQueryInteger = (value, name, fallback, minimum, maximum) => {
@@ -2086,11 +2512,19 @@ function createRuntime(options = {}) {
                 throw new ValidationError('status is not supported for action');
             if (since && until && since > until) throw new ValidationError('since must not be after until');
 
-            const tail = readJsonLinesTail(files.audit, {
-                maxBytes: LIMITS.auditScanBytes,
-                maxLineBytes: LIMITS.auditLineBytes,
-                maxRecords: LIMITS.auditEvents,
-            });
+            let tail;
+            try {
+                tail = await readJsonLinesTailAsync(files.audit, {
+                    maxBytes: LIMITS.auditScanBytes,
+                    maxLineBytes: LIMITS.auditLineBytes,
+                    maxRecords: LIMITS.auditEvents,
+                });
+            } catch (_) {
+                return res.status(503).json({
+                    error: 'response audit ledger unavailable',
+                    status: 'unavailable',
+                });
+            }
             let records = tail.records.filter(isObject);
             if (action) records = records.filter(record => record.action === action);
             if (status) records = records.filter(record => record.status === status);
@@ -2120,14 +2554,22 @@ function createRuntime(options = {}) {
         } catch (error) { return next(error); }
     });
 
-    app.get('/api/audit/chain/verify', auth('read'), (req, res, next) => {
+    app.get('/api/audit/chain/verify', auth('read'), async (req, res, next) => {
         try {
             const file = boundedString(req.query.file, 'file', 32, true);
             if (!['alerts','incidents','response'].includes(file)) throw new ValidationError('file must be alerts|incidents|response');
             const map = { alerts: files.alerts, incidents: withinDataDir('incidents.jsonl'), response: files.audit };
             if (Object.keys(req.query).some(k=>k!=='file')) throw new ValidationError('unknown query param');
-            const result = require('./audit_chain').verifyFile(map[file]);
-            res.json(result);
+            return await ledgerQueryGate.run(async () => {
+                const result = await verifyLedger(map[file], {
+                    maxFileBytes: LIMITS.auditVerifyBytes,
+                    maxRecordBytes: LIMITS.auditLineBytes,
+                    maxRecords: LIMITS.auditVerifyRecords,
+                });
+                if (result.status === 'limit_exceeded' || result.status === 'unreadable')
+                    return res.status(503).json(result);
+                return res.json(result);
+            });
         } catch(e){ next(e); }
     });
 
@@ -2137,7 +2579,8 @@ function createRuntime(options = {}) {
     /* NOTE: /summary must be registered before /:incidentId, otherwise Express
      * matches the parameterised route first and 'summary' is read as an id. */
     function incidentUnavailable(res, loaded) {
-        if (loaded.completeness.status === 'limit_exceeded') {
+        if (loaded.completeness.status === 'limit_exceeded' ||
+            loaded.completeness.status === 'truncated') {
             res.status(503).json({
                 error: 'incident replay incomplete',
                 integrity: loaded.integrity,
@@ -2152,13 +2595,16 @@ function createRuntime(options = {}) {
     app.get('/api/incidents/summary', auth('read'), async (req, res, next) => {
         try {
             if (Object.keys(req.query).length) throw new ValidationError('query parameters are not accepted');
-            const loaded = await incidents.loadIncidentsAsync(dataDir);
-            if (incidentUnavailable(res, loaded)) return;
-            return res.json({
-                ...incidents.summarize(loaded.incidents),
-                malformed: loaded.malformed,
-                source: 'incidents.jsonl',
-                integrity: loaded.integrity,
+            return await ledgerQueryGate.run(async () => {
+                const loaded = await loadIncidentLedger(dataDir);
+                if (incidentUnavailable(res, loaded)) return;
+                return res.json({
+                    ...incidents.summarize(loaded.incidents),
+                    malformed: loaded.malformed,
+                    source: 'incidents.jsonl',
+                    integrity: loaded.integrity,
+                    completeness: loaded.completeness,
+                });
             });
         } catch (error) { return next(error); }
     });
@@ -2183,19 +2629,22 @@ function createRuntime(options = {}) {
                 if (!Number.isFinite(minScore) || minScore < 0 || minScore > 100)
                     throw new ValidationError('min_score must be an integer between 0 and 100');
             }
-            const loaded = await incidents.loadIncidentsAsync(dataDir);
-            if (incidentUnavailable(res, loaded)) return;
-            const filtered = incidents.filterIncidents(loaded.incidents, {
-                severity, state, host, tactic, q, minScore,
-            });
-            const total = filtered.length;
-            const page = filtered.slice(offset, offset + limit);
-            return res.json({
-                total,
-                malformed: loaded.malformed,
-                incidents: page,
-                summary: incidents.summarize(filtered),
-                integrity: loaded.integrity,
+            return await ledgerQueryGate.run(async () => {
+                const loaded = await loadIncidentLedger(dataDir);
+                if (incidentUnavailable(res, loaded)) return;
+                const filtered = incidents.filterIncidents(loaded.incidents, {
+                    severity, state, host, tactic, q, minScore,
+                });
+                const total = filtered.length;
+                const page = filtered.slice(offset, offset + limit);
+                return res.json({
+                    total,
+                    malformed: loaded.malformed,
+                    incidents: page,
+                    summary: incidents.summarize(filtered),
+                    integrity: loaded.integrity,
+                    completeness: loaded.completeness,
+                });
             });
         } catch (error) { return next(error); }
     });
@@ -2204,11 +2653,15 @@ function createRuntime(options = {}) {
         try {
             if (Object.keys(req.query).length) throw new ValidationError('query parameters are not accepted');
             const incidentId = boundedString(req.params.incidentId, 'incidentId', 64, true);
-            const loaded = await incidents.loadIncidentsAsync(dataDir);
-            if (incidentUnavailable(res, loaded)) return;
-            const found = loaded.incidents.find(item => item.id === incidentId);
-            if (!found) return res.status(404).json({ error: 'incident not found', integrity: loaded.integrity });
-            return res.json({ incident: found, integrity: loaded.integrity });
+            return await ledgerQueryGate.run(async () => {
+                const loaded = await loadIncidentLedger(dataDir);
+                if (incidentUnavailable(res, loaded)) return;
+                const found = loaded.incidents.find(item => item.id === incidentId);
+                if (!found) return res.status(404).json({ error: 'incident not found', integrity: loaded.integrity,
+                    completeness: loaded.completeness });
+                return res.json({ incident: found, integrity: loaded.integrity,
+                    completeness: loaded.completeness });
+            });
         } catch (error) { return next(error); }
     });
 
@@ -2216,13 +2669,18 @@ function createRuntime(options = {}) {
         try {
             if (Object.keys(req.query).length) throw new ValidationError('query parameters are not accepted');
             const incidentId = boundedString(req.params.incidentId, 'incidentId', 64, true);
-            const loaded = await incidents.loadIncidentsAsync(dataDir);
-            if (incidentUnavailable(res, loaded)) return;
-            const found = loaded.incidents.find(item => item.id === incidentId);
-            if (!found) return res.status(404).json({ error: 'incident not found', integrity: loaded.integrity });
-            const graph = incidents.buildGraph(found);
-            if (!graph) return res.status(404).json({ error: 'incident not found', integrity: loaded.integrity });
-            return res.json({ graph, integrity: loaded.integrity });
+            return await ledgerQueryGate.run(async () => {
+                const loaded = await loadIncidentLedger(dataDir);
+                if (incidentUnavailable(res, loaded)) return;
+                const found = loaded.incidents.find(item => item.id === incidentId);
+                if (!found) return res.status(404).json({ error: 'incident not found', integrity: loaded.integrity,
+                    completeness: loaded.completeness });
+                const graph = incidents.buildGraph(found);
+                if (!graph) return res.status(404).json({ error: 'incident not found', integrity: loaded.integrity,
+                    completeness: loaded.completeness });
+                return res.json({ graph, integrity: loaded.integrity,
+                    completeness: loaded.completeness });
+            });
         } catch (error) { return next(error); }
     });
 
@@ -3071,6 +3529,33 @@ function createRuntime(options = {}) {
         } catch (error) { return next(error); }
     });
 
+    /* ATT&CK Navigator layer export: techniques scored by deployed rule count
+     * (read-only). Reuses the same cached, sha256-validated rule catalog as
+     * the sibling coverage routes. */
+    app.get('/api/rules/coverage/navigator', auth('read'), (req, res, next) => {
+        try {
+            exactKeys(req.query, [], 'query');
+            if (!files.rulesCatalog)
+                return res.status(503).json({ error: 'rule catalog unavailable (set EDR_RULES_PATH)' });
+            let stat;
+            try { stat = fs.statSync(files.rulesCatalog); } catch (_) {
+                return res.status(503).json({ error: 'rule catalog unreadable' });
+            }
+            const raw = fs.readFileSync(files.rulesCatalog, 'utf8');
+            const sha256 = crypto.createHash('sha256').update(raw, 'utf8').digest('hex');
+            if (!coverageCache || coverageCache.mtimeMs !== stat.mtimeMs ||
+                coverageCache.size !== stat.size || coverageCache.sha256 !== sha256) {
+                try {
+                    const doc = JSON.parse(raw);
+                    coverageCache = { mtimeMs: stat.mtimeMs, size: stat.size, sha256, doc };
+                } catch (_) {
+                    return res.status(503).json({ error: 'rule catalog is not valid JSON' });
+                }
+            }
+            res.json(buildNavigatorLayer(coverageCache.doc, { name: 'EDR rule coverage' }));
+        } catch (error) { return next(error); }
+    });
+
     /* Evidence browsing — read-only, never triggers response actions. */
     app.get('/api/evidence', auth('read'), (req, res, next) => {
         try {
@@ -3226,6 +3711,11 @@ function createRuntime(options = {}) {
 
     app.use((error, _req, res, _next) => {
         if (error instanceof ValidationError) return res.status(400).json({ error: error.message });
+        if (error instanceof LedgerQueryBusyError) {
+            return res.status(503).set('Retry-After', '1').json({
+                error: 'ledger query capacity is busy', code: 'ledger_query_busy',
+            });
+        }
         if (error && (error.type === 'entity.too.large' || error.type === 'entity.parse.failed')) {
             return res.status(400).json({ error: 'invalid or oversized JSON body' });
         }
@@ -3304,5 +3794,6 @@ module.exports = {
     normalizeNativeAlert,
     normalizeRawEvent,
     readJsonLinesTail,
+    readJsonLinesTailAsync,
     safeEqual,
 };

@@ -1,0 +1,153 @@
+/tools/ghidra/
+/tools/downloads/
+/tools/ghidra-mcp/state/
+/tools/ghidra-mcp/ghidra_scripts/bin/
+
+# Manual response-channel test artifacts (repo root)
+/alerts.jsonl
+/edr-native-response-*
+
+# Build directories (dozens of build-* variants)
+/build*/
+/build/
+*.obj
+*.pdb
+*.exe
+*.lib
+*.dll
+vc140.pdb
+
+# Build and test logs at repo root
+*.log
+clean_build.txt
+clean_db.txt
+rebuild_db.txt
+rebuild_nt.txt
+
+# One-off helper scripts and probes at repo root
+.tmp_*
+._*
+_test_share.txt
+_test_*
+test_write.txt
+test5.log
+_patch.txt
+_svcpath_*
+_build_*
+_ctest.log
+_diag*.obj
+_inject_ccdb_includes.py
+compile_commands.json
+sel.log
+build_debug_log.txt
+session-ses_020b.md
+pi-enhance.ts
+
+# Batch/cmd one-offs at repo root
+build*.bat
+build*.cmd
+*.cmd
+
+# Node artifacts
+node_modules/
+package-lock.json
+console/node_modules/
+console/tray/node_modules/
+
+# Local run/debug outputs
+/run/
+console/alerts.jsonl
+console/events.jsonl
+console/*.err
+console/*.out
+*.jsonl
+!rules/*.json
+!config/*.json
+edr_task.xml
+vm_service_task.xml
+vm_screenshot*.png
+
+# VM and share artifacts
+/vm_results/
+/vm_share/
+
+# Malware samples (large binaries, never commit)
+/malware_samples/
+
+# Heavy third-party / agent tooling (not part of source)
+/tools/
+/console/node_modules/
+/console/tray/dist/
+/console/tray/node_modules/
+/.claude/
+/.codebuddy/
+/.codegraph/
+/.codex/
+/.cursor/
+!/.cursor/
+/.cursor/*
+!/.cursor/agents/
+!/.cursor/agents/*.md
+/.github/
+/.kiro/
+/.omo/
+/.pi/
+/.workbuddy/
+.repo_memory/
+.avlcode/
+.cache/
+.commandcode/
+.idea/
+.memorax-code/
+.mimosa/
+.superpowers/
+.workbuddy-ai/
+
+# Local credentials and generated publish artifacts
+*.pfx
+*.p12
+*.key
+.env
+.env.*
+!.env.example
+__pycache__/
+*.pyc
+/tests/edr-native-response-key-*.txt
+/driver/out/
+/deploy/vm_package/driver/*.sys
+/deploy/vm_package/driver/*.cat
+/console/tray/bin/
+/console/tray/obj/
+/dist/
+*.csproj.user
+
+# ===== ↑ 以上同步自 .gitignore（「从 .gitignore 同步」只重写以上部分）=====
+.git/
+.hg/
+.svn/
+bower_components/
+jspm_packages/
+__pycache__/
+site-packages/
+venv/
+coverage/
+htmlcov/
+lcov-report/
+cmakefiles/
+cmake-build-*/
+bazel-*/
+pods/
+deriveddata/
+storybook-static/
+playwright-report/
+test-results/
+allure-results/
+allure-report/
+cdk.out/
+*.egg-info/
+*.dist-info/
+eggs/
+pip-wheel-metadata/
+wheels/
+# ----- ↑ 以上为 ZCode 默认排除规则（自定义规则请写在本行下方，不会被同步/恢复改动）-----
+# 自定义规则写在下方（本行提示可删除）

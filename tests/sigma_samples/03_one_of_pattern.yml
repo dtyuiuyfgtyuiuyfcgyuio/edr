@@ -1,0 +1,14 @@
+# Sigma pipeline sample (c): '1 of sel_*' across two selections.
+# Exercises: OR of the glob-matched selections -> engine condition 'any'
+# over two fields (Image, CommandLine).
+title: Rundll32 or PowerShell Web Fetch
+id: 5a5b7a2b-10b8-4b5a-a086-cdcb4d1d7e33
+logsource:
+    product: windows
+    service: process_creation
+detection:
+    sel_image:
+        Image|endswith: '\rundll32.exe'
+    sel_command:
+        CommandLine|contains: 'Invoke-WebRequest'
+    condition: 1 of sel_*

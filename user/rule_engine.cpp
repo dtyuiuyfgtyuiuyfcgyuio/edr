@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "json_lite.h"
+#include "rule_lint.h"
 
 namespace edr {
 
@@ -44,11 +45,9 @@ static std::string HexEncode(const unsigned char* bytes, size_t length) {
     return result;
 }
 
-bool RuleEngine::FingerprintRulesFile(const std::string& path,
-                                      std::string* fingerprint) {
+bool RuleEngine::FingerprintRulesContents(const std::string& contents,
+                                          std::string* fingerprint) {
     if (fingerprint == nullptr) return false;
-    std::ifstream in(path, std::ios::binary);
-    if (!in) return false;
 
     BCRYPT_ALG_HANDLE algorithm = nullptr;
     BCRYPT_HASH_HANDLE hash = nullptr;
@@ -76,17 +75,17 @@ bool RuleEngine::FingerprintRulesFile(const std::string& path,
                                   static_cast<ULONG>(hashObject.size()),
                                   nullptr, 0, 0);
     }
-    std::array<char, 64 * 1024> buffer{};
-    while (status >= 0 && in) {
-        in.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-        const std::streamsize read = in.gcount();
-        if (read > 0) {
-            status = BCryptHashData(hash,
-                                    reinterpret_cast<PUCHAR>(buffer.data()),
-                                    static_cast<ULONG>(read), 0);
-        }
+    for (size_t offset = 0; status >= 0 && offset < contents.size();) {
+        const size_t remaining = contents.size() - offset;
+        const size_t chunk = remaining > 64 * 1024
+                                 ? static_cast<size_t>(64 * 1024)
+                                 : remaining;
+        status = BCryptHashData(
+            hash, reinterpret_cast<PUCHAR>(
+                      const_cast<char*>(contents.data() + offset)),
+            static_cast<ULONG>(chunk), 0);
+        offset += chunk;
     }
-    if (in.bad()) status = static_cast<NTSTATUS>(-1);
     if (status >= 0) {
         status = BCryptFinishHash(hash, digest.data(),
                                   static_cast<ULONG>(digest.size()), 0);
@@ -123,11 +122,15 @@ bool RuleEngine::EvalPredicate(const FieldPredicate& pred, const Event& ev) {
 }
 
 void RuleEngine::LoadFromFile(const std::string& path) {
-    std::vector<Rule> loaded = ParseRulesFile(path);
+    std::string contents;
+    if (!ReadRulesSnapshot(path, &contents))
+        throw std::runtime_error("cannot open rules file: " + path);
+    std::vector<Rule> loaded = ParseRulesSnapshot(contents);
     uint64_t writeTime100ns = 0, size = 0;
     const bool haveStat = StatRulesFile(path, &writeTime100ns, &size);
     std::string fingerprint;
-    const bool haveFingerprint = FingerprintRulesFile(path, &fingerprint);
+    const bool haveFingerprint =
+        FingerprintRulesContents(contents, &fingerprint);
     std::unique_lock<std::shared_mutex> lock(m_mutex);
     m_rules = std::move(loaded);
     m_rulesPath = path;
@@ -139,18 +142,55 @@ void RuleEngine::LoadFromFile(const std::string& path) {
     m_reloadCount = 0;
 }
 
-std::vector<RuleEngine::Rule> RuleEngine::ParseRulesFile(
-        const std::string& path) {
+bool RuleEngine::ReadRulesSnapshot(const std::string& path,
+                                   std::string* contents) {
+    if (contents == nullptr) return false;
     std::ifstream in(path, std::ios::binary);
-    if (!in) {
-        throw std::runtime_error("cannot open rules file: " + path);
-    }
+    if (!in) return false;
     std::stringstream ss;
     ss << in.rdbuf();
+    if (in.bad()) return false;
+    *contents = ss.str();
+    return true;
+}
 
+std::vector<RuleEngine::Rule> RuleEngine::ParseRulesSnapshot(
+        const std::string& contents) {
+    RuleLintReport lint;
+    std::string lintFatal;
+    const bool lintParsed = LintRulesJson(contents, &lint, &lintFatal);
+    if (lintParsed) {
+        /* The standalone lint CLI treats non-house IDs as errors. RuleEngine
+         * keeps its historical support for caller-defined non-empty IDs, so
+         * runtime loading downgrades only this one policy finding. */
+        for (RuleLintIssue& issue : lint.issues) {
+            if (issue.code == "bad_id" && issue.severity == "error") {
+                issue.severity = "warning";
+                --lint.errorCount;
+                ++lint.warningCount;
+            }
+        }
+    }
+    if (!lintParsed || lint.errorCount != 0) {
+        throw std::runtime_error("rule lint rejected candidate:\n" +
+                                 FormatRuleLintReport(lint, false));
+    }
+    for (const RuleLintIssue& issue : lint.issues) {
+        if (issue.severity == "warning") {
+            if (issue.ruleId.empty()) {
+                std::fprintf(stderr, "[edr-rules] lint warning %s: %s\n",
+                             issue.code.c_str(), issue.message.c_str());
+            } else {
+                std::fprintf(stderr,
+                             "[edr-rules] lint warning %s [%s]: %s\n",
+                             issue.code.c_str(), issue.ruleId.c_str(),
+                             issue.message.c_str());
+            }
+        }
+    }
     jsonlite::Value root;
     try {
-        root = jsonlite::parse(ss.str());
+        root = jsonlite::parse(contents);
     } catch (const jsonlite::ParseError& e) {
         throw std::runtime_error(std::string("rules JSON parse: ") + e.what());
     }
@@ -327,8 +367,10 @@ bool RuleEngine::MaybeReload() {
 
     uint64_t writeTime100ns = 0, size = 0;
     if (!StatRulesFile(path, &writeTime100ns, &size)) return false;
+    std::string contents;
+    if (!ReadRulesSnapshot(path, &contents)) return false;
     std::string fingerprint;
-    if (!FingerprintRulesFile(path, &fingerprint)) return false;
+    if (!FingerprintRulesContents(contents, &fingerprint)) return false;
     {
         std::shared_lock<std::shared_mutex> lock(m_mutex);
         /* Unchanged since the last processed stat (loaded or failed). */
@@ -338,7 +380,7 @@ bool RuleEngine::MaybeReload() {
             return false;
     }
     try {
-        std::vector<Rule> loaded = ParseRulesFile(path);
+        std::vector<Rule> loaded = ParseRulesSnapshot(contents);
         {
             std::unique_lock<std::shared_mutex> lock(m_mutex);
             m_rules = std::move(loaded);

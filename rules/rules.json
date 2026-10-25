@@ -4684,7 +4684,7 @@
         "Privilege Escalation",
         "Defense Evasion"
       ],
-      "comments": "Token 权限提升 — SeDebugPrivilege 被非系统进程启用，可能用于窃取令牌或访问 LSASS。数据源: 安全日志 4672（特殊权限登录）或特权监控。",
+      "comments": "Token 权限使用 — 特权监控解析 Security 4673 的 SENSITIVE_USED 与 SeDebugPrivilege；4672 是登录会话权限分配（LOGON_ELEVATED），不证明进程启用或使用权限，不触发本规则。",
       "match": {
         "type": {
           "eq": "PRIVILEGE"
@@ -5638,7 +5638,7 @@
       "mitre_tactic": [
         "Command and Control"
       ],
-      "comments": "DNS beaconing / DGA enrichment (DnsBeaconDetector, opt-in via dns_beacon.enable, off by default). Stamps DNS_QUERY events with dns_beacon_score when a process exceeds dns_beacon.min_query_count queries AND dns_beacon.min_high_entropy_count of them carry dns_entropy > 3.5 bits/char in the window. High-entropy domain names are a strong DGA / DNS-tunnel indicator. Noisy 鈥?tune min_query_count and min_high_entropy_count upward, or set min_high_entropy_count=0 for pure volume-based detection. High-confidence band (score 20..100); the low band EDR-244 covers 10..19 and does not overlap.",
+      "comments": "Opt-in DNS query-volume/high-entropy enrichment (dns_beacon.enable, default off). Counts completed queries in the strict (event_time - window, event_time] sliding window, isolated by endpoint, source and reliable process instance. Both configured query-count and high-entropy-count thresholds must be met. Score is min(100, retained query count); this deliberately uses the legacy 20..100 band, not the 55+ house band. EDR-244 covers 10..19. A rising episode can emit again when it crosses into this higher band; repeats within the same band are suppressed. Statistical evidence merits investigation and does not prove C2 or tunneling. Alert only; no automatic response.",
       "match": {
         "type": {
           "eq": "DNS_QUERY"
@@ -5659,7 +5659,7 @@
       "mitre_tactic": [
         "Command and Control"
       ],
-      "comments": "Lower-confidence DNS beaconing band (DnsBeaconDetector, same opt-in). Fires at score 10..19, covering early-window accumulation or configuration with a lower threshold. Log action by design 鈥?pure volume without sufficient high-entropy evidence is ambiguous.",
+      "comments": "Lower-confidence DNS query-volume/high-entropy band (same opt-in dns_beacon detector and strict process-instance sliding window). Deliberate legacy score band 10..19; action=alert and severity=medium. Both configured thresholds must be met. Volume and entropy remain heuristic evidence. A later crossing into 20..100 emits EDR-243 once; falling below the detection thresholds rearms the episode. No automatic response.",
       "match": {
         "type": {
           "eq": "DNS_QUERY"
@@ -7530,7 +7530,7 @@
       "mitre_tactic": [
         "Command and Control"
       ],
-      "comments": "DoH abuse detector (doh_abuse.enable, off by default) flags processes resolving known DNS-over-HTTPS resolver endpoints, especially non-browser tools, repeated lookups, and multi-provider bootstrap bursts that bypass local DNS monitoring. 55+ alerted; 75+ malicious.",
+      "comments": "DoH abuse detector (doh_abuse.enable, off by default) scores queries to known DNS-over-HTTPS provider hostnames as investigation leads. Completed queries aggregate only within a reliable process instance and endpoint/source/full-image scope; unknown identity retains single-query evidence. Resolving a provider does not establish actual DoH use, monitoring bypass, or malicious execution. 55+ alerted; 75+ receives the detector's malicious score label.",
       "match": {
         "doh_abuse_score": {
           "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
@@ -10787,6 +10787,480 @@
         "dns_dga_score": {
           "regex": "^(?:[6-9][0-9]|100)$"
         }
+      }
+    },
+    {
+      "id": "EDR-515",
+      "severity": "medium",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": [
+        "T1059",
+        "T1005",
+        "T1071"
+      ],
+      "mitre_tactic": [
+        "Execution",
+        "Collection",
+        "Command and Control"
+      ],
+      "comments": "Learned behavior baseline deviation, suspicious band (behavior_baseline.enable, off by default): BehaviorBaselineDetector score 55-74 = at least two of the three categories (unseen child image 40, unseen write directory 30, unseen endpoint 30) deviating from the frozen per-image baseline. T1059/T1005/T1071 cover the three category faces; behavior_baseline_signals names which ones actually fired. Deviation is heuristic, not confirmed compromise: software updates and new deployments legitimately add children, directories and endpoints, so this band is logged for tuning while the baseline settles. Deliberately excludes the 50-54 dead band; see EDR-516 for the 75+ band.",
+      "match": {
+        "behavior_baseline_score": {
+          "regex": "^(?:5[5-9]|6[0-9]|7[0-4])$"
+        }
+      }
+    },
+    {
+      "id": "EDR-516",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": [
+        "T1059",
+        "T1005",
+        "T1071"
+      ],
+      "mitre_tactic": [
+        "Execution",
+        "Collection",
+        "Command and Control"
+      ],
+      "comments": "Learned behavior baseline deviation, high band (behavior_baseline.enable, off by default): BehaviorBaselineDetector score 75+ = the image deviated in all three learned categories (unseen child 40 + unseen write directory 30 + unseen endpoint 30 = 100) inside the deviation window. Three simultaneous new behaviors on one program is the full-band shape this detector reserves for alerting; two-category deviation stays in EDR-515. The baseline never requests terminate/isolate/quarantine and alerts describe deviation, not confirmed compromise.",
+      "match": {
+        "behavior_baseline_score": {
+          "regex": "^(?:7[5-9]|[89][0-9]|100)$"
+        }
+      }
+    },
+    {
+      "id": "EDR-517",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": ["T1110.001", "T1078"],
+      "mitre_tactic": ["Credential Access", "Initial Access"],
+      "comments": "Opt-in logon_success detector: same endpoint/source, remote address and domain-qualified account failed at least min_failures within a bounded rolling window before a remote successful logon. Score 75 is investigative correlation, not proof of compromise; alert only, never automatic response. Separate from multi-account password spray.",
+      "match": {
+        "type": {"eq": "LOGON"},
+        "operation_type": {"eq": "LOGON"},
+        "logon_success_score": {"regex": "^(?:7[5-9]|[89][0-9]|100)$"}
+      }
+    },
+    {
+      "id": "EDR-518",
+      "severity": "low",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": ["T1568.002", "T1071.004"],
+      "mitre_tactic": ["Command and Control"],
+      "comments": "Opt-in dns_failure: bounded process-instance window with enough completed 0/9003 queries, distinct name-error queries and name-error percentage. Score 55 is statistical investigative evidence; logging only. Unknown DNS status is excluded. No automatic response.",
+      "match": {
+        "type": {"eq": "DNS_QUERY"},
+        "dns_failure_score": {"regex": "^(?:5[5-9]|6[0-9]|7[0-4])$"}
+      }
+    },
+    {
+      "id": "EDR-519",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": ["T1568.002", "T1071.004"],
+      "mitre_tactic": ["Command and Control"],
+      "comments": "Opt-in dns_failure score 75 additionally requires multiple high-entropy name-error queries in the same reliable process instance. Multiple statistical signals merit investigation but do not prove C2; alert only, never terminate/isolate/quarantine.",
+      "match": {
+        "type": {"eq": "DNS_QUERY"},
+        "dns_failure_score": {"regex": "^(?:7[5-9]|[89][0-9]|100)$"}
+      }
+    },
+    {
+      "id": "EDR-520",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": ["T1204.002"],
+      "mitre_tactic": ["Execution"],
+      "comments": "Opt-in threat_intel feed matched the current SHA-256 of a configured FIM watch file on an added or modified transition. Artifact-local evidence; no actor PID or execution is inferred. Removed files and unknown baselines are excluded. The mapping is an investigative lead for a malicious-file execution risk, not evidence that execution occurred.",
+      "match": {
+        "type": {"eq": "FILE_INTEGRITY"},
+        "fim_action": {"regex": "^(?:added|modified)$"},
+        "fim_baseline": {"eq": "true"},
+        "fim_sha256": {"regex": "^[A-Fa-f0-9]{64}$"},
+        "threat_intel_score": {"regex": "^(?:8[5-9]|9[0-9]|100)$"},
+        "threat_intel_ioc_types": {"eq": "sha256"}
+      }
+      },
+      {
+        "id": "EDR-521",
+        "severity": "high",
+        "action": "alert",
+        "condition": "all",
+        "mitre_tactic": ["Execution"],
+        "comments": "Microsoft Defender Operational event 1121: an attack surface reduction rule blocked an operation. Preserve the ASR rule GUID for investigation; different GUIDs cover different techniques, so no single ATT&CK technique or confirmed infection is inferred. Provider PID is metadata, not a response target.",
+        "match": {
+          "type": {"eq": "DEFENDER"},
+          "source": {"eq": "defender_log"},
+          "defender_event_id": {"eq": "1121"},
+          "operation_type": {"eq": "ASR_BLOCKED"},
+          "asr_rule_id": {"regex": "(?i)^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\\{[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\})$"}
+        }
+      },
+      {
+        "id": "EDR-522",
+        "severity": "low",
+        "action": "log",
+        "condition": "all",
+        "mitre_tactic": ["Execution"],
+        "comments": "Microsoft Defender Operational event 1122: an attack surface reduction rule fired in audit mode. This records a policy observation; it does not report a blocked operation or prove malicious execution. Keep raw rule GUID and event context for policy tuning.",
+        "match": {
+          "type": {"eq": "DEFENDER"},
+          "source": {"eq": "defender_log"},
+          "defender_event_id": {"eq": "1122"},
+          "operation_type": {"eq": "ASR_AUDITED"},
+          "asr_rule_id": {"regex": "(?i)^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\\{[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\})$"}
+        }
+      },
+      {
+        "id": "EDR-523",
+        "severity": "medium",
+        "action": "alert",
+        "condition": "all",
+        "mitre_tactic": ["Execution"],
+        "comments": "Microsoft Defender Operational event 1129: a user overrode an attack surface reduction rule in warn mode. This is a user override observation, not a block or a successful exploit. Review policy and rule GUID; no automatic response is requested.",
+        "match": {
+          "type": {"eq": "DEFENDER"},
+          "source": {"eq": "defender_log"},
+          "defender_event_id": {"eq": "1129"},
+          "operation_type": {"eq": "ASR_WARN_BYPASSED"},
+          "asr_rule_id": {"regex": "(?i)^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\\{[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\})$"}
+        }
+      },
+      {
+        "id": "EDR-524",
+        "severity": "high",
+        "action": "alert",
+        "condition": "all",
+        "mitre_attack": ["T1055.012"],
+        "mitre_tactic": ["Defense Evasion", "Privilege Escalation"],
+        "comments": "Sysmon Operational event 25 reports process image tampering, including hollowing and related image replacement techniques. Preserve the raw Type instead of claiming a specific mechanism. This distinct event does not create a process lifecycle transition and only requests an alert; the mapping is an investigative lead.",
+        "match": {
+          "type": {"eq": "PROCESS_TAMPERING"},
+          "source": {"eq": "sysmon"},
+          "sysmon_event_id": {"eq": "25"},
+          "pid": {"regex": "^[1-9][0-9]{0,9}$"},
+          "image": {"regex": "\\S"},
+          "process_tampering_type": {"regex": "\\S"}
+        }
+    },
+    {
+      "id": "EDR-525",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_tactic": ["Impact"],
+      "comments": "Defender Operational event 1123 reports that controlled folder access blocked a file modification. Preserve the affected path and process name as evidence; a policy block can affect legitimate applications and does not establish ransomware or malicious execution. The provider PID is not a response target.",
+      "match": {
+        "type": {"eq": "DEFENDER"},
+        "source": {"eq": "defender_log"},
+        "defender_event_id": {"eq": "1123"},
+        "operation_type": {"eq": "CFA_BLOCKED"},
+        "detection_path": {"regex": "\\S"},
+        "process_name": {"regex": "\\S"}
+      }
+    },
+    {
+      "id": "EDR-526",
+      "severity": "low",
+      "action": "log",
+      "condition": "all",
+      "mitre_tactic": ["Impact"],
+      "comments": "Defender Operational event 1124 is a controlled folder access audit observation. The operation was not blocked by this policy. Retain the original path and process name for policy tuning without requesting a response.",
+      "match": {
+        "type": {"eq": "DEFENDER"},
+        "source": {"eq": "defender_log"},
+        "defender_event_id": {"eq": "1124"},
+        "operation_type": {"eq": "CFA_AUDITED"},
+        "detection_path": {"regex": "\\S"},
+        "process_name": {"regex": "\\S"}
+      }
+    },
+    {
+      "id": "EDR-527",
+      "severity": "high",
+      "action": "alert",
+      "condition": "all",
+      "mitre_tactic": ["Impact"],
+      "comments": "Defender Operational event 1127 reports a controlled folder access sector write block. This is an attempted write blocked by policy, not evidence that a disk was modified or wiped. Preserve native context for investigation; no automatic termination or file operation is requested.",
+      "match": {
+        "type": {"eq": "DEFENDER"},
+        "source": {"eq": "defender_log"},
+        "defender_event_id": {"eq": "1127"},
+        "operation_type": {"eq": "CFA_SECTOR_WRITE_BLOCKED"},
+        "detection_path": {"regex": "\\S"},
+        "process_name": {"regex": "\\S"}
+      }
+    },
+    {
+      "id": "EDR-528",
+      "severity": "low",
+      "action": "log",
+      "condition": "all",
+      "mitre_tactic": ["Impact"],
+      "comments": "Defender Operational event 1128 is an audited controlled folder access sector write observation. Audit is not a policy block and does not establish successful disk damage. Keep the event separate from file write and sector write block events.",
+      "match": {
+        "type": {"eq": "DEFENDER"},
+        "source": {"eq": "defender_log"},
+        "defender_event_id": {"eq": "1128"},
+        "operation_type": {"eq": "CFA_SECTOR_WRITE_AUDITED"},
+        "detection_path": {"regex": "\\S"},
+        "process_name": {"regex": "\\S"}
+      }
+    },
+    {
+      "id": "EDR-529",
+      "severity": "low",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": ["T1562.002"],
+      "mitre_tactic": ["Defense Evasion"],
+      "comments": "Security 4719 records an audit policy change. Retain native category, subcategory, changes and subject evidence for investigation; routine policy deployment also generates this event. A single change is an observation, not proof that auditing was disabled or an attack occurred.",
+      "match": {
+        "type": {"eq": "AUDIT_LOG"},
+        "source": {"eq": "security_log"},
+        "security_event_id": {"eq": "4719"},
+        "audit_log_event_id": {"eq": "4719"},
+        "operation_type": {"eq": "AUDIT_POLICY_CHANGED"}
+      }
+    },
+    {
+      "id": "EDR-530",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "comments": "Security 1104 reports that the Security log is full. Alert on audit availability so retention or capacity can be investigated. This event does not establish malicious log filling or prove which subsequent events were lost.",
+      "match": {
+        "type": {"eq": "AUDIT_LOG"},
+        "source": {"eq": "security_log"},
+        "security_event_id": {"eq": "1104"},
+        "audit_log_event_id": {"eq": "1104"},
+        "operation_type": {"eq": "SECURITY_LOG_FULL"}
+      }
+    },
+    {
+      "id": "EDR-531",
+      "severity": "low",
+      "action": "log",
+      "condition": "all",
+      "comments": "Sysmon 4 reports a service state transition. Keep the native state and available service/schema versions as sensor evidence. Startup or shutdown may be expected; the provider process is not an attacker or response target.",
+      "match": {
+        "type": {"eq": "AUDIT_LOG"},
+        "source": {"eq": "sysmon"},
+        "sysmon_event_id": {"eq": "4"},
+        "operation_type": {"eq": "SYSMON_SERVICE_STATE_CHANGED"}
+      }
+    },
+    {
+      "id": "EDR-532",
+      "severity": "low",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": ["T1562.001"],
+      "mitre_tactic": ["Defense Evasion"],
+      "comments": "Sysmon 16 reports a sensor configuration update. Preserve its configuration reference and file hash for comparison; the event alone does not establish a malicious change or identify the process that requested it.",
+      "match": {
+        "type": {"eq": "AUDIT_LOG"},
+        "source": {"eq": "sysmon"},
+        "sysmon_event_id": {"eq": "16"},
+        "operation_type": {"eq": "SYSMON_CONFIG_CHANGED"}
+      }
+    },
+    {
+      "id": "EDR-533",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "comments": "Sysmon 255 reports an internal sensor error. Preserve the native ID and Description and alert for telemetry investigation. It may indicate resource or software problems; it does not prove deliberate tampering or quantify lost events.",
+      "match": {
+        "type": {"eq": "AUDIT_LOG"},
+        "source": {"eq": "sysmon"},
+        "sysmon_event_id": {"eq": "255"},
+        "operation_type": {"eq": "SYSMON_ERROR"}
+      }
+    },
+    {
+      "id": "EDR-534",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "comments": "Sysmon 27 reports that executable-file creation was blocked by sensor policy. Preserve the actor and intended path for investigation; this is not successful file creation, execution or proof of maliciousness. A legitimate application can also be blocked. No response action is requested.",
+      "match": {
+        "type": {"eq": "AUDIT_LOG"},
+        "source": {"eq": "sysmon"},
+        "sysmon_event_id": {"eq": "27"},
+        "operation_type": {"eq": "SYSMON_FILE_BLOCK_EXECUTABLE"},
+        "pid": {"regex": "^[1-9][0-9]{0,9}$"},
+        "image": {"regex": "\\S"},
+        "file_path": {"regex": "\\S"}
+      }
+    },
+    {
+      "id": "EDR-535",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "comments": "Sysmon 28 reports that file shredding was blocked by sensor policy. It is a protection observation, not a completed deletion or evidence that data was destroyed. Investigate the native actor and target context; no destructive EDR action is requested.",
+      "match": {
+        "type": {"eq": "AUDIT_LOG"},
+        "source": {"eq": "sysmon"},
+        "sysmon_event_id": {"eq": "28"},
+        "operation_type": {"eq": "SYSMON_FILE_BLOCK_SHREDDING"},
+        "pid": {"regex": "^[1-9][0-9]{0,9}$"},
+        "image": {"regex": "\\S"},
+        "file_path": {"regex": "\\S"}
+      }
+    },
+    {
+      "id": "EDR-536",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": ["T1562.001"],
+      "mitre_tactic": ["Defense Evasion"],
+      "comments": "Defender 5007 reports a configuration change whose native New Value references a concrete path, extension or process exclusion entry. Reuses SigmaHQ's 5007/NewValue exclusion selection concept with anchored registry scopes and explicit entry classification. Routine administrator/GPO activity also matches; do not infer addition, deletion, maliciousness or effective policy. The provider PID is metadata, not a response target.",
+      "match": {
+        "type": {"eq": "DEFENDER"},
+        "source": {"eq": "defender_log"},
+        "defender_event_id": {"eq": "5007"},
+        "operation_type": {"eq": "CONFIG_CHANGED"},
+        "defender_exclusion_kind": {"regex": "^(paths|extensions|processes)$"},
+        "defender_exclusion_entry": {"regex": "\\S"},
+        "defender_exclusion_registry_key": {"regex": "\\S"}
+      }
+    },
+    {
+      "id": "EDR-537",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": ["T1003.006"],
+      "mitre_tactic": ["Credential Access"],
+      "comments": "Security 4662 directory control-access audit from a non-machine, non-system subject contains an exact directory replication-right GUID. Reuses SigmaHQ's non-machine-account replication selection (17d619c1-e020-4347-957e-1d1207455c93) with explicit mask and success/failure evidence. Legitimate directory synchronization may match. The recorded permission access does not prove credential extraction. Requires Directory Service Access auditing and an applicable object SACL; the provider PID is metadata only.",
+      "match": {
+        "type": {"eq": "AUDIT_LOG"},
+        "source": {"eq": "security_log"},
+        "security_event_id": {"eq": "4662"},
+        "operation_type": {"eq": "DIRECTORY_OBJECT_ACCESS"},
+        "dcsync_audit_signal": {"eq": "directory_replication_right_access"},
+        "dcsync_audit_rights": {"regex": "\\S"},
+        "directory_access_outcome": {"regex": "^(success|failure)$"}
+      }
+    },
+    {
+      "id": "EDR-538",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": ["T1546.003"],
+      "mitre_tactic": ["Persistence", "Privilege Escalation"],
+      "comments": "Sysmon 21 records creation of a WMI consumer-to-filter binding. Reuses SigmaHQ's WMI binding observation selection and retains both native references. Investigate expected management subscriptions as well as persistence; this record alone does not prove a payload executed or the binding is malicious. Deleted and unknown lifecycle operations do not match. No behavioral PID or destructive response is inferred.",
+      "match": {
+        "type": {"eq": "WMI_EVENT"},
+        "source": {"eq": "sysmon"},
+        "sysmon_event_id": {"eq": "21"},
+        "operation_type": {"eq": "SYSMON_WMI_BINDING"},
+        "wmi_subscription_operation": {"eq": "Created"},
+        "wmi_filter_reference": {"regex": "\\S"},
+        "wmi_consumer_reference": {"regex": "\\S"}
+      }
+    },
+    {
+      "id": "EDR-539",
+      "severity": "low",
+      "action": "log",
+      "condition": "all",
+      "comments": "Security 4648 observes explicit credential use by a process. Preserve subject, target account, logon GUIDs, target server and native caller PID for hunting. Routine RunAs, scheduled tasks and operating-system activity also generate this event; it does not establish successful authentication or remote execution. No destructive action is requested.",
+      "match": {
+        "type": {"eq": "LOGON"},
+        "source": {"eq": "security_log"},
+        "security_event_id": {"eq": "4648"},
+        "operation_type": {"eq": "EXPLICIT_CREDENTIAL_LOGON"},
+        "target_user": {"regex": "\\S"}
+      }
+    },
+    {
+      "id": "EDR-540",
+      "severity": "low",
+      "action": "log",
+      "condition": "all",
+      "comments": "Defender 1125 records a network-protection audit observation. Preserve the native destination, user, process name and detection identifier. Audit mode does not establish a block, a completed connection, credential theft or command-and-control; the provider PID is metadata only.",
+      "match": {
+        "type": {"eq": "DEFENDER"},
+        "source": {"eq": "defender_log"},
+        "defender_event_id": {"eq": "1125"},
+        "operation_type": {"eq": "NETWORK_PROTECTION_AUDIT"},
+        "defender_destination": {"regex": "\\S"}
+      }
+    },
+    {
+      "id": "EDR-541",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "comments": "Defender 1126 records a network-protection block. Investigate the native destination and process-name evidence; it does not prove malicious execution, data loss or that every transport packet was blocked. No behavioral PID or destructive response is inferred from the provider execution metadata.",
+      "match": {
+        "type": {"eq": "DEFENDER"},
+        "source": {"eq": "defender_log"},
+        "defender_event_id": {"eq": "1126"},
+        "operation_type": {"eq": "NETWORK_PROTECTION_BLOCKED"},
+        "defender_destination": {"regex": "\\S"}
+      }
+    },
+    {
+      "id": "EDR-542",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": ["T1110.003"],
+      "mitre_tactic": ["Credential Access"],
+      "comments": "Security 4776: at least 12 failed credential validations across 5 accounts in 60 seconds from one workstation on one authoritative endpoint. A source workstation is not a source IP. This bounded correlation is an investigation lead, not proof of compromise; no process identity or response is inferred.",
+      "match": {
+        "type": {"eq": "LOGON"},
+        "source": {"eq": "security_log"},
+        "security_event_id": {"eq": "4776"},
+        "operation_type": {"eq": "NTLM_CREDENTIAL_VALIDATION"},
+        "ntlm_validation_burst_score": {"eq": "60"}
+      }
+    },
+    {
+      "id": "EDR-543",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": ["T1110.003"],
+      "mitre_tactic": ["Credential Access"],
+      "comments": "A previously affected account passed NTLM credential validation within 120 seconds of a same-workstation same-endpoint failure burst. Credential validation success does not prove a completed logon or account compromise. No destructive response or behavioral PID is inferred.",
+      "match": {
+        "type": {"eq": "LOGON"},
+        "source": {"eq": "security_log"},
+        "security_event_id": {"eq": "4776"},
+        "operation_type": {"eq": "NTLM_CREDENTIAL_VALIDATION"},
+        "ntlm_validation_success_score": {"eq": "70"}
+      }
+    },
+    {
+      "id": "EDR-544",
+      "severity": "low",
+      "action": "log",
+      "condition": "all",
+      "mitre_attack": ["T1006"],
+      "mitre_tactic": ["Defense Evasion"],
+      "comments": "Sysmon 9 observes a process reading a raw storage device. Device is a target device, not a named file; this alone does not establish credential theft, maliciousness, or a response target with verified creation time. Backup, forensic and disk tools also generate this evidence. Investigate with process context; log only.",
+      "match": {
+        "type": {"eq": "AUDIT_LOG"},
+        "source": {"eq": "sysmon"},
+        "sysmon_event_id": {"eq": "9"},
+        "operation_type": {"eq": "SYSMON_RAW_ACCESS_READ"},
+        "target_path": {"regex": "\\S"}
       }
     }
   ]

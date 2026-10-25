@@ -1,0 +1,17 @@
+# Sigma pipeline sample (f): attack.t* technique tags with level: high.
+# Exercises: tags attack.tNNNN[.MMM] -> mitre_attack entries and
+# Sigma level -> EDR severity mapping (high).
+title: Encoded PowerShell Execution
+id: 7f4a12e0-5b7b-4b1a-9f9e-2b6b1c0d5e44
+logsource:
+    product: windows
+    service: process_creation
+detection:
+    selection:
+        Image|endswith: '\powershell.exe'
+        CommandLine|contains: '-enc'
+    condition: selection
+tags:
+    - attack.t1059.001
+    - attack.t1027
+level: high

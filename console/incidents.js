@@ -30,7 +30,6 @@ const MAX_RECORDS_SCANNED = 200000;
 const MAX_INCIDENT_FILE_BYTES = 256 * 1024 * 1024;
 const MAX_INCIDENT_RECORD_BYTES = 64 * 1024;
 const MAX_INCIDENT_STATES = 50000;
-const MAX_MATCHES = 200;
 const MAX_STAGES = 32;
 const MAX_LIST = 64;
 const FIELD_MAX = 512;
@@ -247,9 +246,10 @@ function asyncIntegrity(result) {
  */
 async function loadIncidentsAsync(dataDir, options = {}) {
     const file = options.file || incidentFile(dataDir);
-    const maxIncidents = options.maxIncidents || MAX_INCIDENTS;
     const maxStates = Number.isSafeInteger(options.maxStates) && options.maxStates > 0
         ? options.maxStates : MAX_INCIDENT_STATES;
+    const maxIncidents = Number.isSafeInteger(options.maxIncidents) && options.maxIncidents > 0
+        ? options.maxIncidents : maxStates;
     const maxRecords = Number.isSafeInteger(options.maxRecords) && options.maxRecords > 0
         ? options.maxRecords : MAX_RECORDS_SCANNED;
     const maxRecordBytes = Number.isSafeInteger(options.maxRecordBytes) && options.maxRecordBytes > 0
@@ -332,13 +332,17 @@ async function loadIncidentsAsync(dataDir, options = {}) {
         if (left.id === right.id) return 0;
         return left.id < right.id ? -1 : 1;
     });
+    const truncated = incidents.length > maxIncidents;
     return {
         incidents: incidents.slice(0, maxIncidents),
         malformed,
         scanned,
         exists: true,
         integrity,
-        completeness: complete(),
+        completeness: truncated
+            ? { status: 'truncated', scanned, limit: maxIncidents,
+                available: incidents.length, reason: 'result_count' }
+            : complete(),
     };
 }
 
@@ -424,7 +428,6 @@ function filterIncidents(incidents, filters = {}) {
             i.host.toLowerCase().includes(needle) ||
             i.rules.some(r => r.toLowerCase().includes(needle)) ||
             i.tactics.some(t => t.toLowerCase().includes(needle)));
-        if (result.length > MAX_MATCHES) result = result.slice(0, MAX_MATCHES);
     }
     return result;
 }

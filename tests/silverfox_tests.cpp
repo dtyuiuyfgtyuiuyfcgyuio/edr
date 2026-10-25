@@ -631,6 +631,94 @@ void TestSilverFoxMasqueradeExtension() {
     SF_CHECK(byovdScore != byovdStaging.fields.end());
 }
 
+void TestSilverFoxProcessStopIdentityAndOrdering() {
+    constexpr uint64_t base = 1000000000000ULL;
+
+    auto seedSuspiciousInstance = [&](edr::SilverFoxDetector& detector,
+                                      uint32_t pid,
+                                      const std::string& identity) {
+        edr::Event process = FakeInstallerEvent(pid);
+        process.ts100ns = base + 200;
+        process.processIdentity = identity;
+        detector.Enrich(process);
+        SF_CHECK(process.fields.find(edr::field::kSilverFoxScore) !=
+                 process.fields.end());
+    };
+    auto followUpNetwork = [&](edr::SilverFoxDetector& detector,
+                               uint32_t pid, const std::string& identity) {
+        edr::Event network;
+        network.type = EDR_EVT_NET_CONNECT;
+        network.ts100ns = base + 300;
+        network.pid = pid;
+        network.processIdentity = identity;
+        network.fields[edr::field::kType] = "NET_CONNECT";
+        network.fields[edr::field::kDstIp] = "8.8.8.8";
+        detector.Enrich(network);
+        return network;
+    };
+    auto hasSignal = [](const edr::Event& event, const char* signal) {
+        auto found = event.fields.find(edr::field::kSilverFoxSignals);
+        return found != event.fields.end() &&
+               found->second.find(signal) != std::string::npos;
+    };
+
+    /* A STOP carrying another incarnation's strong identity must not erase
+     * the newer process state associated with the reused PID. */
+    edr::SilverFoxDetector reusedPid(true, 600, 128);
+    seedSuspiciousInstance(reusedPid, 70, "pid-70-new");
+    edr::Event oldIdentityStop;
+    oldIdentityStop.type = EDR_EVT_PROCESS_STOP;
+    oldIdentityStop.ts100ns = base + 250;
+    oldIdentityStop.pid = 70;
+    oldIdentityStop.processIdentity = "pid-70-old";
+    reusedPid.Enrich(oldIdentityStop);
+    auto afterOldIdentityStop =
+        followUpNetwork(reusedPid, 70, "pid-70-new");
+    SF_CHECK(hasSignal(afterOldIdentityStop,
+                       "SUSPICIOUS_PROCESS_NETWORK"));
+
+    /* A delayed STOP for the same instance must not erase newer state. */
+    edr::SilverFoxDetector orderedStop(true, 600, 128);
+    seedSuspiciousInstance(orderedStop, 71, "pid-71-instance");
+    edr::Event delayedStop;
+    delayedStop.type = EDR_EVT_PROCESS_STOP;
+    delayedStop.ts100ns = base + 100;
+    delayedStop.pid = 71;
+    delayedStop.processIdentity = "pid-71-instance";
+    orderedStop.Enrich(delayedStop);
+    auto afterDelayedStop =
+        followUpNetwork(orderedStop, 71, "pid-71-instance");
+    SF_CHECK(hasSignal(afterDelayedStop,
+                       "SUSPICIOUS_PROCESS_NETWORK"));
+
+    /* Weak STOP identity cannot distinguish a retained strong instance. */
+    edr::SilverFoxDetector weakStop(true, 600, 128);
+    seedSuspiciousInstance(weakStop, 72, "pid-72-instance");
+    edr::Event unidentifiedStop;
+    unidentifiedStop.type = EDR_EVT_PROCESS_STOP;
+    unidentifiedStop.ts100ns = base + 250;
+    unidentifiedStop.pid = 72;
+    weakStop.Enrich(unidentifiedStop);
+    auto afterWeakStop =
+        followUpNetwork(weakStop, 72, "pid-72-instance");
+    SF_CHECK(hasSignal(afterWeakStop, "SUSPICIOUS_PROCESS_NETWORK"));
+
+    /* A current STOP for the matching strong identity still retires state. */
+    edr::SilverFoxDetector currentStop(true, 600, 128);
+    seedSuspiciousInstance(currentStop, 73, "pid-73-instance");
+    edr::Event stop;
+    stop.type = EDR_EVT_PROCESS_STOP;
+    stop.ts100ns = base + 250;
+    stop.pid = 73;
+    stop.processIdentity = "pid-73-instance";
+    currentStop.Enrich(stop);
+    auto afterCurrentStop =
+        followUpNetwork(currentStop, 73, "pid-73-instance");
+    SF_CHECK(afterCurrentStop.fields.find(
+                 edr::field::kSilverFoxFamily) ==
+             afterCurrentStop.fields.end());
+}
+
 } // namespace
 
 void RunSilverFoxTests() {
@@ -645,4 +733,5 @@ void RunSilverFoxTests() {
     TestSilverFoxIocRule();
     TestSilverFoxByovdSignals();
     TestSilverFoxMasqueradeExtension();
+    TestSilverFoxProcessStopIdentityAndOrdering();
 }

@@ -1,10 +1,14 @@
 # sign_driver.ps1 - create a self-signed test code-signing cert and sign the
 # freshly built EDR driver variants so they load under Windows test-signing.
+# Requires EDR_SIGN_PFX_PASSWORD (the test PFX password; never stored in the repo).
 $ErrorActionPreference = "Stop"
 $base     = "C:\Users\111\edr\driver"
 $build    = Join-Path $env:TEMP "edr_build"
 $signtool = "C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\signtool.exe"
-$pwPlain  = "edrtest"
+$pwPlain  = $env:EDR_SIGN_PFX_PASSWORD
+if (-not $pwPlain) {
+    throw "EDR_SIGN_PFX_PASSWORD is not set. The test signing PFX password is never stored in this repo; export it in the host shell before running this script."
+}
 
 Write-Host "[1] create test code-signing cert in CurrentUser\My"
 $cert = New-SelfSignedCertificate -Type CodeSigningCert `

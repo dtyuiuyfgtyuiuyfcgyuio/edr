@@ -5,14 +5,35 @@ All host-side invocation goes through this module so the host command line
 never contains shell words (cmd/powershell) that the sandbox blocks. The
 guest-side program (e.g. cmd.exe) is passed as a VBoxManage argument, which is
 fine because it runs inside the VM, not on the host shell.
+
+Test VM credentials are never stored in this repository. Set EDR_VM_USER /
+EDR_VM_PASS before use; missing values raise a clear error at call time.
+EDR_VM_NAME overrides the VM name (default "111"; the name is not a secret).
 """
+import os
 import subprocess
 import sys
 
 VBX = r"C:\Program Files\Oracle\VirtualBox\VBoxManage.exe"
-VM = "111"
-USER = "vboxuser"
-PASS = "111"
+VM = os.environ.get("EDR_VM_NAME", "111")
+USER = os.environ.get("EDR_VM_USER")
+PASS = os.environ.get("EDR_VM_PASS")
+
+
+def require_credentials():
+    """Return (user, password) for the guest account or fail with a clear hint.
+
+    The test VM password is treated as compromised and must not live in the
+    repository; export EDR_VM_USER / EDR_VM_PASS in the host shell instead.
+    """
+    missing = [name for name, value in (("EDR_VM_USER", USER),
+                                        ("EDR_VM_PASS", PASS)) if not value]
+    if missing:
+        raise SystemExit(
+            "[vm_ctl] missing environment variable(s): %s. The test VM "
+            "credentials are not stored in this repo; set them before use."
+            % ", ".join(missing))
+    return USER, PASS
 
 
 def vbx(args, timeout=60, text=True):
@@ -26,7 +47,8 @@ def vbx(args, timeout=60, text=True):
 
 def guest_run(exe, args=None, timeout=90, as_user=True):
     """Run <exe> inside the guest. args: list of strings."""
-    full = ["guestcontrol", VM, "run", "--username", USER, "--password", PASS,
+    user, password = require_credentials()
+    full = ["guestcontrol", VM, "run", "--username", user, "--password", password,
             "--exe", exe]
     if args:
         full += ["--"] + [str(a) for a in args]
@@ -39,24 +61,28 @@ def guest_cmd(cmdline, timeout=90):
 
 
 def guest_mkdir(path):
-    return vbx(["guestcontrol", VM, "mkdir", "--username", USER, "--password",
-                PASS, "--parents", path], timeout=30)
+    user, password = require_credentials()
+    return vbx(["guestcontrol", VM, "mkdir", "--username", user, "--password",
+                password, "--parents", path], timeout=30)
 
 
 def guest_copyto(src, dst):
     # positional src dst (--target-directory silently misbehaves)
-    return vbx(["guestcontrol", VM, "copyto", "--username", USER, "--password",
-                PASS, src, dst], timeout=120)
+    user, password = require_credentials()
+    return vbx(["guestcontrol", VM, "copyto", "--username", user, "--password",
+                password, src, dst], timeout=120)
 
 
 def guest_copyfrom(src, dst):
-    return vbx(["guestcontrol", VM, "copyfrom", "--username", USER, "--password",
-                PASS, src, dst], timeout=120)
+    user, password = require_credentials()
+    return vbx(["guestcontrol", VM, "copyfrom", "--username", user, "--password",
+                password, src, dst], timeout=120)
 
 
 def guest_ps_list():
-    return vbx(["guestcontrol", VM, "list", "processes", "--username", USER,
-                "--password", PASS], timeout=30)
+    user, password = require_credentials()
+    return vbx(["guestcontrol", VM, "list", "processes", "--username", user,
+                "--password", password], timeout=30)
 
 
 if __name__ == "__main__":

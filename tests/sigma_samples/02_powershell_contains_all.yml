@@ -1,0 +1,15 @@
+# Sigma pipeline sample (b): |contains|all with multiple tokens.
+# Exercises: all tokens ANDed into one lookahead-conjunction regex
+# (?i)^(?=.*(?:-enc))(?=.*(?: -w hidden)), combined with |endswith on Image.
+title: Encoded PowerShell With Hidden Window
+id: 0b8165de-7726-42d1-8ca7-586bdace1cd6
+logsource:
+    product: windows
+    service: process_creation
+detection:
+    selection:
+        Image|endswith: '\powershell.exe'
+        CommandLine|contains|all:
+            - ' -enc '
+            - ' -w hidden'
+    condition: selection

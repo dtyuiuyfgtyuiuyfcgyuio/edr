@@ -31,6 +31,7 @@ public:
         m_parseErrors.fetch_add(count);
     }
     void MarkSourceAvailable() noexcept { m_sourceState.store(1); }
+    void ResetSourceState() noexcept { m_sourceState.store(0); }
     void RecordSnapshotSuccess() noexcept {
         m_successfulSnapshots.fetch_add(1);
         FILETIME now = {};

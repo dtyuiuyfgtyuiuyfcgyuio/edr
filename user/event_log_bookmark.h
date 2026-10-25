@@ -108,6 +108,13 @@ public:
     static const char* StateName(State state);
 
 private:
+    enum class CheckpointLoadResult {
+        Loaded,
+        Missing,
+        Corrupt,
+        Unavailable,
+    };
+
     struct PendingRecord {
         uint64_t recordId = 0;
         std::wstring bookmarkXml;
@@ -116,7 +123,7 @@ private:
 
     bool IsUsableState() const;
     void SetFailure(State state, const std::string& detail);
-    bool LoadCheckpoint(std::string& error);
+    CheckpointLoadResult LoadCheckpoint(std::string& error);
     bool SaveCheckpoint(uint64_t recordId, const std::wstring& bookmarkXml,
                         std::string& error);
     bool ParseBookmarkIdentity(const std::wstring& xml,

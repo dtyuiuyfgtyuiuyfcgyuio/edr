@@ -54,6 +54,15 @@
     "min_file_count": 30,
     "min_distinct_extensions": 15
   },
+  "ntlm_validation": {
+    "enable": false
+  },
+  "logon_success": {
+    "enable": false,
+    "window_seconds": 300,
+    "state_capacity": 8192,
+    "min_failures": 10
+  },
   "logon_brute_force": {
     "enable": false,
     "window_seconds": 300,
@@ -102,12 +111,33 @@
     "min_techniques": 3,
     "dedup_seconds": 600
   },
+  "dns_failure": {
+    "enable": false,
+    "window_seconds": 300,
+    "state_capacity": 2048,
+    "min_queries": 20,
+    "min_distinct_names": 10,
+    "min_failure_percent": 80,
+    "min_high_entropy_failures": 5
+  },
   "dns_beacon": {
     "enable": false,
     "window_seconds": 300,
     "state_capacity": 4096,
     "min_query_count": 50,
     "min_high_entropy_count": 20
+  },
+  "behavior_baseline": {
+    "enable": false,
+    "training_seconds": 86400,
+    "window_seconds": 3600,
+    "dedup_seconds": 600,
+    "state_capacity": 4096,
+    "min_score": 55,
+    "pollution_score": 75,
+    "baseline_path": "%ProgramData%\\EDR\\behavior_baseline.json",
+    "max_age_days": 30,
+    "max_observations": 64
   },
   "lateral_move": {
     "enable": false,

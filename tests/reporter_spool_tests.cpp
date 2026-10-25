@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "reporter.h"
+#include "owner_only_sd.h"
 
 namespace {
 
@@ -40,6 +41,22 @@ std::string Utf8(const std::wstring& value) {
                                  static_cast<int>(value.size()),
                                  &result[0], size, nullptr, nullptr) == size);
     return result;
+}
+
+/* Pre-creates a spool directory the way the product does, with the owner
+ * pinned to the token user: the elevated default owner (Administrators) is
+ * not the "current process account" the product verifies against. */
+bool CreateOwnerPinnedDirectory(const std::wstring& path) {
+    std::string error;
+    PSECURITY_DESCRIPTOR descriptor = edr::CreateOwnerOnlyDescriptor(error);
+    RS_CHECK(descriptor != nullptr);
+    SECURITY_ATTRIBUTES attributes{};
+    attributes.nLength = sizeof(attributes);
+    attributes.lpSecurityDescriptor = descriptor;
+    const BOOL created = CreateDirectoryW(path.c_str(), &attributes);
+    const DWORD createError = created ? ERROR_SUCCESS : GetLastError();
+    LocalFree(descriptor);
+    return created != FALSE || createError == ERROR_ALREADY_EXISTS;
 }
 
 class TempDirectory {
@@ -295,9 +312,17 @@ void TestSpoolRejectsOversizeAndCorruptRecoveryFailsClosed() {
     }
     {
         TempDirectory temp;
-        RS_CHECK(CreateDirectoryW(temp.Spool().c_str(), nullptr) != FALSE);
+        RS_CHECK(CreateOwnerPinnedDirectory(temp.Spool()) != FALSE);
+        std::string descriptorError;
+        PSECURITY_DESCRIPTOR descriptor =
+            edr::CreateOwnerOnlyDescriptor(descriptorError);
+        RS_CHECK(descriptor != nullptr);
+        SECURITY_ATTRIBUTES attributes{};
+        attributes.nLength = sizeof(attributes);
+        attributes.lpSecurityDescriptor = descriptor;
         HANDLE corrupt = CreateFileW((temp.Spool() + L"\\corrupt.spool").c_str(),
-            GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+            GENERIC_WRITE, 0, &attributes, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        LocalFree(descriptor);
         RS_CHECK(corrupt != INVALID_HANDLE_VALUE);
         const char bytes[] = "partial-record";
         DWORD written = 0;
@@ -310,6 +335,7 @@ void TestSpoolRejectsOversizeAndCorruptRecoveryFailsClosed() {
                                Options(temp));
         RS_CHECK(!reporter.Start());
         RS_CHECK(reporter.GetSpoolStatus().find("failed") != std::string::npos);
+        RS_CHECK(reporter.GetSpoolStatus().find("invalid magic") != std::string::npos);
         RS_CHECK(reporter.SpoolErrorCount() > 0);
         RS_CHECK(!reporter.Enqueue("must-not-fall-back-to-memory"));
         RS_CHECK(reporter.QueuedCount() == 0);
@@ -320,7 +346,7 @@ void TestSpoolRejectsOversizeAndCorruptRecoveryFailsClosed() {
 
 void TestExistingSpoolIgnoresUnownedFiles() {
     TempDirectory temp;
-    RS_CHECK(CreateDirectoryW(temp.Spool().c_str(), nullptr) != FALSE);
+    RS_CHECK(CreateOwnerPinnedDirectory(temp.Spool()) != FALSE);
     HANDLE keep = CreateFileW((temp.Spool() + L"\\keep.txt").c_str(),
         GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
     RS_CHECK(keep != INVALID_HANDLE_VALUE);

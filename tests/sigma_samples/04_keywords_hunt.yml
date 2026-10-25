@@ -1,0 +1,14 @@
+# Sigma pipeline sample (d): keywords list.
+# Exercises: keywords -> OR of contains-style constraints on the keyword
+# field (converter default: command_line).
+title: Credential Dumping Tool Keywords
+id: 94a21c9e-3a19-4cd1-9bb2-51e1be7a5b1c
+logsource:
+    product: windows
+    service: process_creation
+detection:
+    selection:
+        keywords:
+            - 'mimikatz'
+            - 'sekurlsa::logonpasswords'
+    condition: selection

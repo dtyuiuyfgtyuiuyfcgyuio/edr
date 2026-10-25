@@ -18,6 +18,10 @@ ROLE_EFFORT = {
     "edr-rule-validation-gate-specialist": "high",
     "edr-telemetry-replay-specialist": "xhigh",
     "edr-agent-config-verifier": "high",
+    "edr-behavior-baseline-specialist": "high",
+    "edr-baseline-persistence-integrity-reviewer": "xhigh",
+    "edr-rule-lint-gate-specialist": "high",
+    "edr-console-query-streaming-specialist": "high",
 }
 
 

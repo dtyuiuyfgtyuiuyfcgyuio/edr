@@ -21,6 +21,7 @@
  *    in the manifest, never exported as damaged JSON fragments.
  */
 #include "triage_pack.h"
+#include "owner_only_sd.h"
 
 #include <windows.h>
 #include <bcrypt.h>
@@ -253,9 +254,9 @@ std::vector<std::string> ListDirNames(const std::wstring& dir) {
 }
 
 FILE* OpenWriteTmp(const std::wstring& path) {
-    PSECURITY_DESCRIPTOR descriptor = nullptr;
-    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            L"D:P(A;;FA;;;OW)", SDDL_REVISION_1, &descriptor, nullptr))
+    std::string sdError;
+    PSECURITY_DESCRIPTOR descriptor = CreateOwnerOnlyDescriptor(sdError);
+    if (descriptor == nullptr)
         return nullptr;
     SECURITY_ATTRIBUTES attributes{sizeof(attributes), descriptor, FALSE};
     HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE | DELETE, 0,
@@ -573,9 +574,13 @@ struct Staging {
                 FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                 FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
             if (directory == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND) {
-                PSECURITY_DESCRIPTOR descriptor = nullptr;
-                if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                        L"D:P(A;OICI;FA;;;OW)", SDDL_REVISION_1, &descriptor, nullptr)) return false;
+                /* Pin the owner to the token user so the created directory
+                 * matches the owner-pinned files written inside it. */
+                std::string sdError;
+                PSECURITY_DESCRIPTOR descriptor =
+                    CreateOwnerPinnedDescriptor(L"D:P(A;OICI;FA;;;OW)",
+                                                sdError);
+                if (descriptor == nullptr) return false;
                 SECURITY_ATTRIBUTES attributes{sizeof(attributes), descriptor, FALSE};
                 BOOL created = CreateDirectoryW(path.c_str(), &attributes);
                 DWORD code = GetLastError();

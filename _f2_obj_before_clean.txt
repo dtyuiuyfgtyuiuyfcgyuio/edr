@@ -1,0 +1,2 @@
+ls: cannot access 'edr.dir/Release/mailbox_rule_detector.obj': No such file or directory
+-rw-r--r-- 1 111 197121 5921830 Oct  1 20:23 edr.dir/Release/main.obj

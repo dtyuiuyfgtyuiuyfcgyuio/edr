@@ -661,9 +661,21 @@ bool ApplyCurrentUserTestAcl(HANDLE file, DWORD& error,
         if (failureStage) *failureStage = "read generated DACL";
         return false;
     }
+    /* Pin the owner to the current token user as well: on elevated hosts the
+     * platform default owner is the Administrators group, which the
+     * owner-only verification below rejects. */
+    DWORD sidError2 = ERROR_SUCCESS;
+    std::vector<unsigned char> currentOwner = CurrentProcessUserSid(sidError2);
+    if (currentOwner.empty()) {
+        LocalFree(descriptor);
+        error = ERROR_INVALID_OWNER;
+        if (failureStage) *failureStage = "read token user SID";
+        return false;
+    }
     const DWORD status = SetSecurityInfo(file, SE_FILE_OBJECT,
-        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-        nullptr, nullptr, dacl, nullptr);
+        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
+        PROTECTED_DACL_SECURITY_INFORMATION,
+        reinterpret_cast<PSID>(currentOwner.data()), nullptr, dacl, nullptr);
     LocalFree(descriptor);
     if (status != ERROR_SUCCESS) {
         error = status;
@@ -738,7 +750,7 @@ public:
             return false;
         }
         HANDLE directory = CreateFileW(edr::Utf8ToWide(path).c_str(),
-            FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC,
+            FILE_READ_ATTRIBUTES | READ_CONTROL | WRITE_DAC | WRITE_OWNER,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
             OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS |
                 FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
@@ -756,9 +768,22 @@ public:
     }
     bool ProtectAcl(HANDLE file, std::vector<unsigned char>& original,
                     bool& originalProtected, DWORD& error) override {
-        if (!native_.ProtectAcl(file, original, originalProtected, error))
+        /* Obtain owner rights on the same fixture object before the native
+         * adapter removes the developer token's access from its DACL. */
+        HANDLE ownerAccess = ReOpenFile(file, READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_FLAG_OPEN_REPARSE_POINT);
+        if (ownerAccess == INVALID_HANDLE_VALUE) {
+            error = GetLastError();
             return false;
-        if (ApplyCurrentUserTestAcl(file, error)) return true;
+        }
+        if (!native_.ProtectAcl(file, original, originalProtected, error)) {
+            CloseHandle(ownerAccess);
+            return false;
+        }
+        const bool secured = ApplyCurrentUserTestAcl(ownerAccess, error);
+        CloseHandle(ownerAccess);
+        if (secured) return true;
         DWORD restoreError = ERROR_SUCCESS;
         native_.RestoreAcl(file, original, originalProtected, restoreError);
         return false;
@@ -785,8 +810,8 @@ public:
         if (!BuildCurrentUserTestDescriptor(descriptor, error)) return false;
         SECURITY_ATTRIBUTES security = {sizeof(security), descriptor, FALSE};
         HANDLE file = CreateFileW(edr::Utf8ToWide(temporary).c_str(),
-            GENERIC_WRITE, 0, &security, CREATE_NEW, FILE_ATTRIBUTE_NORMAL,
-            nullptr);
+            GENERIC_WRITE | READ_CONTROL | WRITE_DAC | WRITE_OWNER, 0,
+            &security, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
         LocalFree(descriptor);
         if (file == INVALID_HANDLE_VALUE) {
             error = GetLastError();
@@ -798,6 +823,17 @@ public:
             FlushFileBuffers(file);
         if (!ok) error = GetLastError() == ERROR_SUCCESS
             ? ERROR_WRITE_FAULT : GetLastError();
+        /* Pin the owner to the current token user through the same helper the
+         * fixture directory uses: the elevated default owner (Administrators)
+         * would fail the owner check when the sidecar is read back. */
+        if (ok) {
+            DWORD aclError = ERROR_SUCCESS;
+            if (!ApplyCurrentUserTestAcl(file, aclError, nullptr)) {
+                ok = false;
+                error = aclError != ERROR_SUCCESS ? aclError
+                                                  : ERROR_ACCESS_DENIED;
+            }
+        }
         CloseHandle(file);
         if (ok && !MoveFileExW(edr::Utf8ToWide(temporary).c_str(),
                 edr::Utf8ToWide(path).c_str(), MOVEFILE_WRITE_THROUGH)) {

@@ -73,6 +73,28 @@ inline std::map<std::wstring, std::wstring> EventData(const std::wstring& xml) {
     return values;
 }
 
+/* Opt-in validation for native contracts whose action/identity evidence must
+ * not depend on last-value-wins flattening. Legacy EventData callers retain
+ * their existing behavior. Exact duplicate values remain unambiguous. */
+inline bool EventDataHasConflicts(const std::wstring& xml) {
+    std::map<std::wstring, std::wstring> seen;
+    size_t pos = 0;
+    while ((pos = xml.find(L"<Data ", pos)) != std::wstring::npos) {
+        const size_t tagEnd = xml.find(L'>', pos);
+        if (tagEnd == std::wstring::npos) return true;
+        const std::wstring name = Attribute(xml, pos, tagEnd, L"Name");
+        const size_t dataEnd = xml.find(L"</Data>", tagEnd + 1);
+        if (dataEnd == std::wstring::npos) return true;
+        if (!name.empty()) {
+            const auto value = DecodeXml(xml.substr(tagEnd + 1, dataEnd - tagEnd - 1));
+            const auto inserted = seen.emplace(name, value);
+            if (!inserted.second && inserted.first->second != value) return true;
+        }
+        pos = dataEnd + 7;
+    }
+    return false;
+}
+
 /* Parse unsigned decimal integer from a wide string. */
 inline bool ParseUnsigned(const std::wstring& value, uint64_t maximum,
                           uint64_t& result) {

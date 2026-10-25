@@ -4385,6 +4385,36 @@ static void ApplyValue(const jsonlite::Value& root, Config& cfg) {
             cfg.discoveryReconDedupSeconds = BoundedUInt(
                 *dedup, "discovery_recon.dedup_seconds", 0, 86400);
     }
+    if (const Value* v = root.find("ntlm_validation")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError("config value 'ntlm_validation' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable")
+                throw jsonlite::ParseError("unknown ntlm_validation value '" + item.first + "'");
+        }
+        if (const Value* enabled = v->find("enable"))
+            cfg.ntlmValidationEnable = Boolean(*enabled, "ntlm_validation.enable");
+    }
+    if (const Value* v = root.find("logon_success")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError("config value 'logon_success' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable" && item.first != "window_seconds" &&
+                item.first != "state_capacity" && item.first != "min_failures")
+                throw jsonlite::ParseError("unknown logon_success value '" + item.first + "'");
+        }
+        if (const Value* enabled = v->find("enable"))
+            cfg.logonSuccessEnable = Boolean(*enabled, "logon_success.enable");
+        if (const Value* window = v->find("window_seconds"))
+            cfg.logonSuccessWindowSeconds = BoundedUInt(
+                *window, "logon_success.window_seconds", 30, 86400);
+        if (const Value* capacity = v->find("state_capacity"))
+            cfg.logonSuccessStateCapacity = BoundedUInt(
+                *capacity, "logon_success.state_capacity", 256, 8192);
+        if (const Value* failures = v->find("min_failures"))
+            cfg.logonSuccessMinFailures = BoundedUInt(
+                *failures, "logon_success.min_failures", 2, 256);
+    }
     if (const Value* v = root.find("logon_brute_force")) {
         if (v->type != jsonlite::Type::Object)
             throw jsonlite::ParseError(
@@ -4501,6 +4531,31 @@ static void ApplyValue(const jsonlite::Value& root, Config& cfg) {
                 "kerberoast_burst.max_services_per_requester must be >= "
                 "min_service_count");
     }
+    if (const Value* v = root.find("dns_failure")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError("config value 'dns_failure' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable" && item.first != "window_seconds" &&
+                item.first != "state_capacity" && item.first != "min_queries" &&
+                item.first != "min_distinct_names" && item.first != "min_failure_percent" &&
+                item.first != "min_high_entropy_failures")
+                throw jsonlite::ParseError("unknown dns_failure value '" + item.first + "'");
+        }
+        if (const Value* enabled = v->find("enable"))
+            cfg.dnsFailureEnable = Boolean(*enabled, "dns_failure.enable");
+        if (const Value* window = v->find("window_seconds"))
+            cfg.dnsFailureWindowSeconds = BoundedUInt(*window, "dns_failure.window_seconds", 30, 86400);
+        if (const Value* capacity = v->find("state_capacity"))
+            cfg.dnsFailureStateCapacity = BoundedUInt(*capacity, "dns_failure.state_capacity", 256, 8192);
+        if (const Value* count = v->find("min_queries"))
+            cfg.dnsFailureMinQueries = BoundedUInt(*count, "dns_failure.min_queries", 2, 256);
+        if (const Value* names = v->find("min_distinct_names"))
+            cfg.dnsFailureMinDistinctNames = BoundedUInt(*names, "dns_failure.min_distinct_names", 2, 256);
+        if (const Value* percent = v->find("min_failure_percent"))
+            cfg.dnsFailureMinFailurePercent = BoundedUInt(*percent, "dns_failure.min_failure_percent", 1, 100);
+        if (const Value* count = v->find("min_high_entropy_failures"))
+            cfg.dnsFailureMinHighEntropyFailures = BoundedUInt(*count, "dns_failure.min_high_entropy_failures", 1, 256);
+    }
     if (const Value* v = root.find("dns_beacon")) {
         if (v->type != jsonlite::Type::Object)
             throw jsonlite::ParseError(
@@ -4526,6 +4581,52 @@ static void ApplyValue(const jsonlite::Value& root, Config& cfg) {
         if (const Value* entropy = v->find("min_high_entropy_count"))
             cfg.dnsBeaconMinHighEntropyCount = BoundedUInt(
                 *entropy, "dns_beacon.min_high_entropy_count", 0, 100000);
+    }
+    if (const Value* v = root.find("behavior_baseline")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError(
+                "config value 'behavior_baseline' must be an object");
+        for (const auto& item : v->object)
+            if (item.first != "enable" && item.first != "training_seconds" &&
+                item.first != "window_seconds" &&
+                item.first != "dedup_seconds" &&
+                item.first != "state_capacity" &&
+                item.first != "min_score" && item.first != "pollution_score" &&
+                item.first != "baseline_path" &&
+                item.first != "max_age_days" &&
+                item.first != "max_observations")
+                throw jsonlite::ParseError(
+                    "unknown behavior_baseline value '" + item.first + "'");
+        if (const Value* enabled = v->find("enable"))
+            cfg.behaviorBaselineEnable = Boolean(*enabled,
+                "behavior_baseline.enable");
+        if (const Value* training = v->find("training_seconds"))
+            cfg.behaviorBaselineTrainingSeconds = BoundedUInt(
+                *training, "behavior_baseline.training_seconds", 0, 31536000);
+        if (const Value* window = v->find("window_seconds"))
+            cfg.behaviorBaselineWindowSeconds = BoundedUInt(
+                *window, "behavior_baseline.window_seconds", 1, 86400);
+        if (const Value* dedup = v->find("dedup_seconds"))
+            cfg.behaviorBaselineDedupSeconds = BoundedUInt(
+                *dedup, "behavior_baseline.dedup_seconds", 0, 86400);
+        if (const Value* capacity = v->find("state_capacity"))
+            cfg.behaviorBaselineStateCapacity = BoundedUInt(
+                *capacity, "behavior_baseline.state_capacity", 1, 65536);
+        if (const Value* score = v->find("min_score"))
+            cfg.behaviorBaselineMinScore = BoundedUInt(
+                *score, "behavior_baseline.min_score", 10, 100);
+        if (const Value* pollution = v->find("pollution_score"))
+            cfg.behaviorBaselinePollutionScore = BoundedUInt(
+                *pollution, "behavior_baseline.pollution_score", 1, 100);
+        if (const Value* path = v->find("baseline_path"))
+            cfg.behaviorBaselinePath = ExpandedPath(
+                *path, "behavior_baseline.baseline_path");
+        if (const Value* age = v->find("max_age_days"))
+            cfg.behaviorBaselineMaxAgeDays = BoundedUInt(
+                *age, "behavior_baseline.max_age_days", 1, 3650);
+        if (const Value* observations = v->find("max_observations"))
+            cfg.behaviorBaselineMaxObservations = BoundedUInt(
+                *observations, "behavior_baseline.max_observations", 1, 4096);
     }
     if (const Value* v = root.find("lateral_move")) {
         if (v->type != jsonlite::Type::Object)

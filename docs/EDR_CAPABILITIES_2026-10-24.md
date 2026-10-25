@@ -1,6 +1,17 @@
 # 能力扩展交付：回溯狩猎 / 只读 triage / IOC 清查 / Sigma 导入 / Navigator 导出
 
-记录日期：2026-10-24（首批），2026-10-25 增补第二批（狩猎历史持久化与 UI、进程映像核查、Sigma 管道门禁）与第三批（triage_file 内容模式扫描、events 轮转、真实管道联调测试、Sigma 按字段 OR 合并）。本轮在 10-23/10-24 既有交付（Security 4648、Defender 1125/1126、TLS/VM 收尾）之上新增能力，由并行子代理实现、主代理串行接线共享文件并统一验收。同窗口另有一个并发会话交付了行为基线、NTLM 凭据验证检测器（EDR-542/543）、Sysmon RawAccessRead（EDR-544，T1006）、ioc-sweep 目录数上限加固与驱动启动阶段记录（提交 35691f9 / 3040e57）；本文不重复记录其工作，仅说明边界。
+记录日期：2026-10-24（首批），2026-10-25 增补第二批（狩猎历史持久化与 UI、进程映像核查、Sigma 管道门禁）、第三批（triage_file 内容模式扫描、events 轮转、真实管道联调测试、Sigma 按字段 OR 合并）与第四批（triage 操作面板 UI）。本轮在 10-23/10-24 既有交付（Security 4648、Defender 1125/1126、TLS/VM 收尾）之上新增能力，由并行子代理实现、主代理串行接线共享文件并统一验收。同窗口另有一个并发会话交付了行为基线、NTLM 凭据验证检测器（EDR-542/543）、Sysmon RawAccessRead（EDR-544，T1006）、ioc-sweep 目录数上限加固与驱动启动阶段记录（提交 35691f9 / 3040e57 / b2f9604），并在第四批窗口并行实现狩猎导出路由与 triage 进程签名增强（见下）；本文按归属记录。
+
+## 第四批（2026-10-25 增补三）
+
+| 能力 | 归属 | 契约 / 入口 | 回归 |
+| --- | --- | --- | --- |
+| Remote triage 操作面板 | 本会话主代理 | 控制台新页签（`public/triage_panel.js` + index.html 接线）：进程表（maxResults 1..200、signature 徽标配色、容忍字段缺席）、连接表（1..512）、文件核查表单（路径/期望 SHA-256/模式文本框，客户端先行校验），200 行渲染上限，全量转义；admin key 走既有 setAdminKey 内存同步 | `console/triage_panel.test.js`（5 项纯函数）+ `check_html_js` |
+| 狩猎结果导出 | 并发会话 | `GET /api/hunt/retro/:huntId/export`（read）：内存命中导出完整结果（`source:'memory'`），历史命中导出摘要 + `matches_note`（`source:'history'`），ID 先行校验 `^hunt-[A-Za-z0-9-]{1,64}$`，JSON 附件头 | 其会话内验证（路由已落地，本会话复核路由实现与契约一致） |
+| triage 进程签名增强 | 并发会话（飞行中） | 头文件契约已落（`include_signature` 选择加入、词表 trusted/unsigned/untrusted/expired/revoked/unknown/not_checked、每请求 WinVerifyTrust 上限 100、seam 默认 not_checked），`NativeTriagePlatform::VerifySignature`/`EnrichProcessSignatures`/解析/console 接线在本记录时点进行中 | 未完成（见下方"进行中与边界"） |
+| ioc-sweep 模式指标 | 并发会话（飞行中） | `IocSweepPatternIndicator` API 已声明，.cpp/CLI/测试进行中 | 未完成 |
+
+**第四批过程记录**：子代理配额被并发会话占满（四次派发全部 `model concurrency limit exceeded`），第四批改由主代理串行实现面板；signature/ioc-patterns 在主代理准备补全实现时检测到并发会话正在实时写入（`response_triage.cpp` +6 行、`retro_hunt_history.js` 契约测试先行），按工作区并发约定撤出其飞行文件、不产生双写。控制台全量 295 项中 292 通过、2 项失败均为并发会话自身 `retro_hunt_history_contract.test.js` 的 TDD 中间态（模块净化改动未落地），非本会话破坏。
 
 ## 第三批（2026-10-25 增补二）
 

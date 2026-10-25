@@ -93,6 +93,54 @@ test('triage client accepts consistent process, connection, and file snapshots',
     })).hash_matched, true);
 });
 
+test('triage process client sends include_signature only when asked and validates the vocabulary', async t => {
+    let seen = null;
+    const client = triageClient(t, request => {
+        seen = request;
+        const row = { pid: 21, create_time_100ns: '123456789',
+            parent_pid: 4, image_path: 'C:\\Windows\\sample.exe' };
+        if (request.include_signature === true) row.signature = 'unsigned';
+        return processesReply(request, { processes: [row] });
+    });
+    const withSignature = await client.triageProcesses(
+        { includeSignature: true });
+    assert.equal(seen.include_signature, true);
+    assert.equal(withSignature.processes[0].signature, 'unsigned');
+    /* Without the opt-in the payload must not carry the flag and the rows
+     * must not carry the field. */
+    const withoutSignature = await client.triageProcesses(
+        { includeSignature: false });
+    assert.equal(seen.include_signature, undefined);
+    assert.equal(withoutSignature.processes[0].signature, undefined);
+    await client.triageProcesses();
+    assert.equal(seen.include_signature, undefined);
+
+    /* Rows without the field stay valid when the opt-in was not sent. */
+    const bare = triageClient(t, request => processesReply(request));
+    assert.equal((await bare.triageProcesses()).count, 1);
+
+    /* Unknown status words and non-string types are rejected. */
+    for (const signature of ['so-so', '', 5, null]) {
+        const bad = triageClient(t, request => processesReply(request, {
+            processes: [{ pid: 21, create_time_100ns: '123456789',
+                parent_pid: 4, image_path: 'C:\\Windows\\sample.exe',
+                signature }],
+        }));
+        await assert.rejects(bad.triageProcesses({ includeSignature: true }),
+            /native triage_processes result was invalid/);
+    }
+
+    /* Missing field on an opted-in request is rejected too. */
+    const absent = triageClient(t, request => processesReply(request));
+    await assert.rejects(absent.triageProcesses({ includeSignature: true }),
+        /native triage_processes result was invalid/);
+
+    /* Non-boolean includeSignature throws before anything is sent. */
+    const invalid = triageClient(t, () => { throw new Error('unreachable'); });
+    await assert.rejects(invalid.triageProcesses({ includeSignature: 'yes' }),
+        TypeError);
+});
+
 test('triage process client rejects inconsistent status and out-of-contract rows', async t => {
     const client = triageClient(t, request => processesReply(request, { ok: false }));
     await assert.rejects(client.triageProcesses(), /native triage_processes result was invalid/);

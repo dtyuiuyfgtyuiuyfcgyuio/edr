@@ -12,6 +12,8 @@
 #include <iphlpapi.h>
 #include <tlhelp32.h>
 #include <bcrypt.h>
+#include <wintrust.h>
+#include <softpub.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -19,6 +21,10 @@
 #include <iterator>
 
 #include "json_lite.h"
+
+/* WinVerifyTrust lives in wintrust.lib; the pragma mirrors file_reputation
+ * so any target compiling this translation unit links it. */
+#pragma comment(lib, "wintrust.lib")
 
 namespace edr {
 namespace response_triage {
@@ -221,10 +227,16 @@ bool FetchExtendedTable(bool tcp, int family, std::vector<unsigned char>& buffer
 }
 
 std::string ProcessEntryJson(const ProcessEntry& entry) {
-    return "{\"pid\":" + std::to_string(entry.pid) +
+    std::string item = "{\"pid\":" + std::to_string(entry.pid) +
         ",\"create_time_100ns\":\"" + std::to_string(entry.createTime100ns) +
         "\",\"parent_pid\":" + std::to_string(entry.parentPid) +
-        ",\"image_path\":\"" + jsonlite::escape(entry.imagePath) + "\"}";
+        ",\"image_path\":\"" + jsonlite::escape(entry.imagePath) + "\"";
+    /* Filled (always non-empty, incl. "not_checked") when the request opted
+     * in via include_signature; omitted otherwise. */
+    if (!entry.signature.empty())
+        item += ",\"signature\":\"" + jsonlite::escape(entry.signature) + "\"";
+    item += "}";
+    return item;
 }
 
 std::string ConnectionEntryJson(const ConnectionEntry& entry) {
@@ -473,6 +485,68 @@ void NativeTriagePlatform::Close(HANDLE file) {
     if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
 }
 
+/* Authenticode verdict by file path (mirror of file_reputation's
+ * VerifyEmbeddedSignature, minus signer extraction; that file is not
+ * modified). Always produces a status word; false is reserved for a
+ * structural failure to even ask WinVerifyTrust. */
+bool NativeTriagePlatform::VerifySignature(const std::wstring& path,
+                                           std::string& status,
+                                           DWORD& error) {
+    status = "not_checked";
+    error = ERROR_CALL_NOT_IMPLEMENTED;
+    try {
+        WINTRUST_FILE_INFO fileInfo{};
+        fileInfo.cbStruct = sizeof(fileInfo);
+        fileInfo.pcwszFilePath = path.c_str();
+
+        WINTRUST_DATA trustData{};
+        trustData.cbStruct = sizeof(trustData);
+        trustData.dwUIChoice = WTD_UI_NONE;
+        trustData.fdwRevocationChecks = WTD_REVOKE_WHOLECHAIN;
+        trustData.dwUnionChoice = WTD_CHOICE_FILE;
+        trustData.pFile = &fileInfo;
+        trustData.dwStateAction = WTD_STATEACTION_VERIFY;
+        trustData.dwProvFlags = WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT |
+                                WTD_DISABLE_MD2_MD4;
+
+        GUID policy = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+        const LONG trustStatus = WinVerifyTrust(nullptr, &policy, &trustData);
+        struct TrustStateCloser {
+            GUID* policy;
+            WINTRUST_DATA* data;
+            ~TrustStateCloser() {
+                data->dwStateAction = WTD_STATEACTION_CLOSE;
+                WinVerifyTrust(nullptr, policy, data);
+            }
+        } closer{&policy, &trustData};
+
+        error = static_cast<DWORD>(trustStatus);
+        switch (trustStatus) {
+            case 0: status = "trusted"; break;
+            case TRUST_E_NOSIGNATURE: status = "unsigned"; break;
+            case CERT_E_REVOKED: status = "revoked"; break;
+            case CERT_E_EXPIRED: status = "expired"; break;
+            case TRUST_E_BAD_DIGEST:
+            case TRUST_E_EXPLICIT_DISTRUST:
+            case TRUST_E_SUBJECT_NOT_TRUSTED:
+            case CERT_E_UNTRUSTEDROOT:
+            case CERT_E_CHAINING:
+            case CERT_E_WRONG_USAGE:
+            case CERT_E_INVALID_NAME:
+            case CERT_E_INVALID_POLICY:
+            case CRYPT_E_SECURITY_SETTINGS:
+                status = "untrusted";
+                break;
+            default: status = "unknown"; break;
+        }
+        return true;
+    } catch (...) {
+        status = "not_checked";
+        error = ERROR_CALL_NOT_IMPLEMENTED;
+        return false;
+    }
+}
+
 TriageProcessesResult CollectTriageProcesses(ITriagePlatform& platform,
                                              uint32_t maxResults) {
     TriageProcessesResult result;
@@ -508,6 +582,27 @@ TriageProcessesResult CollectTriageProcesses(ITriagePlatform& platform,
     result.truncated = scanCapped || scanned > top.size();
     result.processes = std::move(top);
     return result;
+}
+
+void EnrichProcessSignatures(ITriagePlatform& platform,
+                             std::vector<ProcessEntry>& entries, size_t cap) {
+    /* Newest-first walk (the list is already ordered). Empty image paths and
+     * entries beyond the check cap read as "not_checked" without spending a
+     * WinVerifyTrust call. Every entry gets a status word so JSON emission
+     * is uniform when the request opted in. */
+    size_t spent = 0;
+    for (ProcessEntry& entry : entries) {
+        entry.signature = "not_checked";
+        if (entry.imagePath.empty()) continue;
+        if (spent >= cap) continue;
+        std::wstring wide;
+        DWORD error = ERROR_SUCCESS;
+        if (!WideFromUtf8(entry.imagePath, wide)) continue;
+        ++spent;
+        std::string status;
+        platform.VerifySignature(wide, status, error);
+        if (!status.empty()) entry.signature = status;
+    }
 }
 
 TriageConnectionsResult CollectTriageConnections(ITriagePlatform& platform,
@@ -823,8 +918,12 @@ std::string ExecuteTriageAction(IResponseActionAudit& audit,
     DWORD win32Error = ERROR_SUCCESS;
     bool ok = false;
     if (request.kind == TriageKind::Processes) {
-        const TriageProcessesResult result = CollectTriageProcesses(
+        TriageProcessesResult result = CollectTriageProcesses(
             platform, request.maxResults);
+        if (request.includeSignature && result.status == "ok") {
+            EnrichProcessSignatures(platform, result.processes,
+                                    kTriageSignatureMaxChecks);
+        }
         status = result.status;
         win32Error = result.win32Error;
         ok = status == "ok";

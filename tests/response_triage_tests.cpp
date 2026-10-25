@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -183,6 +184,24 @@ public:
         readCursor += read;
         error = ERROR_SUCCESS;
         return true;
+    }
+
+    /* Signature seam: canned statuses keyed by path suffix, else not_checked. */
+    std::map<std::wstring, std::string> signatureByPath;
+    int signatureCalls = 0;
+
+    bool VerifySignature(const std::wstring& path, std::string& status,
+                         DWORD& error) override {
+        ++signatureCalls;
+        const auto found = signatureByPath.find(path);
+        if (found != signatureByPath.end()) {
+            status = found->second;
+            error = ERROR_SUCCESS;
+            return true;
+        }
+        status = "not_checked";
+        error = ERROR_CALL_NOT_IMPLEMENTED;
+        return false;
     }
 
     void Close(HANDLE file) override {
@@ -380,6 +399,7 @@ void TestTriageParseAcceptsAndBounds() {
     ResponseRequest request = ParseOk(ProcessesPayload());
     TRIAGE_CHECK(request.kind == ResponseRequest::Kind::TriageProcesses);
     TRIAGE_CHECK(request.maxResults == 0);
+    TRIAGE_CHECK(!request.triageIncludeSignature);
     request = ParseOk(ProcessesPayload(",\"max_results\":1"));
     TRIAGE_CHECK(request.maxResults == 1);
     request = ParseOk(ProcessesPayload(",\"max_results\":200"));
@@ -389,6 +409,18 @@ void TestTriageParseAcceptsAndBounds() {
     TRIAGE_CHECK(request.maxResults == 512);
     request = ParseOk(ConnectionsPayload());
     TRIAGE_CHECK(request.kind == ResponseRequest::Kind::TriageConnections);
+
+    /* include_signature: processes-only opt-in Authenticode enrichment. */
+    request = ParseOk(ProcessesPayload(",\"include_signature\":true"));
+    TRIAGE_CHECK(request.triageIncludeSignature);
+    request = ParseOk(ProcessesPayload(",\"include_signature\":false"));
+    TRIAGE_CHECK(!request.triageIncludeSignature);
+    TRIAGE_CHECK(ParseError(ProcessesPayload(",\"include_signature\":\"true\"")) ==
+                 "include_signature must be boolean");
+    TRIAGE_CHECK(ParseError(ProcessesPayload(",\"include_signature\":1")) ==
+                 "include_signature must be boolean");
+    TRIAGE_CHECK(ParseError(ConnectionsPayload(",\"include_signature\":true")) ==
+                 "unknown field 'include_signature'");
 
     TRIAGE_CHECK(ParseError(ProcessesPayload(",\"max_results\":0")) ==
                  "max_results must be an integer in [1, 200]");
@@ -1205,11 +1237,98 @@ void TestNativePlatformRealEnumeration() {
 
 } // namespace
 
+void TestEnrichProcessSignatures() {
+    FakeTriagePlatform platform;
+    auto make = [](uint32_t pid, const char* image) {
+        response_triage::ProcessEntry entry;
+        entry.pid = pid;
+        entry.createTime100ns = 1000 - pid; /* newest first = lowest pid */
+        entry.imagePath = image;
+        return entry;
+    };
+    platform.signatureByPath[L"C:\\a.exe"] = "trusted";
+    platform.signatureByPath[L"C:\\b.exe"] = "unsigned";
+    std::vector<response_triage::ProcessEntry> entries{
+        make(1, "C:\\a.exe"),     /* newest */
+        make(2, ""),              /* empty path: not_checked, no spend */
+        make(3, "C:\\b.exe"),
+        make(4, "C:\\missing.exe") /* unmapped fake: not_checked, spend used */,
+    };
+    response_triage::EnrichProcessSignatures(
+        platform, entries, response_triage::kTriageSignatureMaxChecks);
+    TRIAGE_CHECK(entries[0].signature == "trusted");
+    TRIAGE_CHECK(entries[1].signature == "not_checked");
+    TRIAGE_CHECK(entries[2].signature == "unsigned");
+    TRIAGE_CHECK(entries[3].signature == "not_checked");
+    TRIAGE_CHECK(platform.signatureCalls == 3); /* empty path spent nothing */
+
+    /* Cap: with budget 1 only the newest entry is checked; the rest read
+     * not_checked without spending. */
+    FakeTriagePlatform capped;
+    capped.signatureByPath[L"C:\\a.exe"] = "trusted";
+    capped.signatureByPath[L"C:\\b.exe"] = "trusted";
+    std::vector<response_triage::ProcessEntry> two{
+        make(1, "C:\\a.exe"), make(2, "C:\\b.exe")};
+    response_triage::EnrichProcessSignatures(capped, two, 1);
+    TRIAGE_CHECK(two[0].signature == "trusted");
+    TRIAGE_CHECK(two[1].signature == "not_checked");
+    TRIAGE_CHECK(capped.signatureCalls == 1);
+}
+
+void TestExecuteTriageProcessesSignatureEnvelope() {
+    /* End-to-end envelope: opt-in request emits the signature field on every
+     * entry; default request emits none. */
+    FakeTriagePlatform platform;
+    platform.signatureByPath[L"C:\\a.exe"] = "unsigned";
+    response_triage::ProcessEntry entry;
+    entry.pid = 7;
+    entry.createTime100ns = 42;
+    entry.imagePath = "C:\\a.exe";
+    platform.processSource.push_back(entry);
+
+    FakeAudit audit;
+    response_triage::TriageRequest request;
+    request.kind = response_triage::TriageKind::Processes;
+    request.requestId = "sig-req-1";
+    request.timestamp = "0";
+    request.includeSignature = true;
+    std::string body = response_triage::ExecuteTriageAction(
+        audit, platform, request);
+    TRIAGE_CHECK(body.find("\"signature\":\"unsigned\"") != std::string::npos);
+    TRIAGE_CHECK(audit.attemptActions.back() == "triage_processes");
+    TRIAGE_CHECK(audit.outcomeActions.back() == "triage_processes");
+
+    request.includeSignature = false;
+    body = response_triage::ExecuteTriageAction(audit, platform, request);
+    TRIAGE_CHECK(body.find("\"signature\"") == std::string::npos);
+
+    /* Real platform sanity: every status lands in the fixed vocabulary. */
+    response_triage::NativeTriagePlatform native;
+    response_triage::ProcessEntry self;
+    self.pid = GetCurrentProcessId();
+    self.createTime100ns = 1;
+    char pathBuf[MAX_PATH] = {};
+    if (GetModuleFileNameA(nullptr, pathBuf, MAX_PATH) > 0)
+        self.imagePath = pathBuf;
+    std::vector<response_triage::ProcessEntry> live{self};
+    response_triage::EnrichProcessSignatures(
+        native, live, response_triage::kTriageSignatureMaxChecks);
+    const char* kVocabulary[] = {"trusted", "unsigned", "untrusted",
+                                  "expired", "revoked", "unknown",
+                                  "not_checked"};
+    bool inVocabulary = false;
+    for (const char* word : kVocabulary)
+        if (live[0].signature == word) inVocabulary = true;
+    TRIAGE_CHECK(inVocabulary);
+}
+
 void RunResponseTriageTests() {
     TestTriageParseAcceptsAndBounds();
     TestTriageFileParseRules();
     TestTriageFilePatternsParseRules();
     TestCollectTriageFilePatterns();
+    TestEnrichProcessSignatures();
+    TestExecuteTriageProcessesSignatureEnvelope();
     TestCollectTriageProcessesOrderingAndBounds();
     TestCollectTriageConnectionsOrderingAndBounds();
     TestExecuteTriageProcessesEnvelopeAndAudit();

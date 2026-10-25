@@ -770,7 +770,8 @@ bool ParseResponseRequest(const std::string& payload, uint64_t nowFileTime,
             /* Read-only remote triage: strict keys, optional bounded cap.
              * No reason/audit-writable gate: never mutates endpoint state. */
             if (!ExactKeys(root, {"version", "requestId", "timestamp", "action",
-                                  "max_results"}, error)) return false;
+                                  "max_results", "include_signature"},
+                                  error)) return false;
             candidate.kind = ResponseRequest::Kind::TriageProcesses;
             if (const auto* maxResults = root.find("max_results")) {
                 if (maxResults->type != jsonlite::Type::Number ||
@@ -781,6 +782,16 @@ bool ParseResponseRequest(const std::string& payload, uint64_t nowFileTime,
                     return false;
                 }
                 candidate.maxResults = static_cast<uint32_t>(maxResults->number);
+            }
+            if (const auto* includeSignature =
+                    root.find("include_signature")) {
+                /* Opt-in Authenticode enrichment (bounded WinVerifyTrust
+                 * budget on the agent side). */
+                if (includeSignature->type != jsonlite::Type::Bool) {
+                    error = "include_signature must be boolean";
+                    return false;
+                }
+                candidate.triageIncludeSignature = includeSignature->boolean;
             }
         } else if (action->str == "triage_connections") {
             if (!ExactKeys(root, {"version", "requestId", "timestamp", "action",
@@ -1805,6 +1816,7 @@ struct ResponseServer::Impl {
             triage.requestId = request.requestId;
             triage.timestamp = request.timestamp;
             triage.maxResults = request.maxResults;
+            triage.includeSignature = request.triageIncludeSignature;
             triage.path = request.path;
             triage.expectedSha256Hex = request.sha256Hex;
             if (request.kind == ResponseRequest::Kind::TriageConnections) {

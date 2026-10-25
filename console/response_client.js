@@ -346,14 +346,22 @@ class ResponseClient {
     /* Read-only triage actions. The native channel executes them in both
      * dry-run and real modes and always reports effective_mode 'real'; they
      * never modify endpoint state. */
-    async triageProcesses({ maxResults } = {}) {
+    async triageProcesses({ maxResults, includeSignature } = {}) {
+        if (includeSignature !== undefined &&
+            typeof includeSignature !== 'boolean')
+            throw new TypeError('includeSignature must be a boolean');
         const requestId = crypto.randomUUID();
         const payload = {
             version: 1, requestId, timestamp: nowFiletime(),
             action: 'triage_processes',
         };
         if (maxResults !== undefined) payload.max_results = maxResults;
+        if (includeSignature === true) payload.include_signature = true;
         const result = await this.request(payload);
+        const SIGNATURE_STATUSES = new Set([
+            'trusted', 'unsigned', 'untrusted', 'expired', 'revoked',
+            'unknown', 'not_checked',
+        ]);
         if (!result || result.requestId !== requestId ||
             typeof result.ok !== 'boolean' ||
             result.effective_mode !== 'real' ||
@@ -380,7 +388,14 @@ class ResponseClient {
                 !Number.isInteger(item.parent_pid) || item.parent_pid < 0 ||
                 item.parent_pid > 0xffffffff ||
                 typeof item.image_path !== 'string' ||
-                Buffer.byteLength(item.image_path, 'utf8') > 4096)
+                Buffer.byteLength(item.image_path, 'utf8') > 4096 ||
+                /* Signature: present exactly when requested, from the fixed
+                 * native vocabulary. */
+                (includeSignature !== true &&
+                    item.signature !== undefined) ||
+                (includeSignature === true && (
+                    typeof item.signature !== 'string' ||
+                    !SIGNATURE_STATUSES.has(item.signature))))
                 throw new Error('native triage_processes result was invalid');
         }
         return result;

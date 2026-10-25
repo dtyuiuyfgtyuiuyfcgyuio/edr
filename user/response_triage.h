@@ -44,6 +44,10 @@ constexpr size_t kTriageFilePatternHexMax = 128;
 constexpr uint32_t kTriageFilePatternHitsCap = 1000;
 /* Pattern scan chunk size for the streaming read. */
 constexpr size_t kTriageScanChunkBytes = 64 * 1024;
+/* Per-request Authenticode budget: at most this many WinVerifyTrust calls
+ * when the request opted in via include_signature. Entries beyond the cap
+ * (oldest first, since the list is newest-first) report "not_checked". */
+constexpr size_t kTriageSignatureMaxChecks = 100;
 
 enum class TriageKind { Processes, Connections, File };
 
@@ -52,6 +56,9 @@ struct TriageRequest {
     std::string timestamp;
     TriageKind kind = TriageKind::Processes;
     uint32_t maxResults = 0;         /* 0 = protocol default */
+    /* triage_processes only: opt-in Authenticode enrichment (bounded by
+     * kTriageSignatureMaxChecks WinVerifyTrust calls per request). */
+    bool includeSignature = false;
     std::string path;                /* UTF-8; File only */
     std::string expectedSha256Hex;   /* empty = no expected hash; File only */
     /* Decoded content patterns for triage_file; empty = no scan. Hex text
@@ -66,6 +73,9 @@ struct ProcessEntry {
     uint64_t createTime100ns = 0;
     /* UTF-8; empty when OpenProcess/QueryFullProcessImageNameW failed. */
     std::string imagePath;
+    /* Authenticode status word; empty until EnrichProcessSignatures fills
+     * it (field omitted from JSON when the request did not opt in). */
+    std::string signature;
 };
 
 struct ConnectionEndpoint {
@@ -145,6 +155,20 @@ public:
     virtual bool SeekBegin(HANDLE file, DWORD& error) = 0;
     virtual bool ReadChunk(HANDLE file, unsigned char* buffer, DWORD bytesToRead,
                            DWORD& read, DWORD& error) = 0;
+    /* Authenticode seam: verify the file at `path`. On success returns true
+     * with a lowercase status word in `status` ("trusted" | "unsigned" |
+     * "untrusted" | "expired" | "revoked" | "unknown") and the raw
+     * WinVerifyTrust result in `error`. Returns false when no verdict was
+     * produced; `status` then holds "not_checked". The default
+     * implementation is a no-op so fakes that do not model signatures keep
+     * compiling and read as "not_checked". */
+    virtual bool VerifySignature(const std::wstring& path, std::string& status,
+                                 DWORD& error) {
+        (void)path;
+        status = "not_checked";
+        error = ERROR_CALL_NOT_IMPLEMENTED;
+        return false;
+    }
     virtual void Close(HANDLE file) = 0;
 };
 
@@ -168,12 +192,22 @@ public:
     bool SeekBegin(HANDLE file, DWORD& error) override;
     bool ReadChunk(HANDLE file, unsigned char* buffer, DWORD bytesToRead,
                    DWORD& read, DWORD& error) override;
+    bool VerifySignature(const std::wstring& path, std::string& status,
+                         DWORD& error) override;
     void Close(HANDLE file) override;
 };
 
 /* Bounded newest-first selection of process snapshot entries. */
 TriageProcessesResult CollectTriageProcesses(ITriagePlatform& platform,
                                              uint32_t maxResults);
+
+/* Opt-in Authenticode enrichment of the bounded process list (expected
+ * newest-first, at most kTriageProcessesMaxResults entries). Walks entries
+ * newest-first, skips empty image paths ("not_checked", no check spent) and
+ * stops spending WinVerifyTrust calls after `cap`; every entry past the cap
+ * reports "not_checked". The collect path itself stays signature-free. */
+void EnrichProcessSignatures(ITriagePlatform& platform,
+                             std::vector<ProcessEntry>& entries, size_t cap);
 
 /* Deterministic tcp-then-udp ordering by local endpoint, bounded. */
 TriageConnectionsResult CollectTriageConnections(ITriagePlatform& platform,

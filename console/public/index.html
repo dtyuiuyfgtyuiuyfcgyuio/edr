@@ -133,6 +133,7 @@ tbody tr:hover td { background: #1c2128; }
 <button class="tab" data-view="incidentsView">Incidents</button>
 <button class="tab" data-view="threatIntelView">Threat Intel</button>
 <button class="tab" data-view="retroHuntView">Retro Hunt</button>
+<button class="tab" data-view="remoteTriageView">Remote triage</button>
     <button class="tab" data-view="systemView">System</button>
     <button class="tab" data-view="rulesView">Rules</button>
 <button class="tab" data-view="coverageView">Coverage</button>
@@ -392,6 +393,51 @@ tbody tr:hover td { background: #1c2128; }
             <tbody id="retroHuntHistory"><tr><td colspan="10" class="muted">No hunts — click Refresh</td></tr></tbody>
         </table></div>
         <div class="muted" style="font-size:12px;margin-top:6px">Click a row to load its summary (and matches for this session's hunts) into the panels above; the server caps the list at the 20 most recent hunts.</div>
+    </section>
+</main>
+
+<main id="remoteTriageView" class="view">
+    <div class="muted" style="font-size:12px;margin-bottom:10px">Remote triage — read-only process, connection and file facts straight from the agent's authenticated response channel. The actions execute in both dry-run and real agent modes, never mutate endpoint state (only the response audit ledger is appended), and require the admin API key. Sources: <code>POST /api/response/triage/processes</code>, <code>POST /api/response/triage/connections</code>, <code>POST /api/response/triage/file</code> (auth admin, <code>X-API-Key: adminApiKey</code> memory only). Patterns: one hex string per line (1..8 entries, even length 2..128 = 1..64 bytes); the agent streams the file once and counts non-overlapping occurrences.</div>
+    <section class="panel response-form" style="margin-bottom:14px">
+        <h2>Processes</h2>
+        <div class="filters">
+            <input id="remoteTriageProcessesMax" class="input" type="number" min="1" max="200" placeholder="maxResults (100)" style="max-width:150px">
+            <input id="remoteTriageKey" class="input" type="password" autocomplete="off" style="min-width:170px" placeholder="Admin API key (memory only)" oninput="setAdminKey(this)">
+            <button class="btn" id="remoteTriageProcessesRun">List processes</button>
+            <span id="remoteTriageProcessesStatus" class="form-status muted"></span>
+        </div>
+        <div class="table-wrap" style="margin-top:10px"><table>
+            <thead id="remoteTriageProcessesHead"><tr><th>PID</th><th>Created</th><th>Parent</th><th>Image</th></tr></thead>
+            <tbody id="remoteTriageProcesses"><tr><td colspan="4" class="muted">No query yet</td></tr></tbody>
+        </table></div>
+        <div id="remoteTriageProcessesNote" class="muted" style="font-size:12px;margin-top:4px"></div>
+    </section>
+    <section class="panel response-form" style="margin-bottom:14px">
+        <h2>Connections</h2>
+        <div class="filters">
+            <input id="remoteTriageConnectionsMax" class="input" type="number" min="1" max="512" placeholder="maxResults (256)" style="max-width:150px">
+            <button class="btn" id="remoteTriageConnectionsRun">List connections</button>
+            <span id="remoteTriageConnectionsStatus" class="form-status muted"></span>
+        </div>
+        <div class="table-wrap" style="margin-top:10px"><table>
+            <thead><tr><th>Proto</th><th>Local</th><th>Remote</th><th>State</th><th>PID</th></tr></thead>
+            <tbody id="remoteTriageConnections"><tr><td colspan="5" class="muted">No query yet</td></tr></tbody>
+        </table></div>
+        <div id="remoteTriageConnectionsNote" class="muted" style="font-size:12px;margin-top:4px"></div>
+    </section>
+    <section class="panel response-form">
+        <h2>File check</h2>
+        <div class="field"><label for="remoteTriageFilePath">Absolute local file path</label>
+            <input id="remoteTriageFilePath" class="input" spellcheck="false" placeholder="C:\Users\...\sample.bin" style="max-width:520px"></div>
+        <div class="field"><label for="remoteTriageFileSha">Expected SHA-256 (optional, 64 hex)</label>
+            <input id="remoteTriageFileSha" class="input" spellcheck="false" placeholder="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" style="max-width:520px"></div>
+        <div class="field"><label for="remoteTriageFilePatterns">Content patterns (optional, one hex string per line)</label>
+            <textarea id="remoteTriageFilePatterns" rows="3" spellcheck="false" placeholder="4d5a9000&#10;5f5f6d796d61726b65725f5f" style="max-width:520px"></textarea></div>
+        <div class="filters">
+            <button class="btn" id="remoteTriageFileRun">Check file</button>
+            <span id="remoteTriageFileStatus" class="form-status muted"></span>
+        </div>
+        <div id="remoteTriageFileResult" style="margin-top:10px"><div class="muted">No result yet — the agent reads the file read-only (never follows symlinks; >64 MiB refused)</div></div>
     </section>
 </main>
 
@@ -896,7 +942,7 @@ function setStatus(text, online) {
 }
 function setAdminKey(input) {
     adminApiKey = input.value;
-    for (const id of ['adminKey', 'triageAdminKey', 'bulkAdminKey']) {
+    for (const id of ['adminKey', 'triageAdminKey', 'bulkAdminKey', 'remoteTriageKey']) {
         const element = document.getElementById(id);
         if (element && element !== input) element.value = adminApiKey;
     }
@@ -2192,5 +2238,6 @@ initialize(); setInterval(refreshAll, 10000);
 </script>
 <script src="incidents.js"></script>
 <script src="retro_hunt.js"></script>
+<script src="triage_panel.js"></script>
 </body>
 </html>

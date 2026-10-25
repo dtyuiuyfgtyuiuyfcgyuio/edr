@@ -39,11 +39,24 @@
  * ThreatIntelDetector's feed:
  *   { "feed": "name", "indicators": [
  *       { "id": "TI-0001", "type": "sha256", "value": "<64 hex>",
- *         "confidence": "high", "source": "vendor" } ] }
+ *         "confidence": "high", "source": "vendor" },
+ *       { "id": "TI-0002", "type": "pattern", "value": "<2..512 hex>" } ] }
  * and also a top-level indicators array. Only the sha256 subset is returned;
  * entries of other types are ignored. id, type, and value are required;
  * other keys are tolerated. A malformed feed, an oversized (>4 MiB) feed, or
  * a feed with no usable sha256 indicator fails the whole load.
+ *
+ * Content-pattern indicators (type "pattern"; see LoadSweepIndicators and
+ * IocSweepPatternIndicator) give hash-less intel a first-class sweep path:
+ * when pattern indicators are supplied to RunIocSweep, the scan rides along
+ * automatically in the SAME single read pass that feeds the SHA-256 — the
+ * stream is also matched against every hex byte pattern (magic strings,
+ * config markers) with a non-overlapping forward scan and cross-chunk carry,
+ * semantics identical to response_triage.cpp's ScanFileForPatterns. A file
+ * matches when its sha256 hits an indicator OR any pattern occurs in its
+ * content; there is no separate CLI flag, a feed carrying patterns simply
+ * enables the content scan. Oversized files are skipped whole (no pattern
+ * scan either), and the process check remains hash-only.
  *
  * Running-process image check (RunIocProcessCheck, CLI --ioc-processes):
  * complements the on-disk sweep with the responder's "is anything infected
@@ -81,11 +94,23 @@ struct IocSweepIndicator {
     std::string sha256_hex;                    /* lowercase, 64 hex digits */
 };
 
+/* Content-pattern indicator: a hex-encoded byte pattern matched against
+ * file CONTENT by the sweep. `hex` carries 2..512 hex characters (even
+ * length, i.e. 1..256 bytes) normalized to lowercase by the feed loader. */
+struct IocSweepPatternIndicator {
+    std::string id;                            /* non-empty feed indicator id */
+    std::string hex;                           /* lowercase, even-length hex */
+};
+
 struct IocSweepMatch {
     std::wstring path;
     uint64_t size_bytes = 0;
     std::string sha256_hex;                    /* lowercase, 64 hex digits */
     std::vector<std::string> ioc_ids;          /* unique, feed order */
+    /* Pattern indicator ids whose byte pattern occurred in the file content
+     * (>=1 occurrence; counts are not reported). Unique, feed order. Empty
+     * when the sweep ran without pattern indicators or none of them hit. */
+    std::vector<std::string> pattern_ids;
 };
 
 struct IocSweepStats {
@@ -96,6 +121,7 @@ struct IocSweepStats {
     uint64_t dirs_seen = 0;             /* roots entered + directory entries */
     uint64_t errors = 0;                /* I/O, permission, rejected roots */
     uint64_t depth_skipped = 0;         /* directories beyond max_depth */
+    uint64_t pattern_matches = 0;       /* files with >=1 pattern hit */
     bool invalid_options = false;
     bool file_cap_reached = false;
     bool directory_cap_reached = false;
@@ -114,16 +140,23 @@ struct IocSweepRunOptions {
 };
 
 /* Runs the sweep. indicators are matched by lowercase sha256 value; entries
- * with the same value merge their ids into one match's ioc_ids. should_cancel
- * is checked while enumerating entries and before each file read chunk
- * (null/empty = never cancel); returning true stops cleanly with
+ * with the same value merge their ids into one match's ioc_ids. When
+ * pattern_indicators is non-empty the same single read pass that feeds the
+ * running SHA-256 also scans the content for every pattern (no extra I/O,
+ * no separate flag): a file matches when its sha256 hits an indicator OR
+ * any pattern occurs in its content, and pattern_ids lists the hitting
+ * pattern ids (feed order, one entry per id). Files above max_file_bytes
+ * are skipped whole, so neither hash nor pattern scan runs for them.
+ * should_cancel is checked while enumerating entries and before each file
+ * read chunk (null/empty = never cancel); returning true stops cleanly with
  * stopped_by_cancel. on_match, when set, is invoked for every match even
  * after result.matches reached max_matches. Callback exceptions propagate. */
 IocSweepResult RunIocSweep(const IocSweepOptions& options,
                            const std::vector<IocSweepIndicator>& indicators,
                            const IocSweepRunOptions& run_options,
                            const std::function<bool()>& should_cancel,
-                           const std::function<void(const IocSweepMatch&)>& on_match);
+                           const std::function<void(const IocSweepMatch&)>& on_match,
+                           const std::vector<IocSweepPatternIndicator>& pattern_indicators = {});
 
 /* Minimal feed reader: parses the threat-intel feed JSON shape (bounded to
  * 4 MiB, same as the native detector) and returns only the sha256
@@ -135,6 +168,21 @@ IocSweepResult RunIocSweep(const IocSweepOptions& options,
 bool LoadSha256Indicators(const std::string& feed_path,
                           std::vector<IocSweepIndicator>& out,
                           std::string& error);
+
+/* Combined feed reader for the sweep: same JSON shape, 4 MiB bound and
+ * strict rejection rules (embedded NUL, oversized ids/values, malformed
+ * entries) as LoadSha256Indicators, but additionally extracts
+ * "type":"pattern" entries into pattern_out. A pattern value must be 2..512
+ * hex characters (even length, [0-9a-fA-F]) after trimming; it is
+ * normalized to lowercase. Exact (id, value) duplicates collapse in both
+ * lists, and mixed sha256/pattern feeds are fine. The load fails when the
+ * feed yields NEITHER a sha256 NOR a pattern indicator (the "no usable
+ * indicator" rule); a feed with only pattern indicators succeeds and
+ * leaves sha_out empty. */
+bool LoadSweepIndicators(const std::string& feed_path,
+                         std::vector<IocSweepIndicator>& sha_out,
+                         std::vector<IocSweepPatternIndicator>& pattern_out,
+                         std::string& error);
 
 /* ------------------------------------------------------------------ */
 /* Running-process image check.                                        */
@@ -255,16 +303,24 @@ IocProcessCheckResult RunIocProcessCheckWithSource(
  * validate the report shape without stdio. */
 std::string FormatIocProcessMatchLine(const IocProcessMatch& match);
 
-/* One-shot CLI convenience used by main.cpp (--ioc-scan). Loads the feed,
- * runs the sweep once, prints a single JSON summary object to stdout, and
- * writes one JSON object per match to report_path (when non-empty; the file
- * is truncated). File match lines carry "kind":"file". With check_processes
- * set, the running-process image check (RunIocProcessCheck with default
- * options) runs after the directory sweep: its matches are appended to the
- * same report file with "kind":"process" and the stdout summary gains
- * processes_seen, process_images_hashed and process_matches. Never performs
- * response actions. Returns the process exit code: 0 = sweep ran (regardless
- * of matches), 2 = invalid arguments or an unreadable/invalid feed or report
+/* One-shot CLI convenience used by main.cpp (--ioc-scan). Loads the feed
+ * (LoadSweepIndicators: sha256 plus optional "type":"pattern" entries; no
+ * new flag — a feed carrying patterns enables the content scan), runs the
+ * sweep once, prints a single JSON summary object to stdout, and writes one
+ * JSON object per match to report_path (when non-empty; the file is
+ * truncated). File match lines carry "kind":"file"; pattern-only matches
+ * report the file's actual "sha256" with "ioc_ids":[] and the hitting
+ * "pattern_ids":[...], and files hitting both lists carry both. When the
+ * feed carries pattern indicators the stdout summary additionally gains
+ * "pattern_indicators":N and "pattern_matches":N; a feed without patterns
+ * keeps the summary and report lines byte-identical to the sha256-only
+ * format. With check_processes set, the running-process image check
+ * (RunIocProcessCheck with default options, hash-only as before) runs after
+ * the directory sweep: its matches are appended to the same report file
+ * with "kind":"process" and the stdout summary gains processes_seen,
+ * process_images_hashed and process_matches. Never performs response
+ * actions. Returns the process exit code: 0 = sweep ran (regardless of
+ * matches), 2 = invalid arguments or an unreadable/invalid feed or report
  * path. A failing process snapshot is reported through the summary stats,
  * never as an exit code. */
 struct IocSweepCliOptions {

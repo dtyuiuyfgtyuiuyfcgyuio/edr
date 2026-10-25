@@ -40,7 +40,15 @@ constexpr size_t kMaxFeedBytes = 4u * 1024u * 1024u;
 constexpr size_t kMaxSampleErrors = 10;
 constexpr size_t kMaxIndicatorIdChars = 256;
 constexpr size_t kMaxIndicatorValueChars = 128;
+/* Pattern indicator values are hex text: 2..512 characters (1..256 bytes). */
+constexpr size_t kMinPatternHexChars = 2;
+constexpr size_t kMaxPatternValueChars = 512;
 constexpr uint64_t kMegabyte = 1024ull * 1024ull;
+/* Content-pattern scan bounds. The chunk size and the per-pattern hit cap
+ * mirror response_triage.cpp's kTriageScanChunkBytes /
+ * kTriageFilePatternHitsCap so both implementations stay in lockstep. */
+constexpr size_t kIocSweepPatternChunkBytes = 64u * 1024u;
+constexpr uint32_t kIocSweepPatternHitsCap = 1000;
 
 /* ------------------------------------------------------------------ */
 /* Small RAII guards so handles close on every path.                   */
@@ -265,6 +273,38 @@ bool HexValue64(const std::string& raw, std::string& normalized) {
     const std::string trimmed = LowerAscii(TrimAscii(raw));
     if (!IsLowerHex64(trimmed)) return false;
     normalized = trimmed;
+    return true;
+}
+
+int HexNibbleValue(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* Validates and decodes a pattern indicator value: trimmed, lowercased,
+ * 2..512 hex characters of even length ([0-9a-fA-F] before lowering).
+ * This mirrors the triage_file pattern decoding rules in
+ * response_server.cpp/response_triage.cpp, widened from 128 to 512 hex
+ * characters for sweep feed patterns. */
+bool DecodePatternHex(const std::string& raw, std::string& normalizedHex,
+                      std::vector<unsigned char>& bytes) {
+    std::string hex = LowerAscii(TrimAscii(raw));
+    if (hex.size() < kMinPatternHexChars ||
+        hex.size() > kMaxPatternValueChars || (hex.size() % 2) != 0) {
+        return false;
+    }
+    std::vector<unsigned char> decoded(hex.size() / 2);
+    for (size_t i = 0; i < hex.size(); i += 2) {
+        const int high = HexNibbleValue(hex[i]);
+        const int low = HexNibbleValue(hex[i + 1]);
+        if (high < 0 || low < 0) return false;
+        decoded[i / 2] =
+            static_cast<unsigned char>((high << 4) | low);
+    }
+    normalizedHex = std::move(hex);
+    bytes = std::move(decoded);
     return true;
 }
 

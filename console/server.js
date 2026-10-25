@@ -1584,6 +1584,10 @@ function createRuntime(options = {}) {
      * ever carry the events file's basename, never an absolute server path. */
     const RETRO_HUNT_CONCURRENCY = 2;
     const RETRO_HUNT_HISTORY = 20;
+    /* Hunt ids are minted as 'hunt-' + uuid by retro_hunt.js; the export
+     * route only admits that shape (whose charset is also filename-safe)
+     * before doing any lookup. */
+    const RETRO_HUNT_ID_RE = /^hunt-[A-Za-z0-9-]{1,64}$/;
     const RETRO_HUNT_MIN_BYTES = 10 * 1024 * 1024;
     const RETRO_HUNT_MAX_BYTES = 512 * 1024 * 1024;
     let retroHuntActive = 0;
@@ -1691,6 +1695,44 @@ function createRuntime(options = {}) {
             const entry = history.hunts.find(hunt => hunt.hunt_id === huntId);
             if (entry) return res.json({ ...entry, source: 'history' });
             return res.status(404).json({ error: 'hunt not found' });
+        } catch (error) { return next(error); }
+    });
+
+    /* Export one retro hunt result as a downloadable JSON case file so
+     * analysts can attach hunt evidence to tickets without console access.
+     * Resolution mirrors the detail route: the in-memory ring wins and is
+     * exported verbatim (matches included) as source 'memory'; otherwise the
+     * persisted ledger tail supplies the stored summary exactly as appended
+     * (never a matches array) plus a matches_note, as source 'history'; a hit
+     * nowhere is 404. The id is validated against RETRO_HUNT_ID_RE before
+     * any lookup, which also keeps the Content-Disposition filename segment
+     * free of header-injection characters. */
+    app.get('/api/hunt/retro/:huntId/export', auth('read'), async (req, res, next) => {
+        try {
+            if (Object.keys(req.query).length) throw new ValidationError('query parameters are not accepted');
+            /* 'hunt-' plus at most 64 charset characters is at most 70 chars. */
+            const huntId = boundedString(req.params.huntId, 'huntId', 70, true);
+            if (!RETRO_HUNT_ID_RE.test(huntId)) {
+                throw new ValidationError('huntId must match hunt-<alphanumeric id>');
+            }
+            let body;
+            const result = retroHuntRuns.get(huntId);
+            if (result) {
+                body = { ...result, source: 'memory' };
+            } else {
+                const history = await readHuntHistory({
+                    historyPath: withinDataDir(files.retro_hunts),
+                    limit: RETRO_HUNT_HISTORY,
+                });
+                const entry = history.hunts.find(hunt => hunt.hunt_id === huntId);
+                if (!entry) return res.status(404).json({ error: 'hunt not found' });
+                body = { ...entry,
+                    matches_note: 'full matches not retained for restarted hunts; only the summary is exportable',
+                    source: 'history' };
+            }
+            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+            res.setHeader('Content-Disposition', `attachment; filename="hunt-${huntId}.json"`);
+            return res.json(body);
         } catch (error) { return next(error); }
     });
 
@@ -2384,10 +2426,13 @@ function createRuntime(options = {}) {
         }
     }
 
-    function triageQueryRoute(action, maxLimit, clientMethod) {
+    function triageQueryRoute(action, maxLimit, clientMethod, options = {}) {
         return async (req, res, next) => {
             try {
-                exactKeys(req.query, ['max_results'], 'query');
+                exactKeys(req.query,
+                    options.allowSignature ? ['max_results', 'include_signature']
+                                           : ['max_results'],
+                    'query');
                 let maxResults;
                 const rawMaxResults = req.query.max_results;
                 if (rawMaxResults !== undefined) {
@@ -2400,6 +2445,18 @@ function createRuntime(options = {}) {
                         throw new ValidationError(
                             `max_results must be an integer in [1, ${maxLimit}]`);
                 }
+                /* Processes-only opt-in Authenticode enrichment; the agent
+                 * bounds the WinVerifyTrust budget per request. */
+                let includeSignature;
+                if (options.allowSignature) {
+                    const rawSignature = req.query.include_signature;
+                    if (rawSignature !== undefined) {
+                        if (rawSignature !== 'true' && rawSignature !== 'false')
+                            throw new ValidationError(
+                                'include_signature must be true or false');
+                        includeSignature = rawSignature === 'true';
+                    }
+                }
                 if (!responseFoundationEnabled || !responseClient) {
                     const consoleAuditWritten = writeTriageAuditSummary(action, null, req);
                     return res.status(503).json({ ok: false, action,
@@ -2408,7 +2465,8 @@ function createRuntime(options = {}) {
                 }
                 let result;
                 try {
-                    result = await responseClient[clientMethod]({ maxResults });
+                    result = await responseClient[clientMethod](
+                        { maxResults, includeSignature });
                 } catch (_) {
                     logger.warn('[edr-console] native triage unavailable');
                     const consoleAuditWritten = writeTriageAuditSummary(action, null, req);
@@ -2425,7 +2483,8 @@ function createRuntime(options = {}) {
     }
 
     app.get('/api/response/triage/processes', auth('admin'),
-        triageQueryRoute('triage_processes', 200, 'triageProcesses'));
+        triageQueryRoute('triage_processes', 200, 'triageProcesses',
+            { allowSignature: true }));
     app.get('/api/response/triage/connections', auth('admin'),
         triageQueryRoute('triage_connections', 512, 'triageConnections'));
     app.post('/api/response/triage/file', auth('admin'), async (req, res, next) => {

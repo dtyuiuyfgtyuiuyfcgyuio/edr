@@ -280,15 +280,16 @@ Cleanup:
     return STATUS_SUCCESS;
 }
 
-NTSTATUS EdrRegNotifyRegister(_In_ EDR_QUEUE* Q)
+NTSTATUS EdrRegNotifyRegister(_In_ PDRIVER_OBJECT DriverObject,
+                             _In_ EDR_QUEUE* Q)
 {
     UNICODE_STRING altitude;
     NTSTATUS status;
 
     g_RegQueue = Q;
     RtlInitUnicodeString(&altitude, g_Altitude);
-    status = CmRegisterCallbackEx(EdrRegistryCallback, &altitude, NULL,
-                                  &g_RegCookie, NULL, NULL);
+    status = CmRegisterCallbackEx(EdrRegistryCallback, &altitude, DriverObject,
+                                  NULL, &g_RegCookie, NULL);
     if (!NT_SUCCESS(status)) {
         g_RegQueue = NULL;
     }

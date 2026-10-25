@@ -15,6 +15,7 @@
  * Any failure rolls back in reverse order.
  */
 #include "edrdrv.h"
+#include <ntiologc.h>
 
 #ifndef EDR_ENABLE_MINIFILTER
 #define EDR_ENABLE_MINIFILTER 0
@@ -82,6 +83,80 @@ volatile LONG EdrLifecycleState = EDR_STATE_INITIALIZING;
 
 static PEDR_DEVICE_EXTENSION g_DeviceExt;
 
+typedef enum _EDR_DRIVER_ENTRY_STAGE {
+    EdrEntryStagePolicy = 1,
+    EdrEntryStageCreateDevice = 2,
+    EdrEntryStageQueue = 3,
+    EdrEntryStageProcNotify = 4,
+    EdrEntryStageRegNotify = 5,
+    EdrEntryStageObNotify = 6,
+    EdrEntryStageThreadNotify = 7,
+    EdrEntryStageImageNotify = 8,
+    EdrEntryStageWfp = 9,
+    EdrEntryStageMinifilter = 10,
+    EdrEntryStagePublish = 11
+} EDR_DRIVER_ENTRY_STAGE;
+
+/* RegistryPath is used only synchronously from DriverEntry; never retained. */
+static VOID EdrWriteStartupState(_In_opt_ PUNICODE_STRING RegistryPath,
+                                 _In_ ULONG Stage,
+                                 _In_ NTSTATUS StartupStatus)
+{
+    OBJECT_ATTRIBUTES attributes;
+    HANDLE serviceKey = NULL;
+    NTSTATUS status;
+    UNICODE_STRING stageName;
+    UNICODE_STRING statusName;
+
+    if (RegistryPath == NULL || KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+
+    RtlInitUnicodeString(&stageName, L"EdrLastStartupStage");
+    RtlInitUnicodeString(&statusName, L"EdrLastStartupStatus");
+    InitializeObjectAttributes(&attributes, RegistryPath,
+        OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+    status = ZwOpenKey(&serviceKey, KEY_SET_VALUE, &attributes);
+    if (!NT_SUCCESS(status)) {
+        return;
+    }
+
+    (VOID)ZwSetValueKey(serviceKey, &stageName, 0, REG_DWORD,
+                        &Stage, sizeof(Stage));
+    (VOID)ZwSetValueKey(serviceKey, &statusName, 0, REG_DWORD,
+                        &StartupStatus, sizeof(StartupStatus));
+    ZwClose(serviceKey);
+}
+
+/* DriverEntry runs at PASSIVE_LEVEL. This observation must never replace the
+ * primary startup status if allocating the system error-log packet fails. */
+static VOID EdrLogDriverEntryFailure(_In_ PDRIVER_OBJECT DriverObject,
+                                     _In_opt_ PUNICODE_STRING RegistryPath,
+                                     _In_ NTSTATUS FailureStatus,
+                                     _In_ EDR_DRIVER_ENTRY_STAGE Stage)
+{
+    PIO_ERROR_LOG_PACKET packet;
+
+    EdrWriteStartupState(RegistryPath, (ULONG)Stage, FailureStatus);
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+
+    packet = (PIO_ERROR_LOG_PACKET)IoAllocateErrorLogEntry(
+        DriverObject, (UCHAR)sizeof(IO_ERROR_LOG_PACKET));
+    if (packet == NULL) {
+        return;
+    }
+
+    RtlZeroMemory(packet, sizeof(IO_ERROR_LOG_PACKET));
+    packet->ErrorCode = IO_ERR_DRIVER_ERROR;
+    packet->FinalStatus = FailureStatus;
+    packet->UniqueErrorValue = (ULONG)Stage;
+    packet->DumpDataSize = sizeof(ULONG);
+    packet->DumpData[0] = (ULONG)Stage;
+    IoWriteErrorLogEntry(packet);
+}
+
 NTSTATUS EdrSetLifecycleState(EDR_LIFETIME_STATE State)
 {
     /* Monotonic interlocked write; any reader sees old or new atomically. */
@@ -146,19 +221,26 @@ static NTSTATUS EdrDriverEntryCommon(_In_ PDRIVER_OBJECT DriverObject,
     DriverObject->MajorFunction[IRP_MJ_CLOSE] = EdrDispatchCreateClose;
     DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = EdrDispatchDeviceControl;
 
+    EdrWriteStartupState(RegistryPath, 0, STATUS_PENDING);
     status = EdrPolicyInit();
     if (!NT_SUCCESS(status)) {
+        EdrLogDriverEntryFailure(DriverObject, RegistryPath, status,
+                                 EdrEntryStagePolicy);
         return status;
     }
 
     status = EdrCreateDevice(DriverObject, &ext);
     if (!NT_SUCCESS(status)) {
+        EdrLogDriverEntryFailure(DriverObject, RegistryPath, status,
+                                 EdrEntryStageCreateDevice);
         return status;
     }
     g_DeviceExt = ext;
 
     status = EdrQueueInit(&ext->Queue);
     if (!NT_SUCCESS(status)) {
+        EdrLogDriverEntryFailure(DriverObject, RegistryPath, status,
+                                 EdrEntryStageQueue);
         EdrDeleteDevice(DriverObject);
         g_DeviceExt = NULL;
         return status;
@@ -169,37 +251,51 @@ static NTSTATUS EdrDriverEntryCommon(_In_ PDRIVER_OBJECT DriverObject,
 
     status = EdrProcNotifyRegister(&ext->Queue);
     if (!NT_SUCCESS(status)) {
+        EdrLogDriverEntryFailure(DriverObject, RegistryPath, status,
+                                 EdrEntryStageProcNotify);
         goto Rollback;
     }
-    status = EdrRegNotifyRegister(&ext->Queue);
+    status = EdrRegNotifyRegister(DriverObject, &ext->Queue);
     if (!NT_SUCCESS(status)) {
+        EdrLogDriverEntryFailure(DriverObject, RegistryPath, status,
+                                 EdrEntryStageRegNotify);
         goto Rollback;
     }
     status = EdrObNotifyRegister(&ext->Queue);
     if (!NT_SUCCESS(status)) {
+        EdrLogDriverEntryFailure(DriverObject, RegistryPath, status,
+                                 EdrEntryStageObNotify);
         goto Rollback;
     }
 #if EDR_ENABLE_THREAD
     status = EdrThreadNotifyRegister(&ext->Queue);
     if (!NT_SUCCESS(status)) {
+        EdrLogDriverEntryFailure(DriverObject, RegistryPath, status,
+                                 EdrEntryStageThreadNotify);
         goto Rollback;
     }
 #endif
 #if EDR_ENABLE_IMAGE_LOAD
     status = EdrImageNotifyRegister(&ext->Queue);
     if (!NT_SUCCESS(status)) {
+        EdrLogDriverEntryFailure(DriverObject, RegistryPath, status,
+                                 EdrEntryStageImageNotify);
         goto Rollback;
     }
 #endif
 
     status = EdrWfpSkeletonInit(ext->DeviceObject);
     if (!NT_SUCCESS(status)) {
+        EdrLogDriverEntryFailure(DriverObject, RegistryPath, status,
+                                 EdrEntryStageWfp);
         goto Rollback;
     }
     EdrWfpQueueSet(&ext->Queue);
 
     status = EdrMiniFilterStart(DriverObject, ext);
     if (!NT_SUCCESS(status)) {
+        EdrLogDriverEntryFailure(DriverObject, RegistryPath, status,
+                                 EdrEntryStageMinifilter);
         goto Rollback;
     }
 
@@ -209,11 +305,14 @@ static NTSTATUS EdrDriverEntryCommon(_In_ PDRIVER_OBJECT DriverObject,
     status = EdrPublishDeviceLink(ext);
     if (!NT_SUCCESS(status)) {
         EdrSetLifecycleState(EDR_STATE_QUIESCING);
+        EdrLogDriverEntryFailure(DriverObject, RegistryPath, status,
+                                 EdrEntryStagePublish);
         goto Rollback;
     }
 
     /* Final publication operation: clear DO_DEVICE_INITIALIZING last. */
     ext->DeviceObject->Flags &= ~DO_DEVICE_INITIALIZING;
+    EdrWriteStartupState(RegistryPath, 12, STATUS_SUCCESS);
 
     return STATUS_SUCCESS;
 

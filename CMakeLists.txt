@@ -1002,6 +1002,8 @@ if(BUILD_TESTING)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/ntlm_validation_product_tests.py" "$<TARGET_FILE:edr>")
         add_test(NAME edr_sysmon_raw_access_product_tests COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/sysmon_raw_access_product_tests.py" "$<TARGET_FILE:edr>")
+        add_test(NAME edr_sigma_pipeline_product_tests COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/sigma_pipeline_tests.py" "$<TARGET_FILE:edr_rule_lint>")
     endif()
 
     add_executable(edr_dispatch_timing_tests

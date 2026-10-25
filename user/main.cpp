@@ -1295,6 +1295,7 @@ struct Options {
     bool iocMaxMbGiven = false;
     size_t iocMaxDirectories = 10000;
     bool iocArgumentsGiven = false;
+    bool iocCheckProcesses = false;
 };
 
 static bool ParseIocLimit(const wchar_t* text, uint64_t limit, uint64_t& result) {
@@ -1396,6 +1397,10 @@ static bool ParseArgs(int argc, wchar_t** argv, Config& cfg, Options& opt) {
                 opt.iocMaxMb = parsed;
                 opt.iocMaxMbGiven = true;
             }
+        } else if (arg == "--ioc-processes") {
+            /* Flag only: the running-process image check rides the sweep. */
+            opt.iocArgumentsGiven = true;
+            opt.iocCheckProcesses = true;
         } else if (arg == "--out") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "--out requires a directory argument\n");
@@ -1411,7 +1416,7 @@ static bool ParseArgs(int argc, wchar_t** argv, Config& cfg, Options& opt) {
                 "[--uninstall-service] [--triage [--out <dir>]]\n"
                 "        [--ioc-scan <path>]... [--ioc-feed <feed.json>] "
                 "[--ioc-report <out.jsonl>] [--ioc-max-files N] "
-                "[--ioc-max-mb N] [--ioc-max-dirs N]\n");
+                "[--ioc-max-mb N] [--ioc-max-dirs N] [--ioc-processes]\n");
             return false;
         } else {
             std::fprintf(stderr, "unknown argument: %s\n", arg.c_str());
@@ -4741,6 +4746,7 @@ int wmain(int argc, wchar_t** argv) {
         cli.max_directories = opt.iocMaxDirectories;
         if (opt.iocMaxFilesGiven) cli.max_files = opt.iocMaxFiles;
         if (opt.iocMaxMbGiven) cli.max_file_mb = opt.iocMaxMb;
+        cli.check_processes = opt.iocCheckProcesses;
         return RunIocSweepCli(cli);
     }
     if (opt.action == 'I') return InstallService(opt) ? 0 : 1;

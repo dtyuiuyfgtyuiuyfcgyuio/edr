@@ -95,7 +95,8 @@ NTSTATUS EdrProcNotifyRegister(_In_ EDR_QUEUE* Q);
 NTSTATUS EdrProcNotifyUnregister(VOID);
 
 /* reg_notify.c */
-NTSTATUS EdrRegNotifyRegister(_In_ EDR_QUEUE* Q);
+NTSTATUS EdrRegNotifyRegister(_In_ PDRIVER_OBJECT DriverObject,
+                             _In_ EDR_QUEUE* Q);
 NTSTATUS EdrRegNotifyUnregister(VOID);
 
 /* thread_notify.c */

@@ -28,7 +28,7 @@ $baseInc = @("/I$km", "/I$crt", "/I$um", "/I$sh", "/I$sh2", "/I$common", "/I$drv
 $baseCf = @('/nologo','/c','/kernel','/W4','/GS-','/sdl-','/D_KERNEL_MODE',
             '/DPOOL_NX_OPTIN=1','/D_AMD64_','/D_WIN32_WINNT=0x0A00','/DWINVER=0x0A00',
             '/DNTDDI_VERSION=0x0A00000B')
-$baseLf = @('/NOLOGO','/DRIVER','/SUBSYSTEM:NATIVE','/ENTRY:DriverEntry',
+$baseLf = @('/NOLOGO','/DRIVER','/INTEGRITYCHECK','/SUBSYSTEM:NATIVE','/ENTRY:DriverEntry',
             '/NODEFAULTLIB','/MANIFEST:NO','/MACHINE:X64')
 
 $variants = @{

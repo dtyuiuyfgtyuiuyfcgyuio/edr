@@ -1298,9 +1298,10 @@ void TestCliRunWithProcessCheck() {
                          (sizeof("\"processes_seen\":") - 1)) > 0);
     IOC_CHECK(summary.find("\"process_images_hashed\":") != std::string::npos);
     IOC_CHECK(summary.find("\"process_matches\":") != std::string::npos);
-    /* Still a single JSON summary line. */
+    /* Still a single JSON summary line, closed by exactly one brace. */
     IOC_CHECK(!summary.empty() && summary.back() == '\n');
     IOC_CHECK(std::count(summary.begin(), summary.end(), '\n') == 1);
+    IOC_CHECK(summary.find("}}") == std::string::npos);
 
     /* The report holds the file match (kind=file); process lines, when the
      * host happened to produce them, carry kind=process. */

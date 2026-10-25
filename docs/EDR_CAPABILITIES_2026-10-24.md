@@ -1,6 +1,18 @@
 # 能力扩展交付：回溯狩猎 / 只读 triage / IOC 清查 / Sigma 导入 / Navigator 导出
 
-记录日期：2026-10-24（收尾验证执行于同日晚间）。本轮在 10-23/10-24 既有交付（Security 4648、Defender 1125/1126、TLS/VM 收尾）之上新增五项相互独立的能力，由五个并行子代理实现、主代理串行接线共享文件并统一验收。同窗口另有一个并发会话交付了 NTLM 凭据验证检测器（EDR-542/543）与 sysmon 原始访问契约测试；本文不重复记录其工作，仅说明边界。
+记录日期：2026-10-24（首批），2026-10-25 增补第二批（狩猎历史持久化与 UI、进程映像核查、Sigma 管道门禁）。本轮在 10-23/10-24 既有交付（Security 4648、Defender 1125/1126、TLS/VM 收尾）之上新增能力，由并行子代理实现、主代理串行接线共享文件并统一验收。同窗口另有一个并发会话交付了行为基线、NTLM 凭据验证检测器（EDR-542/543）、Sysmon RawAccessRead（EDR-544，T1006）与 ioc-sweep 目录数上限加固（提交 35691f9 起）；本文不重复记录其工作，仅说明边界。
+
+## 第二批（2026-10-25 增补）
+
+| 能力 | 实现 | 契约 / 入口 | 回归 |
+| --- | --- | --- | --- |
+| 狩猎历史持久化 + UI | `console/retro_hunt_history.js`（512KiB 尾部有界读、完整行解析、坏行跳过、按 `hunt_id` 去重保最后）+ `console/server.js` 合并语义 + `console/public/retro_hunt.js` 页签 | `GET /api/hunt/retro` 合并内存环形与持久化账本（内存优先，`source: 'memory'|'history'`，上限 20）；详情路由内存未命中回退持久化摘要（无 matches）。UI 为 index.html 的 Retro Hunt 页签（`/?view=retro_hunt`）：`[prefix:]value` IOC 语法、32/128/512MiB 选择、截断横幅、200 行有界匹配表、历史表 | `console/retro_hunt_history.test.js`（10）+ `retro_hunt_route.test.js` 增加重启场景 |
+| 进程映像 IOC 核查 | `user/ioc_sweep.cpp` 增量：`IIocProcessSource` seam + `RunIocProcessCheck`；`main.cpp` 接 `--ioc-processes` | Toolhelp32 一次快照（上限 4096，pid 0 跳过），仅 `PROCESS_QUERY_LIMITED_INFORMATION` 打开；从磁盘对映像只读哈希（>64MiB → `too_large` 未验证记录；不覆盖纯内存注入）；与目录扫描共用 CLI 与 JSONL 报告（`kind:"file"/"process"`），stdout 追加 `processes_seen`/`process_images_hashed`/`process_matches` | `edr_ioc_sweep_tests` 扩至 27 组（含伪造枚举、上限、取消、桶一致性）；CLI 产品测试 `edr_ioc_sweep_cli_tests`（并发会话注册）通过 |
+| Sigma 导入管道门禁 | `tests/sigma_samples/`（6 个样例）+ `tests/sigma_pipeline_tests.py` + CTest 注册 | 样例转换 → `validate_edr_rule` 校验 → 合并后 `edr_rule_lint`（0 错误、0 bad_id，SF-9xx 带）；含不支持构造负例（`|base64` 显式报错不落盘）与字节确定性检查 | CTest `edr_sigma_pipeline_product_tests`（#44 Passed）；`tests/sigma_to_edr_tests.py` 104 项不回归 |
+
+已发现的转换器限制（记录给转换器后续增强）：单字段 OR 值列表与其他字段约束做 AND 时（如 `(a|b) AND c` 跨两字段），转换器报错而非展开 DNF 合并——样例 05 已改为最近的支持构造并在样例头注释说明。
+
+## 第一批（2026-10-24）
 
 ## 新增能力与实现边界
 
@@ -22,19 +34,19 @@
 
 ## 验收结果
 
-所有命令从仓库根执行；构建树为既有 `build-edr-auth-network-20261022`（Ninja / Release / MSVC 14.44 / SDK 10.0.22621.0 / `EDR_IMONITOR=OFF`）。本轮窗口内有一个并发会话同树交付 NTLM 检测器与 sysmon 契约测试（其 `edr_sysmon_parser_contract_tests.cpp` 曾短暂中断全量构建一次，修复后全绿），下表结果为该会话改动落盘后的联合验收。
+所有命令从仓库根执行；构建树为既有 `build-edr-auth-network-20261022`（Ninja / Release / MSVC 14.44 / SDK 10.0.22621.0 / `EDR_IMONITOR=OFF`）。本轮窗口内有一个并发会话同树交付行为基线、NTLM 检测器、Sysmon RawAccessRead 与 ioc-sweep 目录上限加固（其 `edr_sysmon_parser_contract_tests.cpp` 曾短暂中断全量构建一次，修复后全绿），下表为 2026-10-25 两批改动全部落盘后的联合验收。
 
 | 检查 | 命令 / 场景 | 结果 |
 | --- | --- | --- |
-| Release 全量构建 | `cmake --build build-edr-auth-network-20261022 --config Release --parallel 2` | 退出 0（含 `edr.exe`、`edr_native_tests.exe`、两个新测试目标） |
-| 完整 CTest | `ctest --test-dir build-edr-auth-network-20261022 -C Release --output-on-failure` | **92 项全部通过**、1 项权限跳过（`edr_quarantine_restore_native_tests`）、0 失败，退出 0；`edr_ioc_sweep_tests`（#46）与 `edr_response_triage_tests`（#47）均通过 |
-| 新测试目标直接运行 | `edr_ioc_sweep_tests.exe` / `edr_response_triage_tests.exe` | `IOC sweep tests passed` / `response triage tests passed`，退出 0 |
-| 控制台全量 | `node --test`（console 目录） | **252 通过、0 失败、0 跳过**（含 `retro_hunt.test.js` 16 项、`retro_hunt_route.test.js` 6 项、`navigator_layer.test.js` 7 项） |
+| Release 全量构建（批二后） | `cmake --build build-edr-auth-network-20261022 --config Release --parallel 2` | 退出 0（含 `edr.exe`、`edr_native_tests.exe`、全部新增目标） |
+| 完整 CTest（批二后） | `ctest --test-dir build-edr-auth-network-20261022 -C Release --output-on-failure` | **94 项全部通过**、1 项权限跳过（`edr_quarantine_restore_native_tests`）、0 失败，退出 0；`edr_sigma_pipeline_product_tests`（#44）、`edr_ioc_sweep_tests`（#48，27 组）、`edr_response_triage_tests`（#49）、`edr_ioc_sweep_cli_tests`（#41）均通过 |
+| 控制台全量（批二后） | `node --test`（console 目录） | **263 通过、0 失败、0 跳过**（含 retro_hunt 三套、navigator_layer、retro_hunt_history） |
 | Sigma 转换器 | `py -3.12 tests/sigma_to_edr_tests.py` | 104 测试 OK（1 项 PyYAML 端到端用例因 PyYAML 缺席干净跳过） |
-| `--ioc-scan` 端到端冒烟 | 临时目录 + 精确字节夹具（`abc` 的 SHA-256）+ 生产 feed 形状 | `matches:1`，报告行含正确路径 / 大小 / 哈希 / `ioc_ids:["TI-1"]`，退出 0 |
-| README 门禁 | `node scripts/readme_sync_check.js` | **PASS**（快照重生成：537 规则 / EDR-001~EDR-544 / 249 技术 / 36 采集器 / 168 检测器 / 252 测试套件 / 57 路由；仅历史 SF 编号警告，非阻塞） |
+| `--ioc-scan` 端到端冒烟 | 临时目录 + 精确字节夹具（`abc` 的 SHA-256）+ `--ioc-report` | `matches:1`，报告行含正确路径 / 大小 / 哈希 / `ioc_ids:["TI-1"]`，退出 0 |
+| `--ioc-processes` 端到端冒烟 | 同夹具 + `--ioc-processes` | `processes_seen:379, process_images_hashed:146, process_matches:27`（本机 27 条 >64MiB 未验证映像），退出 0 |
+| README 门禁 | `node scripts/readme_sync_check.js` | **PASS**（事实快照由 `--fix` 重生成；仅历史 SF 编号警告，非阻塞） |
 
-规则总数 537 与检测器总数 168 含并发会话本窗口内新增的 EDR-542/543/544（NTLM 凭据验证等）；本批五项能力未新增规则、未新增配置键、未改动 `rules/rules.json`。
+规则总数（含并发会话新增的 EDR-542/543/544）以 README 事实快照块为准；本批两轮能力均未新增规则、未新增配置键、未改动 `rules/rules.json`。
 
 ## 验证边界
 

@@ -1232,13 +1232,13 @@ int RunIocSweepCli(const IocSweepCliOptions& cli) {
     }
 
     const IocProcessCheckStats& processStats = processResult.stats;
-    /* Empty tail keeps the non-process summary byte-identical to the
-     * previous format; the format string supplies the closing brace. */
+    /* The format string supplies the closing brace; the tail only adds the
+     * three process fields (empty keeps the disabled summary unchanged). */
     char processTail[128] = "";
     if (cli.check_processes) {
         std::snprintf(processTail, sizeof(processTail),
             ",\"processes_seen\":%llu,\"process_images_hashed\":%llu,"
-            "\"process_matches\":%llu}",
+            "\"process_matches\":%llu",
             static_cast<unsigned long long>(processStats.processes_seen),
             static_cast<unsigned long long>(processStats.images_hashed),
             static_cast<unsigned long long>(processResult.matches.size()));

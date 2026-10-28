@@ -552,10 +552,14 @@ async function runRetroHunt(options = {}) {
   try {
     const stat = await fsPromises.stat(eventsPath);
     if (!stat.isFile()) {
-      return { ...buildResult(), finished_at: new Date().toISOString(), stopped_reason: 'missing_file' };
+      const error = new Error('events ledger is not a regular file');
+      error.code = 'ERR_HUNT_NOT_FILE';
+      throw error;
     }
-  } catch (_) {
-    return { ...buildResult(), finished_at: new Date().toISOString(), stopped_reason: 'missing_file' };
+  } catch (error) {
+    if (error.code === 'ENOENT')
+      return { ...buildResult(), finished_at: new Date().toISOString(), stopped_reason: 'missing_file' };
+    throw error;
   }
 
   const result = buildResult();

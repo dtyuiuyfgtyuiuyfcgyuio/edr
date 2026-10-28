@@ -56,6 +56,15 @@ edr::Event ProcessStart(uint32_t pid, uint32_t ppid,
     return event;
 }
 
+void SetParentIdentity(edr::Event& event, const std::string& identity,
+                       const std::string& source = "",
+                       const std::string& endpoint = "") {
+    event.parentProcessIdentity = identity;
+    event.source = source;
+    if (!endpoint.empty())
+        event.fields[edr::field::kEndpointId] = endpoint;
+}
+
 void TestThresholdAndVerdict() {
     edr::PowerShellDownloadExecuteDetector detector(true, 600, 4096, 3);
     const uint64_t base = 1000000000ULL;
@@ -160,10 +169,81 @@ void TestRulePipeline() {
     PD_CHECK(Has(hits, "EDR-300"));
 }
 
+void TestStrongParentInstancesAndScopes() {
+    edr::PowerShellDownloadExecuteDetector detector(true, 600, 64, 3);
+    const uint64_t base = 4000000000ULL;
+    const std::string parent = "C:\\Temp\\builder.exe";
+    auto feed = [&](const char* identity, const char* endpoint,
+                    const char* command, unsigned index) {
+        auto event = ProcessStart(7000 + index, 500,
+            "C:\\Windows\\System32\\powershell.exe", parent, command,
+            base + index * 10000000ULL);
+        SetParentIdentity(event, identity, "", endpoint);
+        detector.Enrich(event);
+        return event;
+    };
+
+    auto first = feed("500@100", "host-a", "powershell -w hidden iwr a", 1);
+    auto reused = feed("500@200", "host-a", "powershell -w hidden iwr b", 2);
+    PD_CHECK(first.fields.find(edr::field::kPowerShellDownloadExecuteScore) ==
+             first.fields.end());
+    PD_CHECK(reused.fields.find(edr::field::kPowerShellDownloadExecuteScore) ==
+             reused.fields.end());
+
+    auto sameInstance = feed("500@100", "host-a",
+        "powershell -w hidden iwr c", 3);
+    PD_CHECK(sameInstance.fields.find(
+                 edr::field::kPowerShellDownloadExecuteScore) ==
+             sameInstance.fields.end());
+    auto third = feed("500@100", "host-a",
+        "powershell -w hidden iwr d", 4);
+    PD_CHECK(third.fields.at(edr::field::kPowerShellDownloadExecuteCount) == "3");
+    PD_CHECK(third.fields.at(edr::field::kPowerShellDownloadExecuteVerdict) ==
+             "MALICIOUS");
+
+    edr::PowerShellDownloadExecuteDetector scoped(true, 600, 64, 2);
+    auto endpointA = ProcessStart(8001, 500, "powershell.exe", parent,
+        "powershell -w hidden iwr endpoint-a", base);
+    auto endpointB = ProcessStart(8002, 500, "powershell.exe", parent,
+        "powershell -w hidden iwr endpoint-b", base + 10000000ULL);
+    SetParentIdentity(endpointA, "{parent-guid}", "sysmon", "host-a");
+    SetParentIdentity(endpointB, "{parent-guid}", "sysmon", "host-b");
+    scoped.Enrich(endpointA);
+    scoped.Enrich(endpointB);
+    PD_CHECK(endpointB.fields.find(
+                 edr::field::kPowerShellDownloadExecuteScore) ==
+             endpointB.fields.end());
+
+    auto weak = ProcessStart(8101, 500, "powershell.exe", parent,
+        "powershell -w hidden iwr weak", base);
+    auto strong = ProcessStart(8102, 500, "powershell.exe", parent,
+        "powershell -w hidden iwr strong", base + 10000000ULL);
+    SetParentIdentity(strong, "500@900");
+    edr::PowerShellDownloadExecuteDetector separated(true, 600, 64, 2);
+    separated.Enrich(weak);
+    separated.Enrich(strong);
+    PD_CHECK(strong.fields.find(
+                 edr::field::kPowerShellDownloadExecuteScore) ==
+             strong.fields.end());
+}
+
+void TestWrongEventTypeDoesNotMutateState() {
+    edr::PowerShellDownloadExecuteDetector detector(true, 600, 64, 1);
+    auto event = ProcessStart(9001, 500, "powershell.exe", "parent.exe",
+        "powershell -w hidden iwr https://example.test/a.ps1", 5000000000ULL);
+    event.type = EDR_EVT_NET_CONNECT;
+    detector.Enrich(event);
+    PD_CHECK(detector.StateCount() == 0);
+    PD_CHECK(event.fields.find(edr::field::kPowerShellDownloadExecuteScore) ==
+             event.fields.end());
+}
+
 } // namespace
 
 void RunPowerShellDownloadExecuteDetectorTests() {
     TestThresholdAndVerdict();
     TestWindowExpiryResets();
     TestRulePipeline();
+    TestStrongParentInstancesAndScopes();
+    TestWrongEventTypeDoesNotMutateState();
 }

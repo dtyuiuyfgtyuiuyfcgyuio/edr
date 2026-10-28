@@ -522,7 +522,9 @@ void ZeroPollIsClampedAndOverflowIsReported() {
     script.Set(WithDriveA(Present("22222222")));
     Require(WaitUntil([&] { return fixture.collector->GetHealthSnapshot().eventsPushed != 0; }),
             "event submission continues with clamped poll");
-    Require(fixture.collector->GetHealthSnapshot().busDropped != 0,
+    // Submission and loss counters are published separately by the worker.
+    // Observe the eventual loss rather than racing its first submission.
+    Require(WaitUntil([&] { return fixture.collector->GetHealthSnapshot().busDropped != 0; }),
             "event bus overflow is visible in collector health");
 }
 

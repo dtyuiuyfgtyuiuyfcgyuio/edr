@@ -46,6 +46,20 @@ const LIMITS = Object.freeze({
 
 class ValidationError extends Error {}
 
+class LedgerAppendUncertainError extends Error {
+    constructor(cause) {
+        super('ledger append outcome requires verification', { cause });
+        this.code = cause?.code || 'ERR_LEDGER_APPEND_UNCERTAIN';
+    }
+}
+
+class IngestStorageUnavailableError extends Error {
+    constructor() {
+        super('ingest storage requires verification before retry');
+        this.code = 'ingest_storage_unavailable';
+    }
+}
+
 const TRIAGE_STATUSES = new Set(['new', 'investigating', 'resolved', 'false_positive']);
 const TRIAGE_PRIORITIES = new Set(['low', 'normal', 'high', 'urgent']);
 const SEVERITY_RANK = Object.freeze({ info: 0, low: 1, medium: 2, high: 3, critical: 4 });
@@ -394,18 +408,38 @@ function normalizeRawEvent(input, sourceId) {
     return { eventId, sourceId, type, timestamp, processKey, parentProcessKey, raw: boundedRaw(input.raw ?? input) };
 }
 
-function appendJsonLineImpl(file, value) {
+function appendJsonLineImpl(file, value, verifyTail = false) {
     if (path.basename(file) === 'audit.jsonl') {
         require('./audit_chain').appendChainedRecord(file, value);
         return;
     }
-    const descriptor = fs.openSync(file, 'a', 0o600);
+    // Failure before open returns cannot have appended this record. Once a
+    // descriptor exists, a failed write/fsync/close has an uncertain outcome.
+    const descriptor = fs.openSync(file, verifyTail ? 'a+' : 'a', 0o600);
+    let failure;
     try {
+        if (verifyTail) {
+            const stat = fs.fstatSync(descriptor);
+            if (stat.size > 0) {
+                const lastByte = Buffer.alloc(1);
+                if (fs.readSync(descriptor, lastByte, 0, 1, stat.size - 1) !== 1 || lastByte[0] !== 0x0a) {
+                    const error = new Error('ledger has an unfinished final record');
+                    error.code = 'ERR_LEDGER_INCOMPLETE';
+                    throw error;
+                }
+            }
+        }
         fs.writeFileSync(descriptor, `${JSON.stringify(value)}\n`, 'utf8');
         fs.fsyncSync(descriptor);
-    } finally {
-        fs.closeSync(descriptor);
+    } catch (error) {
+        failure = error;
     }
+    try {
+        fs.closeSync(descriptor);
+    } catch (error) {
+        if (!failure) failure = error;
+    }
+    if (failure) throw verifyTail ? new LedgerAppendUncertainError(failure) : failure;
 }
 
 function rejectDuplicateJsonKeys(text) {
@@ -461,17 +495,6 @@ function rejectDuplicateJsonKeys(text) {
     if (offset !== text.length) fail();
 }
 
-function readJsonLinesImpl(file, maxLines) {
-    try {
-        if (!fs.existsSync(file)) return [];
-        return fs.readFileSync(file, 'utf8').split(/\r?\n/).filter(Boolean).slice(-maxLines).flatMap(line => {
-            try { return [JSON.parse(line)]; } catch (_) { return []; }
-        });
-    } catch (_) {
-        return [];
-    }
-}
-
 /* Direct-importers entry point: unguarded, resolves to the raw
  * implementation. createRuntime installs dataDir-contained wrappers for all
  * of its own call sites. */
@@ -488,6 +511,7 @@ function readJsonLinesTailImpl(file, options = {}) {
     const maxRecords = options.maxRecords ?? LIMITS.auditEvents;
     const maxPhysicalLines = options.maxPhysicalLines ?? Math.max(maxRecords * 5, 100000);
     const metadata = {
+        missing: false,
         scanned_bytes: 0,
         window_truncated: false,
         malformed_count: 0,
@@ -495,12 +519,13 @@ function readJsonLinesTailImpl(file, options = {}) {
         invalid_utf8_count: 0,
         truncated_tail: false,
     };
-    if (!fs.existsSync(file)) return { records: [], ...metadata };
-
     let descriptor;
     try {
         descriptor = fs.openSync(file, 'r');
-        const size = fs.fstatSync(descriptor).size;
+        const before = fs.fstatSync(descriptor, { bigint: true });
+        if (!before.isFile() || before.size > BigInt(Number.MAX_SAFE_INTEGER))
+            throw auditReadError('EDR_AUDIT_UNAVAILABLE', 'ledger is not a safely addressable regular file');
+        const size = Number(before.size);
         const bytesToRead = Math.min(size, maxBytes);
         const start = size - bytesToRead;
         const buffer = Buffer.allocUnsafe(bytesToRead);
@@ -509,22 +534,44 @@ function readJsonLinesTailImpl(file, options = {}) {
             const count = fs.readSync(descriptor, buffer, total,
                 Math.min(bytesToRead - total, LIMITS.auditReadChunkBytes),
                 start + total);
-            if (count === 0) break;
+            if (count === 0)
+                throw auditReadError('EDR_AUDIT_SHORT_READ', 'ledger snapshot ended before its captured range');
             total += count;
         }
+        let atLineBoundary = start === 0;
+        if (start > 0) {
+            const preceding = Buffer.alloc(1);
+            if (fs.readSync(descriptor, preceding, 0, 1, start - 1) !== 1)
+                throw auditReadError('EDR_AUDIT_SHORT_READ', 'ledger snapshot boundary could not be read');
+            atLineBoundary = preceding[0] === 0x0a;
+        }
+        const after = fs.fstatSync(descriptor, { bigint: true });
+        let named;
+        try { named = fs.statSync(file, { bigint: true }); }
+        catch (cause) {
+            const error = auditReadError('EDR_AUDIT_SNAPSHOT_CHANGED', 'ledger snapshot path changed');
+            error.cause = cause;
+            throw error;
+        }
+        if (!sameAuditSnapshot(before, after) || !sameAuditSnapshot(before, named))
+            throw auditReadError('EDR_AUDIT_SNAPSHOT_CHANGED', 'ledger snapshot changed during recovery');
         metadata.scanned_bytes = total;
         metadata.window_truncated = start > 0 || total < bytesToRead;
         const data = total === buffer.length ? buffer : buffer.subarray(0, total);
         if (!data.length) return { records: [], ...metadata };
 
         let contentStart = 0;
-        if (start > 0) {
+        if (!atLineBoundary) {
             const newline = data.indexOf(0x0a);
             if (newline < 0) return { records: [], ...metadata };
             contentStart = newline + 1;
         }
         const hasFinalNewline = data[data.length - 1] === 0x0a;
         let lineEnd = hasFinalNewline ? data.length - 1 : data.length;
+        if (options.completeLinesOnly && !hasFinalNewline) {
+            metadata.truncated_tail = true;
+            lineEnd = data.lastIndexOf(0x0a);
+        }
         let physicalLines = 0;
         const records = [];
         const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -566,7 +613,9 @@ function readJsonLinesTailImpl(file, options = {}) {
             metadata.window_truncated = true;
         return { records, ...metadata };
     } catch (error) {
-        error.message = `response audit read failed: ${error.message}`;
+        if (error.code === 'ENOENT' && descriptor === undefined)
+            return { records: [], ...metadata, missing: true };
+        error.message = `ledger read failed: ${error.message}`;
         throw error;
     } finally {
         if (descriptor !== undefined) fs.closeSync(descriptor);
@@ -594,6 +643,7 @@ async function readJsonLinesTailAsyncImpl(file, options = {}) {
     const maxRecords = options.maxRecords ?? LIMITS.auditEvents;
     const maxPhysicalLines = options.maxPhysicalLines ?? Math.max(maxRecords * 5, 100000);
     const metadata = {
+        missing: false,
         scanned_bytes: 0,
         window_truncated: false,
         malformed_count: 0,
@@ -694,7 +744,7 @@ async function readJsonLinesTailAsyncImpl(file, options = {}) {
         return { records, ...metadata };
     } catch (error) {
         if (error.code === 'ENOENT' && descriptor === undefined)
-            return { records: [], ...metadata };
+            return { records: [], ...metadata, missing: true };
         error.message = `response audit read failed: ${error.message}`;
         throw error;
     } finally {
@@ -845,6 +895,28 @@ function createRuntime(options = {}) {
         playbooks: path.join(dataDir, 'playbooks.jsonl'),
         retro_hunts: path.join(dataDir, 'retro_hunts.jsonl'),
     };
+    const ingestStorage = {
+        alerts: { state: 'ready', error_code: null },
+        events: { state: 'ready', error_code: null },
+    };
+    function assertIngestStorageReady(ledger) {
+        if (ingestStorage[ledger].state !== 'ready') throw new IngestStorageUnavailableError();
+    }
+    function appendIngestRecord(ledger, value) {
+        assertIngestStorageReady(ledger);
+        try {
+            appendJsonLineImpl(withinDataDir(files[ledger]), value, true);
+        } catch (error) {
+            if (error instanceof LedgerAppendUncertainError) {
+                ingestStorage[ledger].state = 'recovery_required';
+                ingestStorage[ledger].error_code = typeof error.code === 'string' &&
+                    /^[A-Z][A-Z0-9_]{0,63}$/.test(error.code) ? error.code : 'EIO';
+                logger.error('[edr-console] ingest append requires ledger verification', error);
+                throw new IngestStorageUnavailableError();
+            }
+            throw error;
+        }
+    }
     /* Sink-side containment for the JSONL persistence layer: every ledger
      * path this runtime touches must resolve inside dataDir, so even a
      * future caller that forwards request-controlled strings cannot point
@@ -858,7 +930,36 @@ function createRuntime(options = {}) {
         }
     };
     const appendJsonLine = (file, value) => appendJsonLineImpl(withinDataDir(file), value);
-    const readJsonLines = (file, maxLines) => readJsonLinesImpl(withinDataDir(file), maxLines);
+    const recovery = {};
+    const readJsonLines = (file, maxLines) => {
+        const result = readJsonLinesTailImpl(withinDataDir(file), {
+            maxBytes: LIMITS.auditScanBytes,
+            maxLineBytes: 2 * LIMITS.bodyBytes,
+            maxRecords: maxLines,
+            completeLinesOnly: true,
+        });
+        const truncated = result.window_truncated || result.truncated_tail;
+        const incomplete = truncated || result.malformed_count > 0 ||
+            result.invalid_utf8_count > 0 || result.oversized_count > 0;
+        recovery[path.basename(file, '.jsonl')] = {
+            state: result.missing ? 'missing' : incomplete ? 'partial' : 'complete',
+            truncated,
+            malformed: result.malformed_count,
+            oversized: result.oversized_count,
+            invalid_utf8: result.invalid_utf8_count,
+            invalid_records: 0,
+            truncated_tail: result.truncated_tail,
+            scanned_bytes: result.scanned_bytes,
+            max_bytes: LIMITS.auditScanBytes,
+            max_records: maxLines,
+            max_line_bytes: 2 * LIMITS.bodyBytes,
+        };
+        return result.records.reverse();
+    };
+    function rejectRecoveredRecord(ledger) {
+        recovery[ledger].invalid_records += 1;
+        recovery[ledger].state = 'partial';
+    }
     const readJsonLinesTail = (file, options) => readJsonLinesTailImpl(withinDataDir(file), options);
     const readJsonLinesTailAsync = (file, options) => readJsonLinesTailAsyncImpl(withinDataDir(file), options);
     /* Detection rule catalog used by the coverage report: explicit option,
@@ -868,7 +969,11 @@ function createRuntime(options = {}) {
         [path.join(dataDir, 'rules.json'),
          path.join(dataDir, '..', 'rules', 'rules.json')]
             .find(candidate => fs.existsSync(candidate)) || null;
-    let alerts = readJsonLines(files.alerts, LIMITS.alerts).map(normalizePersistedAlert).filter(Boolean);
+    let alerts = readJsonLines(files.alerts, LIMITS.alerts).map(stored => {
+        const alert = normalizePersistedAlert(stored);
+        if (!alert) rejectRecoveredRecord('alerts');
+        return alert;
+    }).filter(Boolean);
     let events = [];
     const eventIds = new Map();
     const processes = new Map();
@@ -879,10 +984,10 @@ function createRuntime(options = {}) {
 
     for (const stored of readJsonLines(files.triage, LIMITS.triageEvents)) {
         try {
-            if (!isObject(stored)) continue;
+            if (!isObject(stored)) throw new ValidationError('stored triage record must be an object');
             const caseId = boundedString(stored.caseId, 'caseId', 64, true);
             const status = boundedString(stored.status, 'status', 32, true);
-            if (!TRIAGE_STATUSES.has(status)) continue;
+            if (!TRIAGE_STATUSES.has(status)) throw new ValidationError('stored triage status is not supported');
             const activity = {
                 caseId,
                 status,
@@ -895,7 +1000,7 @@ function createRuntime(options = {}) {
             };
             triageHistory.push(activity);
             alertTriage.set(caseId, activity);
-        } catch (_) {}
+        } catch (_) { rejectRecoveredRecord('triage'); }
     }
 
     function triageState(alert) {
@@ -1063,18 +1168,19 @@ function createRuntime(options = {}) {
                 logger.warn(`[edr-console] events ledger rotation deferred (${rotation.reason}); appends continue to the active file`);
             }
         }
-        appendJsonLine(files.events, event);
+        appendIngestRecord('events', event);
     }
 
     function addEvent(event, persist) {
+        if (persist) assertIngestStorageReady('events');
         const dedupKey = `${event.sourceId}\u0000${event.eventId}`;
         if (eventIds.has(dedupKey)) return false;
+        if (persist) appendEventLedgerLine(event);
         eventIds.set(dedupKey, true);
         if (eventIds.size > LIMITS.dedupIds) eventIds.delete(eventIds.keys().next().value);
         events.push(event);
         if (events.length > LIMITS.events) events = events.slice(-Math.floor(LIMITS.events / 2));
         addProcessEvent(event);
-        if (persist) appendEventLedgerLine(event);
         return true;
     }
 
@@ -1083,7 +1189,7 @@ function createRuntime(options = {}) {
             const sourceId = boundedString(stored.sourceId, 'sourceId', 256, true);
             const event = stored.raw ? normalizeRawEvent(stored.raw, sourceId) : normalizeRawEvent(stored, sourceId);
             addEvent(event, false);
-        } catch (_) {}
+        } catch (_) { rejectRecoveredRecord('events'); }
     }
 
     function broadcast(type, data) {
@@ -1094,15 +1200,16 @@ function createRuntime(options = {}) {
     }
 
     function addAlert(alert) {
+        assertIngestStorageReady('alerts');
         const fingerprint = crypto.createHash('sha256').update(JSON.stringify([
             alert.sourceId, alert.id || '', alert.rule, alert.timestamp, alert.event,
         ])).digest('hex');
         if (recentAlerts.has(fingerprint)) return false;
+        appendIngestRecord('alerts', alert);
         recentAlerts.set(fingerprint, true);
         if (recentAlerts.size > LIMITS.dedupIds) recentAlerts.delete(recentAlerts.keys().next().value);
         alerts.push(alert);
         if (alerts.length > LIMITS.alerts) alerts = alerts.slice(-Math.floor(LIMITS.alerts / 2));
-        appendJsonLine(files.alerts, alert);
         broadcast('alert', decorateAlert(alert));
         return true;
     }
@@ -1256,6 +1363,11 @@ function createRuntime(options = {}) {
             endpoints: endpointInventory().length,
             events: events.length,
             processes: processes.size,
+            recovery,
+            ingest_storage: {
+                alerts: { ...ingestStorage.alerts },
+                events: { ...ingestStorage.events },
+            },
             bySeverity: {},
             byRule: {},
             byStatus: {},
@@ -2465,8 +2577,11 @@ function createRuntime(options = {}) {
                 }
                 let result;
                 try {
-                    result = await responseClient[clientMethod](
-                        { maxResults, includeSignature });
+                    const clientArgs = {};
+                    if (maxResults !== undefined) clientArgs.maxResults = maxResults;
+                    if (includeSignature === true)
+                        clientArgs.includeSignature = true;
+                    result = await responseClient[clientMethod](clientArgs);
                 } catch (_) {
                     logger.warn('[edr-console] native triage unavailable');
                     const consoleAuditWritten = writeTriageAuditSummary(action, null, req);
@@ -3826,6 +3941,9 @@ function createRuntime(options = {}) {
 
     app.use((error, _req, res, _next) => {
         if (error instanceof ValidationError) return res.status(400).json({ error: error.message });
+        if (error instanceof IngestStorageUnavailableError) {
+            return res.status(503).json({ error: error.message, code: error.code });
+        }
         if (error instanceof LedgerQueryBusyError) {
             return res.status(503).set('Retry-After', '1').json({
                 error: 'ledger query capacity is busy', code: 'ledger_query_busy',

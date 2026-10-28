@@ -44,7 +44,8 @@ Event Network(unsigned port, uint64_t second) {
 
 Event PowerShell(unsigned child, const wchar_t* parentGuid, uint64_t second) {
     return Native(1, L"<Data Name='ProcessId'>" + std::to_wstring(child) + L"</Data>"
-        L"<Data Name='ProcessGuid'>{22345678-1234-1234-1234-123456789abc}</Data>"
+        L"<Data Name='ProcessGuid'>{22345678-1234-1234-1234-12345678" +
+        std::to_wstring(child) + L"}</Data>"
         L"<Data Name='Image'>C:\\Windows\\System32\\powershell.exe</Data>"
         L"<Data Name='ParentProcessId'>500</Data>"
         L"<Data Name='ParentImage'>C:\\Tools\\parent.exe</Data>"
@@ -116,6 +117,19 @@ void TestParentInstances(const char* rules) {
     for (unsigned i = 0; i < 3; ++i) positive.Push(PowerShell(5100 + i, first, i));
     positive.Finish();
     CHECK(positive.hits == std::vector<std::string>({"EDR-300"}));
+
+    // An exact PID + creation time describes the same physical parent across
+    // providers; opaque GUID-like identities remain provider scoped.
+    Pipeline exact(rules);
+    for (unsigned i = 0; i < 3; ++i) {
+        auto event = PowerShell(5200 + i, first, i);
+        event.parentProcessIdentity = "500@134000000000000000";
+        event.source = i == 1 ? "etw" : "sysmon";
+        event.fields[field::kSource] = event.source;
+        exact.Push(std::move(event));
+    }
+    exact.Finish();
+    CHECK(exact.hits == std::vector<std::string>({"EDR-300"}));
 }
 } // namespace
 

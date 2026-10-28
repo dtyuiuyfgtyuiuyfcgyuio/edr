@@ -10,9 +10,10 @@
  *   port_scan_sample_ports  = first 8 port numbers, comma-separated
  *   port_scan_window_seconds
  *
- * Loopback destinations and port 0 are excluded. Each key is flagged once
- * per window; when all of its destinations expire the key is dropped so
- * the flag resets.
+ * Loopback destinations and port 0 are excluded. Each destination is flagged
+ * once per active episode; it rearms when fewer than the threshold's ports
+ * remain in the rolling window. Global event-time watermarking accepts
+ * in-window out-of-order samples without backdating observations.
  */
 #include "port_scan_detector.h"
 
@@ -28,6 +29,7 @@ namespace {
 
 constexpr uint64_t kFiletimeTicksPerSecond = 10000000ULL;
 constexpr size_t kMaxPortsPerDest = 256;
+constexpr size_t kMaxDestsPerKey = 256;
 constexpr size_t kSamplePortLimit = 8;
 
 std::string FieldValue(const Event& event, const char* name) {
@@ -75,13 +77,13 @@ bool IsLoopback(const std::string& ip) {
     return false;
 }
 
-std::string JoinPorts(const std::set<uint16_t>& ports, size_t limit) {
+std::string JoinPorts(const std::map<uint16_t, uint64_t>& ports, size_t limit) {
     std::string result;
     size_t n = 0;
-    for (uint16_t port : ports) {
+    for (const auto& entry : ports) {
         if (n >= limit) break;
         if (!result.empty()) result += ',';
-        result += std::to_string(port);
+        result += std::to_string(entry.first);
         ++n;
     }
     return result;
@@ -117,8 +119,18 @@ void PortScanDetector::PurgeExpired(uint64_t now100ns) {
     for (auto it = m_keys.begin(); it != m_keys.end();) {
         KeyState& state = it->second;
         for (auto dest = state.dests.begin(); dest != state.dests.end();) {
-            if (now100ns >= dest->second.lastSeen100ns &&
-                now100ns - dest->second.lastSeen100ns > m_window100ns)
+            DestState& destination = dest->second;
+            for (auto port = destination.portTimes100ns.begin();
+                 port != destination.portTimes100ns.end();) {
+                if (now100ns >= port->second &&
+                    now100ns - port->second > m_window100ns)
+                    port = destination.portTimes100ns.erase(port);
+                else
+                    ++port;
+            }
+            if (destination.portTimes100ns.size() < m_minDistinctPorts)
+                destination.flagged = false;
+            if (destination.portTimes100ns.empty())
                 dest = state.dests.erase(dest);
             else
                 ++dest;
@@ -132,22 +144,19 @@ void PortScanDetector::PurgeExpired(uint64_t now100ns) {
 
 void PortScanDetector::WriteState(Event& event, const std::string& targetIp,
                                   const DestState& dest) {
-    const uint32_t count = static_cast<uint32_t>(dest.ports.size());
+    const uint32_t count = static_cast<uint32_t>(dest.portTimes100ns.size());
     event.fields[field::kPortScanScore] =
         std::to_string(std::min(100u, count * 4u));
     event.fields[field::kPortScanPortCount] = std::to_string(count);
     event.fields[field::kPortScanTarget] = targetIp;
     event.fields[field::kPortScanSamplePorts] =
-        JoinPorts(dest.ports, kSamplePortLimit);
+        JoinPorts(dest.portTimes100ns, kSamplePortLimit);
     event.fields[field::kPortScanWindowSeconds] =
         std::to_string(m_windowSeconds);
 }
 
 void PortScanDetector::Enrich(Event& event) {
-    if (!m_enabled || event.pid == 0) return;
-
-    const uint64_t now = EventTime(event);
-    PurgeExpired(now);
+    if (!m_enabled || !Inspects(event.type) || event.pid == 0) return;
 
     const std::string ip = FieldValue(event, field::kDstIp);
     uint16_t port = 0;
@@ -155,18 +164,51 @@ void PortScanDetector::Enrich(Event& event) {
         !ParsePort(FieldValue(event, field::kDstPort), port))
         return;
 
+    const uint64_t eventTime = EventTime(event);
+    if (m_watermark100ns != 0 && eventTime < m_watermark100ns &&
+        m_watermark100ns - eventTime > m_window100ns) return;
+    m_watermark100ns = std::max(m_watermark100ns, eventTime);
+    PurgeExpired(m_watermark100ns);
+
     const std::string image = BaseName(FieldValue(event, field::kImage));
     const std::string key = std::to_string(event.pid) + "@" + image;
 
     KeyState& state = m_keys[key];
-    DestState& dest = state.dests[ip];
-    if (dest.ports.size() < kMaxPortsPerDest)
-        dest.ports.insert(port);
-    dest.lastSeen100ns = now;
-    state.lastSeen100ns = now;
+    auto destination = state.dests.find(ip);
+    if (destination == state.dests.end()) {
+        if (state.dests.size() >= kMaxDestsPerKey) {
+            auto oldest = std::min_element(state.dests.begin(), state.dests.end(),
+                [](const auto& left, const auto& right) {
+                    return left.second.lastSeen100ns < right.second.lastSeen100ns;
+                });
+            if (oldest != state.dests.end()) state.dests.erase(oldest);
+        }
+        destination = state.dests.emplace(ip, DestState{}).first;
+    }
+    DestState& dest = destination->second;
+    auto observation = dest.portTimes100ns.find(port);
+    if (observation == dest.portTimes100ns.end()) {
+        if (dest.portTimes100ns.size() >= kMaxPortsPerDest) {
+            auto oldest = std::min_element(dest.portTimes100ns.begin(),
+                dest.portTimes100ns.end(), [](const auto& left,
+                                               const auto& right) {
+                    return left.second < right.second;
+                });
+            if (oldest != dest.portTimes100ns.end() && eventTime > oldest->second)
+                dest.portTimes100ns.erase(oldest);
+            else
+                return;
+        }
+        dest.portTimes100ns.emplace(port, eventTime);
+    } else {
+        observation->second = std::max(observation->second, eventTime);
+    }
+    dest.lastSeen100ns = std::max(dest.lastSeen100ns, eventTime);
+    state.lastSeen100ns = std::max(state.lastSeen100ns, eventTime);
 
-    if (!state.flagged && dest.ports.size() >= m_minDistinctPorts) {
-        state.flagged = true;
+    const auto count = static_cast<uint32_t>(dest.portTimes100ns.size());
+    if (!dest.flagged && count >= m_minDistinctPorts) {
+        dest.flagged = true;
         WriteState(event, ip, dest);
     }
 

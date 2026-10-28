@@ -279,9 +279,10 @@ static void TestCollectorRuntimeHealth() {
     collector.custom = true;
     const auto sourceSpecific = SampleCollectorHealth("etw", &collector);
     CHECK(sourceSpecific.state == "session_query_failed");
-    CHECK(sourceSpecific.counters.size() == 1);
+    CHECK(sourceSpecific.counters.size() == 9);
     CHECK(sourceSpecific.counters.at("session_query_status") == ERROR_ACCESS_DENIED);
-    CHECK(sourceSpecific.counters.count("queue_dropped") == 0);
+    CHECK(sourceSpecific.counters.at("queue_dropped") == 7);
+    CHECK(sourceSpecific.counters.at("parse_errors") == 2);
     collector.throws = true;
     const auto unavailable = SampleCollectorHealth("fake", &collector);
     CHECK(unavailable.state == "unavailable");

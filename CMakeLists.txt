@@ -1045,6 +1045,22 @@ if(BUILD_TESTING)
     # admits only elevated clients, so unprivileged runs skip after probing).
     find_program(NODE_EXECUTABLE NAMES node node.exe QUIET)
     if(NODE_EXECUTABLE)
+        add_executable(edr_reporter_ingest_probe
+            tests/reporter_ingest_probe.cpp user/reporter.cpp user/reporter_spool.cpp
+            user/config.cpp user/event_bus.cpp)
+        target_include_directories(edr_reporter_ingest_probe PRIVATE user common)
+        target_compile_definitions(edr_reporter_ingest_probe PRIVATE UNICODE _UNICODE NOMINMAX)
+        if(MSVC)
+            target_compile_options(edr_reporter_ingest_probe PRIVATE /W4 /utf-8 /EHsc)
+            target_link_options(edr_reporter_ingest_probe PRIVATE /NODEFAULTLIB:OLDNAMES.lib)
+        endif()
+        target_link_libraries(edr_reporter_ingest_probe PRIVATE bcrypt advapi32 winhttp)
+        add_test(NAME edr_ingest_delivery_integration_tests
+            COMMAND "${NODE_EXECUTABLE}" --test
+                    "${CMAKE_CURRENT_SOURCE_DIR}/console/ingest_reporter.integration.test.js")
+        set_tests_properties(edr_ingest_delivery_integration_tests PROPERTIES
+            ENVIRONMENT "EDR_REPORTER_PROBE=$<TARGET_FILE:edr_reporter_ingest_probe>"
+            TIMEOUT 40)
         add_test(NAME edr_response_channel_integration_tests
             COMMAND "${NODE_EXECUTABLE}" --test
                     "${CMAKE_CURRENT_SOURCE_DIR}/console/response_channel.integration.test.js")
@@ -1441,6 +1457,41 @@ if(BUILD_TESTING)
     endif()
     target_link_libraries(edr_sysmon_parser_contract_tests PRIVATE bcrypt advapi32 wevtapi)
     add_test(NAME edr_sysmon_parser_contract_tests COMMAND edr_sysmon_parser_contract_tests)
+
+    # This test includes the production collector and intercepts only its
+    # operating-system source boundary; do not compile collector_sysmon twice.
+    add_executable(edr_sysmon_collector_pull_tests
+        tests/sysmon_collector_pull_tests.cpp user/sysmon_parser.cpp
+        user/config.cpp user/event_bus.cpp user/file_reputation.cpp
+        user/event_log_bookmark.cpp)
+    target_include_directories(edr_sysmon_collector_pull_tests PRIVATE user common)
+    target_compile_definitions(edr_sysmon_collector_pull_tests PRIVATE
+        UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+    if(MSVC)
+        target_compile_options(edr_sysmon_collector_pull_tests PRIVATE /W4 /utf-8 /EHsc)
+        target_link_options(edr_sysmon_collector_pull_tests PRIVATE /NODEFAULTLIB:OLDNAMES.lib)
+    endif()
+    target_link_libraries(edr_sysmon_collector_pull_tests PRIVATE
+        bcrypt advapi32 wevtapi wintrust crypt32)
+    add_test(NAME edr_sysmon_collector_pull_tests COMMAND edr_sysmon_collector_pull_tests)
+    set_tests_properties(edr_sysmon_collector_pull_tests PROPERTIES TIMEOUT 20)
+
+    # Manual guest acceptance tool: links the production pull collector and
+    # uses a separate push subscription for comparison. Never run it in CTest.
+    add_executable(edr_sysmon_live_probe EXCLUDE_FROM_ALL
+        scripts/sysmon_live_probe.cpp user/collector_sysmon.cpp
+        user/event_bus.cpp user/event_log_bookmark.cpp user/sysmon_parser.cpp
+        user/rule_engine.cpp user/rule_lint.cpp user/config.cpp
+        user/alerter.cpp user/file_reputation.cpp)
+    target_include_directories(edr_sysmon_live_probe PRIVATE user common)
+    target_compile_definitions(edr_sysmon_live_probe PRIVATE
+        UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+    if(MSVC)
+        target_compile_options(edr_sysmon_live_probe PRIVATE /W4 /utf-8 /EHsc)
+        target_link_options(edr_sysmon_live_probe PRIVATE /NODEFAULTLIB:OLDNAMES.lib)
+    endif()
+    target_link_libraries(edr_sysmon_live_probe PRIVATE
+        advapi32 bcrypt crypt32 wintrust wevtapi)
 
     add_executable(edr_sysmon_raw_access_tests
         tests/sysmon_raw_access_tests.cpp user/sysmon_parser.cpp

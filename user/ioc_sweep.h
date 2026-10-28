@@ -151,12 +151,24 @@ struct IocSweepRunOptions {
  * read chunk (null/empty = never cancel); returning true stops cleanly with
  * stopped_by_cancel. on_match, when set, is invoked for every match even
  * after result.matches reached max_matches. Callback exceptions propagate. */
+/* Legacy sha-only entry point (pattern scanning disabled). */
+IocSweepResult RunIocSweep(const IocSweepOptions& options,
+                           const std::vector<IocSweepIndicator>& indicators,
+                           const IocSweepRunOptions& run_options,
+                           const std::function<bool()>& should_cancel,
+                           const std::function<void(const IocSweepMatch&)>& on_match);
+
+/* Full entry point: when pattern_indicators is non-empty the same single
+ * read pass that feeds the running SHA-256 also scans the content for every
+ * pattern (no extra I/O); a file matches when its sha256 hits an indicator
+ * OR any pattern occurs in its content. Callers that want pure sha
+ * semantics pass an explicitly empty vector. */
 IocSweepResult RunIocSweep(const IocSweepOptions& options,
                            const std::vector<IocSweepIndicator>& indicators,
                            const IocSweepRunOptions& run_options,
                            const std::function<bool()>& should_cancel,
                            const std::function<void(const IocSweepMatch&)>& on_match,
-                           const std::vector<IocSweepPatternIndicator>& pattern_indicators = {});
+                           const std::vector<IocSweepPatternIndicator>& pattern_indicators);
 
 /* Minimal feed reader: parses the threat-intel feed JSON shape (bounded to
  * 4 MiB, same as the native detector) and returns only the sha256

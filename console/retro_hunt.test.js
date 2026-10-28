@@ -210,7 +210,7 @@ test('runRetroHunt never parses a single line over the 2 MiB malformed threshold
   assert.ok(result.scanned_bytes >= 2 * 1024 * 1024);
 });
 
-test('runRetroHunt reports a missing or non-regular events file as stopped_reason missing_file', async t => {
+test('runRetroHunt distinguishes a missing events file from an invalid non-regular path', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'edr-retro-hunt-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const missing = await runRetroHunt({
@@ -225,11 +225,10 @@ test('runRetroHunt reports a missing or non-regular events file as stopped_reaso
   assert.deepEqual(missing.matches, []);
   assert.equal(missing.ioc_count, 1);
   assert.equal(missing.events_file, 'absent.jsonl');
-  const directory = await runRetroHunt({
+  await assert.rejects(runRetroHunt({
     eventsPath: dir,
     iocs: parseIocSet([{ type: 'ipv4', value: '10.0.0.1' }]),
-  });
-  assert.equal(directory.stopped_reason, 'missing_file');
+  }), error => error.code === 'ERR_HUNT_NOT_FILE');
 });
 
 test('runRetroHunt stops at the byte cap on a line boundary and ignores the partial last line', async t => {

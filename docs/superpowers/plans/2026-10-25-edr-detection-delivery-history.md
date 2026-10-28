@@ -18,11 +18,11 @@ Sysmon 15/24 source expansion was considered but ranks below repairing delivery 
 
 ## Owned tasks and validation
 
-- [ ] telemetry worker: `user/collector_sysmon.cpp`, `tests/sysmon_collector_pull_tests.cpp`; RED/GREEN for timeout then data, normal batching/drain, terminal failures, bounded stop and health counters. Reuse `CollectorHealthSnapshot::counters`.
-- [ ] detection worker: `user/port_scan_detector.*`, `user/powershell_download_execute_detector.*`, their tests and a dedicated test main; RED/GREEN for sliding expiry, duplicate refresh, late observations, rearming and distinct parent identities. Exercise production EDR-294/300.
-- [ ] console worker: `console/retro_hunt_history.js` and dedicated tests; RED/GREEN for summary projection, malformed types, complete-line boundaries, truncation/replacement and explicit I/O failures.
-- [ ] primary: add focused CTest targets, independently review all diffs, extend integration tests where needed, build Release with MSVC 14.44/SDK 22621/UTF-8 in a dedicated tree, run full CTest and console/MCP/product gates.
-- [ ] primary: update README/CODE_WIKI and a delivery record with exact current results, run README sync and whitespace checks, record source stability and residual environment boundaries.
+- [x] telemetry worker: `user/collector_sysmon.cpp`, `tests/sysmon_collector_pull_tests.cpp`; RED/GREEN for timeout then data, normal batching/drain, terminal failures, bounded stop and health counters. Reuse `CollectorHealthSnapshot::counters`. Added reset-race/restart regressions after independent review; nine scenarios pass.
+- [x] detection worker: `user/port_scan_detector.*`, `user/powershell_download_execute_detector.*`, their tests and a dedicated test main; RED/GREEN for sliding expiry, duplicate refresh, late observations, rearming and distinct parent identities. Exercise production EDR-294/300.
+- [x] console worker: `console/retro_hunt_history.js` and dedicated tests; RED/GREEN for summary projection, malformed types, complete-line boundaries, truncation/replacement and explicit I/O failures. Seventeen focused tests pass.
+- [x] primary: add focused CTest targets, independently review all diffs, extend integration tests where needed, build Release with MSVC 14.44/SDK 22621/UTF-8 in a dedicated tree, run full CTest and console/MCP/product gates. Final CTest 97 pass/1 privilege skip/0 fail; console 300 pass/1 integration-environment skip/0 fail.
+- [x] primary: update README/CODE_WIKI and a delivery record with exact current results, run README sync and whitespace checks, record source stability and residual environment boundaries.
 
 ## Evidence and review focus
 

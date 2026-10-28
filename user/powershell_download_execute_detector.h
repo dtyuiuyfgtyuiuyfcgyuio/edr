@@ -2,7 +2,10 @@
  * powershell_download_execute_detector.h - PowerShell download-then-execute
  * chain detector.
  *
- * Correlates repeated PowerShell process starts by the same parent process.
+ * Correlates repeated PowerShell process starts by parent process instance.
+ * Strong identities are endpoint-scoped, and opaque identities are also
+ * source-scoped. PPID/image-only evidence stays in its own weak bucket and
+ * cannot join strong process-instance evidence.
  * When a PowerShell process launches another suspicious child within the
  * window and the command line contains download/execution markers, the event
  * is stamped with powershell_download_execute_* fields.

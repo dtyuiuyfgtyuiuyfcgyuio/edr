@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
+const fsPromises = require('node:fs/promises');
 const { MAX_TAIL_BYTES, readHuntHistory } = require('./retro_hunt_history');
 
 /* Per-test scratch directory under the OS temp dir, removed on test end. */
@@ -23,7 +24,7 @@ function summary(id, matchCount, extra) {
         finished_at: '2026-10-25T10:00:01.000Z',
         events_file: 'events.jsonl',
         ioc_count: 1,
-        scanned_lines: 10,
+        scanned_lines: Math.max(10, matchCount),
         scanned_bytes: 640,
         malformed_lines: 0,
         matched_lines: matchCount,
@@ -128,16 +129,99 @@ test('readHuntHistory reads at most the last 512 KiB and never parses a line cut
     /* A padded old record beyond the window is invisible too. */
     const oldIds = Array.from({ length: 40 }, (_, index) => `hunt-old-${String(index).padStart(2, '0')}`);
     const wide = tempFile(t, 'wide.jsonl',
-        oldIds.map(id => `${summary(id, 0)}\n${'x'.repeat(40 * 1024)}`).join('\n') + '\n' +
+        oldIds.map(id => `${summary(id, 0)}\n${'x'.repeat(16 * 1024)}`).join('\n') + '\n' +
         trailing.map(line => line).join('\n') + '\n');
     const wideHunts = await readHuntHistory({ historyPath: wide.file, limit: 25 });
     assert.equal(JSON.stringify(wideHunts.hunts).includes('hunt-old-'), false);
 });
 
+test('readHuntHistory retains a complete first record when the tail starts at an LF boundary', async t => {
+    const record = summary('hunt-boundary', 0);
+    const prefix = 'x\n';
+    const suffix = record + '\n' + 'x'.repeat(MAX_TAIL_BYTES - Buffer.byteLength(record + '\n'));
+    const { file } = tempFile(t, 'boundary.jsonl', prefix + suffix);
+    assert.equal(fs.statSync(file).size - MAX_TAIL_BYTES, Buffer.byteLength(prefix));
+    const { hunts } = await readHuntHistory({ historyPath: file });
+    assert.deepEqual(hunts.map(hunt => hunt.hunt_id), ['hunt-boundary']);
+});
+
+test('readHuntHistory rejects a file that changes during its bounded read', async t => {
+    const { file } = tempFile(t, 'changing.jsonl', summary('hunt-before', 0) + '\n');
+    const originalOpen = fsPromises.open;
+    fsPromises.open = async (...args) => {
+        const handle = await originalOpen(...args);
+        if (args[0] !== file) return handle;
+        const originalRead = handle.read.bind(handle);
+        let changed = false;
+        handle.read = async (...readArgs) => {
+            const result = await originalRead(...readArgs);
+            if (!changed && result.bytesRead > 0) {
+                changed = true;
+                fs.appendFileSync(file, summary('hunt-after', 0) + '\n');
+            }
+            return result;
+        };
+        return handle;
+    };
+    try {
+        await assert.rejects(() => readHuntHistory({ historyPath: file }), error =>
+            error.code === 'ERR_HUNT_HISTORY_CHANGED');
+    } finally {
+        fsPromises.open = originalOpen;
+    }
+});
+
+test('readHuntHistory rejects a premature zero-byte read of a non-empty snapshot', async t => {
+    const { file } = tempFile(t, 'short-read.jsonl', summary('hunt-short-read', 0) + '\n');
+    const originalOpen = fsPromises.open;
+    fsPromises.open = async (...args) => {
+        const handle = await originalOpen(...args);
+        if (args[0] === file) handle.read = async () => ({ bytesRead: 0, buffer: Buffer.alloc(0) });
+        return handle;
+    };
+    try {
+        await assert.rejects(() => readHuntHistory({ historyPath: file }), error =>
+            error.code === 'ERR_HUNT_HISTORY_CHANGED');
+    } finally {
+        fsPromises.open = originalOpen;
+    }
+});
+
+test('readHuntHistory rejects a same-length replacement at the named path', async t => {
+    const originalText = summary('hunt-original-path', 0) + '\n';
+    const replacementText = summary('hunt-replaced-path', 0) + '\n';
+    assert.equal(Buffer.byteLength(originalText), Buffer.byteLength(replacementText));
+    const { dir, file } = tempFile(t, 'replaced.jsonl', originalText);
+    const moved = path.join(dir, 'moved-original.jsonl');
+    const originalOpen = fsPromises.open;
+    fsPromises.open = async (...args) => {
+        const handle = await originalOpen(...args);
+        if (args[0] !== file) return handle;
+        const originalRead = handle.read.bind(handle);
+        let replaced = false;
+        handle.read = async (...readArgs) => {
+            const result = await originalRead(...readArgs);
+            if (!replaced && result.bytesRead > 0) {
+                replaced = true;
+                fs.renameSync(file, moved);
+                fs.writeFileSync(file, replacementText);
+            }
+            return result;
+        };
+        return handle;
+    };
+    try {
+        await assert.rejects(() => readHuntHistory({ historyPath: file }), error =>
+            error.code === 'ERR_HUNT_HISTORY_CHANGED');
+    } finally {
+        fsPromises.open = originalOpen;
+    }
+});
+
 test('readHuntHistory sanitizes absolute events_file values back to a basename', async t => {
     const { file } = tempFile(t, 'retro_hunts.jsonl', [
-        JSON.stringify({ hunt_id: 'hunt-posix', events_file: '/var/lib/edr/events.jsonl', match_count: 0 }),
-        JSON.stringify({ hunt_id: 'hunt-win', events_file: 'C:\\edr\\data\\events.jsonl', match_count: 1 }),
+        JSON.stringify({ ...JSON.parse(summary('hunt-posix', 0)), events_file: '/var/lib/edr/events.jsonl' }),
+        JSON.stringify({ ...JSON.parse(summary('hunt-win', 1)), events_file: 'C:\\edr\\data\\events.jsonl' }),
     ].join('\n') + '\n');
     const { hunts } = await readHuntHistory({ historyPath: file });
     assert.deepEqual(hunts.map(hunt => hunt.events_file), ['events.jsonl', 'events.jsonl']);

@@ -285,3 +285,39 @@ test('console audit failure is reported without replacing the native result', as
     assert.equal(response.body.requestId, 'triage-request-audit-failure');
     assert.equal(response.body.console_audit_written, false);
 });
+
+test('processes route passes the include_signature opt-in and validates its value', async t => {
+    const calls = [];
+    const responseClient = {
+        async triageProcesses(input) {
+            calls.push(['triageProcesses', input]);
+            const processes = [{ pid: 21, create_time_100ns: '123456789',
+                parent_pid: 4, image_path: filePath }];
+            if (input.includeSignature === true)
+                processes[0].signature = 'not_checked';
+            return validProcesses('triage-request-signature', { processes });
+        },
+    };
+    const runtime = await fixture(t, { responseClient });
+
+    const optedIn = await runtime.send(
+        '/api/response/triage/processes?include_signature=true', { key: 'admin-secret' });
+    assert.equal(optedIn.status, 200);
+    assert.equal(optedIn.body.processes[0].signature, 'not_checked');
+    assert.deepEqual(calls, [['triageProcesses', { includeSignature: true }]]);
+
+    const optedOut = await runtime.send(
+        '/api/response/triage/processes?include_signature=false', { key: 'admin-secret' });
+    assert.equal(optedOut.status, 200);
+    assert.equal(optedOut.body.processes[0].signature, undefined);
+    assert.deepEqual(calls[1], ['triageProcesses', {}]);
+
+    const invalid = await runtime.send(
+        '/api/response/triage/processes?include_signature=yes', { key: 'admin-secret' });
+    assert.equal(invalid.status, 400);
+
+    /* The flag is processes-only: connections reject it as an unknown key. */
+    const wrongRoute = await runtime.send(
+        '/api/response/triage/connections?include_signature=true', { key: 'admin-secret' });
+    assert.equal(wrongRoute.status, 400);
+});

@@ -1,5 +1,25 @@
 # EDR Agent - Code Wiki
 
+## 2026-10-28 普通账本启动恢复
+
+`createRuntime` 的普通账本恢复不再调用全文件 `readFileSync/split`，而是复用 `readJsonLinesTailImpl`。同步 helper 从同一描述符抓取 EOF，读取最多 16MiB 的尾窗和一个前置字节；读取前后与命名路径都以 bigint stat 的设备、inode、大小、mtimeNs、ctimeNs 比较。短读和变化拒绝初始化，只有首次 open 的 ENOENT 返回 missing。正好位于行边界的首记录保留，部分头行丢弃；恢复模式通过 `completeLinesOnly` 排除未提交尾行。已有响应审计调用默认的末行解析语义不变，async/sync 的 `missing` 元数据保持一致。
+
+启动恢复的单行预算为 512KiB，覆盖现有合法大记录，随后按各账本 LIMITS 限制记录数。helper 返回 newest-first，恢复包装器反转成原始文件顺序，避免 triage 覆盖顺序或进程事件顺序倒置。`GET /api/stats.recovery.alerts/events/triage` 暴露 `state`、`truncated`、`malformed`、`oversized`、`invalid_utf8`、`invalid_records`、`truncated_tail` 与读取预算。字段不合法但语法有效的 JSON 也标为 partial；不把静默跳过当完整恢复。`console/retro_hunt.js` 的 stat 分类只把 ENOENT 当 missing，非文件和权限错误继续抛出。详见 `console/recovery.test.js` 和实施记录。
+
+## 2026-10-28 摄取提交与不确定写入
+
+`server.js` 的 `appendJsonLineImpl` 在摄取模式使用同一个 `a+` 描述符核对末尾提交换行，并依次执行写入、fsync 和 close；首个写入/关闭错误优先保留。打开失败直接抛错且允许重试；描述符取得后的失败包装为 `LedgerAppendUncertainError`。`appendIngestRecord` 对 alerts/events 分别锁存 `recovery_required`，向请求返回 `503 ingest_storage_unavailable`。`addEvent` / `addAlert` 在持久化成功后才提交去重键、内存窗口、进程索引和广播；批次已有耐久前缀可以在重试中去重，失败项仍重新提交。锁存账本的请求在查询去重缓存前拒绝，避免不确定写入被后来请求确认。
+
+`GET /api/stats.ingest_storage` 报告两个账本的状态和原始错误代码；HTTP 错误不带文件路径。没有在线 reset API。运维恢复需先停实例、核验/修复原始账本，再重启；不能通过自动补换行或丢尾行恢复成功状态。`console/ingest_durability.test.js` 覆盖 HTTP 故障矩阵；`console/ingest_reporter.integration.test.js` 通过 `tests/reporter_ingest_probe.cpp` 直接链接生产 Reporter/spool，使用实际 WinHTTP POST 验证 2xx 才推进 ACK。没有 `EDR_REPORTER_PROBE` 时该 Node 集成测试明确跳过；CTest 自动提供已构建探针。
+
+## 2026-10-27 Sysmon 订阅链路诊断
+
+生产 `SysmonCollector` 使用 WinEvt pull subscription：手动复位事件用于通知，callback 参数为 null，单一 pull 线程对本订阅执行 `EvtNext`。已有 timeout/drain 区分及 reset 后立即复查保持不变。`EDR_SYSMON_TRACE=1` 在启动时启用 stderr JSONL 观测；逐次记录 subscription、wait/signal、next、reset、原生系统属性、render/queue/parse/bus 与关闭结果。API 失败立即保存原始错误，成功不读取陈旧 LastError。原生 EventID/EventRecordID 使用 WinEvt 系统属性读取，仅作诊断关联，不改变业务 Event 或规则字段，也不额外解析 XML。
+
+健康计数在 collector 生命周期内累计；显式 restart 清除本次失败状态。心跳先建立通用 queue/loss/source/pushed 指标，再插入来源专属计数；重名字段以通用指标为准，既有每组件 64 项输出上限及截断标志保持可见。详细日志关闭时仍可观察各阶段计数。
+
+`edr_sysmon_live_probe` 的 push 对照订阅拥有独立句柄，复用生产查询，不读取生产 pull 的结果集。callback 在返回前读取系统属性，不关闭 WinEvt 借出的事件句柄；错误 action 从 Event 参数提取错误码。runner 只在订阅和 pull 线程 ready 后触发，按 UTC 窗口与 EventRecordID 对齐独立查询、callback、生产 trace 和交付结果。独立日志存在证明来源生成，对照 callback 成功可缩小故障范围，但不足以单独证明生产 pull 根因。完整判读矩阵与证据边界见 [Sysmon 观测交付](docs/EDR_SYSMON_OBSERVABILITY_2026-10-27.md)。
+
 ## 2026-10-25 第三批能力：内容模式扫描、events 轮转、管道联调与 Sigma 按字段合并
 
 `triage_file` 协议新增可选 `target.patterns`（1..8 条十六进制字节模式，每条 2..128 hex）：`user/response_triage.cpp` 的 `ScanFileForPatterns` 在同一已校验句柄上（哈希后重新 seek）流式扫描 64KiB 分块，跨块携带最长模式减一字节的尾巴，按**非重叠前向**计数（命中后跳过整个模式长度），每模式计数上限 1000，结果只报命中>0 的 `pattern_hits`；扫描 I/O 失败不降级哈希结果，改置 `pattern_scan_failed:true`。解析端任一非法条目整体拒绝；`IIocProcessSource` 同型新增 `SeekBegin`/`ReadChunk` seam 供无头测试。
@@ -1970,6 +1990,18 @@ tracker 在复制候选前验证 2080 个目标（动态 2048）、每目标 409
 EDR-520 是 FILE_INTEGRITY/added-or-modified/baseline/sha256/score 的联合条件，级别 high、动作 alert，仅说明配置监控文件的当前摘要命中情报；T1204.002 是恶意文件执行风险调查线索，不表示已经执行。初始基线、删除及不完整读取继续遵循 FIM 原契约。没有新增扫描器、采集器、配置字段或文件读取路径。
 
 原生 `edr_fim_collector_tests` 复用完整 EventBus、FIM、文件信誉、ThreatIntelDetector、RuleEngine/lint。CTest 传正式规则路径后，测试创建良性内容 first，核验独立已知 SHA-256，验证零 PID 的新增事件触发 520，随后移除文件并证明历史摘要不触发。手动不传规则路径仍运行原有采集器回归。单元回归额外证明未来时间的文件事件不会清理正在保留的进程证据。
+
+## 检测窗口、父进程身份与历史快照（2026-10-25）
+
+`collector_sysmon.cpp` 在拉取结果耗尽后重置信号，并立即复查结果以覆盖空结果与重置之间的新通知；`ERROR_TIMEOUT` 不表示耗尽，保持拉取状态、短暂停顿后继续。wait/next/reset 失败使当前 pull thread 退出并以 `degraded` 暴露；显式 Stop/Start 后开始新运行。每批已取得的 WinEvt handle 都在停止前关闭，持续有数据也可停止。通用 collector health 的 `counters` 增加 `wait_calls`、`wait_failures`、`next_calls`、`next_drained`、`next_timeouts`、`next_errors`、`reset_failures` 与 `last_source_error`，累计计数与当前运行状态分开。
+
+`port_scan_detector.*` 以每个目的端口的最近观察时间维护滑动窗口；事件时间水位只前进，窗口内迟到事件保留，超过窗口的陈旧事件不重新建立证据。每目的地址独立标记，活跃端口数低于阈值后重新布防。进程键上限沿用 `state_capacity`，每键最多 256 个目的地址、每地址最多 256 个最近端口，超限淘汰旧证据可能降低覆盖率；它仍使用原有 PID/镜像键，不宣称已经具备所有来源的可靠实例关联。
+
+`powershell_download_execute_detector.*` 优先使用 `parentProcessIdentity`。精确 `pid@creation100ns` 在端点范围内标识同一物理进程、允许跨提供方关联；不透明身份额外按来源隔离。原有 PPID/镜像证据保留为独立弱身份分组，不与强实例合并，其 PID 重用边界仍存在。两项检测继续使用既有 EDR-294 / EDR-300，分值与响应动作不变。
+
+`console/retro_hunt_history.js` 将持久化 JSON 投影成经过类型、长度和数值关系校验的 13 个摘要字段，不返回外来 `matches` 或任意嵌套字段。读取最多 512 KiB 尾部以及一字节边界探针；只有窗口前一字节不是 LF 才跳过首残行。快照前后以 bigint stat 校验打开对象及同名路径，短读、替换、修改或同名路径校验失败显式报 `ERR_HUNT_HISTORY_CHANGED`，只有初次 open 的 ENOENT 返回空历史。并发追加也可能使本次读取被拒绝，客户端应重新发起只读查询；这不证明账本具有外部真实性锚点。
+
+专属 native CTest 为 `edr_sysmon_collector_pull_tests`、`edr_detection_window_identity_tests`、`edr_detection_delivery_pipeline_tests`；历史契约与读快照测试在 `console/retro_hunt_history*.test.js`。证据和精确结果见[本批交付记录](docs/EDR_DETECTION_DELIVERY_HISTORY_2026-10-25.md)。
 
 ## 原生运行证据与检测可靠性（2026-10-19）
 

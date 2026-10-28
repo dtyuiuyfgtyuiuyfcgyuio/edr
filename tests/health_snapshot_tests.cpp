@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "event_bus.h"
+#include "collector.h"
 #include "health_heartbeat.h"
 #include "json_lite.h"
 #include "reporter.h"
@@ -127,6 +128,34 @@ void TestEventBusLossBreakdown() {
     HS_CHECK(sample.find("bus_abandoned")->asNumber() == 1);
     HS_CHECK(sample.find("bus_pending")->asNumber() == 0);
     HS_CHECK(sample.find("bus_oldest_pending_ms")->asNumber() == 0);
+}
+
+void TestCollectorCountersAreMergedWithoutReplacingCommonHealth() {
+    class Collector final : public edr::ICollector {
+    public:
+        bool Start(edr::EventBus*) override { return false; }
+        void Stop() override {}
+        edr::CollectorHealthSnapshot GetHealthSnapshot() const override {
+            edr::CollectorHealthSnapshot sample;
+            sample.supported = sample.running = sample.countersAvailable = true;
+            sample.eventsPushed = 7;
+            sample.queueDropped = 3;
+            sample.sourceErrors = 2;
+            sample.counters = {{"wait_calls", 11}, {"events_pushed", 999}};
+            return sample;
+        }
+    } collector;
+    const auto component = edr::SampleCollectorHealth("sysmon", &collector);
+    HS_CHECK(component.counters.at("events_pushed") == 7);
+    HS_CHECK(component.counters.at("queue_dropped") == 3);
+    HS_CHECK(component.counters.at("source_errors") == 2);
+    HS_CHECK(component.counters.at("worker_running") == 1);
+    HS_CHECK(component.counters.at("wait_calls") == 11);
+    const auto json = Snapshot({component});
+    const auto& output = json.find("components")->array[0];
+    HS_CHECK(output.find("counters")->find("events_pushed")->asNumber() == 7);
+    HS_CHECK(output.find("counters")->find("wait_calls")->asNumber() == 11);
+    HS_CHECK(!output.find("counters_truncated")->asBool());
 }
 
 void TestCounterLimitAndUnavailableCounters() {
@@ -403,6 +432,7 @@ void TestReporterDeliveryResultsReachHeartbeatIndependently() {
 } // namespace
 
 void RunHealthSnapshotTests() {
+    TestCollectorCountersAreMergedWithoutReplacingCommonHealth();
     std::fprintf(stderr, "[health_snapshot] event bus delivery diagnostics\n");
     TestEventBusLossBreakdown();
     std::fprintf(stderr, "[health_snapshot] component truncation boundary\n");

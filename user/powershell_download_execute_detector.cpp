@@ -12,6 +12,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <charconv>
 #include <cctype>
 #include <string>
 #include <vector>
@@ -36,6 +37,48 @@ std::string BaseName(const std::string& value) {
     size_t slash = value.find_last_of("\\/");
     return LowerAscii(slash == std::string::npos ? value
                                                  : value.substr(slash + 1));
+}
+
+/* Strong parent identities are scoped to their endpoint and, for opaque
+ * producer identities, to their source. Weak PPID keys stay in a separate
+ * namespace so they can never join a process-instance bucket. */
+std::string ParentKey(const Event& event, const std::string& parentBase) {
+    std::string identity = LowerAscii(event.parentProcessIdentity);
+    const std::string endpoint = LowerAscii(FieldValue(event, field::kEndpointId));
+    const std::string scope = std::to_string(endpoint.size()) + ":" + endpoint;
+    if (identity.empty()) {
+        if (event.ppid == 0) return {};
+        return "weak|" + scope + "|" + std::to_string(event.ppid) + "@" +
+               parentBase;
+    }
+    if (identity.size() > 256 || identity.rfind("pid:", 0) == 0 ||
+        identity.rfind("wmi/", 0) == 0 ||
+        identity.find_first_not_of("0123456789") == std::string::npos)
+        return {};
+
+    const size_t at = identity.find('@');
+    if (at != std::string::npos && at != 0 &&
+        identity.substr(0, at).find_first_not_of("0123456789") == std::string::npos) {
+        uint32_t pid = 0;
+        uint64_t creation = 0;
+        const char* begin = identity.data();
+        const auto parsedPid = std::from_chars(begin, begin + at, pid);
+        const auto parsedTime = std::from_chars(begin + at + 1,
+                                                begin + identity.size(), creation);
+        if (parsedPid.ec != std::errc{} || parsedPid.ptr != begin + at ||
+            parsedTime.ec != std::errc{} ||
+            parsedTime.ptr != begin + identity.size() || pid == 0 ||
+            creation == 0 || (event.ppid != 0 && event.ppid != pid)) return {};
+        return "strong|" + scope + "|pid:" + std::to_string(pid) + "@" +
+               std::to_string(creation);
+    }
+
+    std::string source = event.source;
+    if (source.empty()) source = FieldValue(event, field::kSource);
+    source = LowerAscii(source);
+    if (source != "sysmon" && source != "etw") return {};
+    return "strong|" + scope + "|source:" + std::to_string(source.size()) +
+           ":" + source + "|opaque:" + identity;
 }
 
 uint64_t EventTime(const Event& event) {
@@ -138,7 +181,7 @@ void PowerShellDownloadExecuteDetector::WriteState(Event& event,
 }
 
 void PowerShellDownloadExecuteDetector::Enrich(Event& event) {
-    if (!m_enabled || event.pid == 0) return;
+    if (!m_enabled || !Inspects(event.type) || event.pid == 0) return;
     const uint64_t now = EventTime(event);
     PurgeExpired(now);
 
@@ -152,7 +195,8 @@ void PowerShellDownloadExecuteDetector::Enrich(Event& event) {
 
     /* Real telemetry gives every process start a fresh PID; correlate by the
      * parent process so repeated child launches accumulate in one bucket. */
-    const std::string key = std::to_string(event.ppid) + "@" + parentBase;
+    const std::string key = ParentKey(event, parentBase);
+    if (key.empty()) return;
     ParentState& state = m_parents[key];
     /* Count distinct scripts (per command line), not the child basename,
      * which the filter above pins to "powershell.exe" for every event. */

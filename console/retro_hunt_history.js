@@ -43,11 +43,53 @@ function parseHuntSummary(line) {
     return null;
   }
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-  if (typeof parsed.hunt_id !== 'string' || parsed.hunt_id === '') return null;
-  if (typeof parsed.events_file === 'string') {
-    parsed.events_file = path.basename(parsed.events_file);
-  }
-  return parsed;
+  if (typeof parsed.hunt_id !== 'string' || parsed.hunt_id.trim() === '' || parsed.hunt_id.length > 64 ||
+      /[\u0000-\u001f\u007f]/.test(parsed.hunt_id)) return null;
+  const boundedString = (value, max) => typeof value === 'string' && value.length > 0 &&
+    value.length <= max && !/[\u0000-\u001f\u007f]/.test(value);
+  const timestamp = value => boundedString(value, 32) &&
+    /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value) &&
+    Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
+  const count = value => Number.isSafeInteger(value) && value >= 0;
+  const reasons = new Set([null, 'byte_cap', 'timeout', 'match_cap', 'missing_file']);
+  if (!timestamp(parsed.started_at) || !timestamp(parsed.finished_at) ||
+      !boundedString(parsed.events_file, 255) ||
+      !count(parsed.ioc_count) || !count(parsed.scanned_lines) || !count(parsed.scanned_bytes) ||
+      !count(parsed.malformed_lines) || !count(parsed.matched_lines) || !count(parsed.match_count) ||
+      typeof parsed.truncated !== 'boolean' || !reasons.has(parsed.stopped_reason)) return null;
+  if (Date.parse(parsed.finished_at) < Date.parse(parsed.started_at)) return null;
+  if (parsed.malformed_lines > parsed.scanned_lines || parsed.matched_lines > parsed.scanned_lines ||
+      parsed.match_count < parsed.matched_lines ||
+      (parsed.stopped_reason === null && parsed.truncated) ||
+      (parsed.stopped_reason !== null && !parsed.truncated && parsed.stopped_reason !== 'missing_file')) return null;
+  if (parsed.stopped_reason === 'missing_file' &&
+      (parsed.scanned_lines !== 0 || parsed.scanned_bytes !== 0 ||
+       parsed.malformed_lines !== 0 || parsed.matched_lines !== 0 || parsed.match_count !== 0)) return null;
+  return {
+    hunt_id: parsed.hunt_id,
+    started_at: parsed.started_at,
+    finished_at: parsed.finished_at,
+    events_file: path.basename(parsed.events_file.replace(/\\/g, '/')),
+    ioc_count: parsed.ioc_count,
+    scanned_lines: parsed.scanned_lines,
+    scanned_bytes: parsed.scanned_bytes,
+    malformed_lines: parsed.malformed_lines,
+    matched_lines: parsed.matched_lines,
+    truncated: parsed.truncated,
+    stopped_reason: parsed.stopped_reason,
+    match_count: parsed.match_count,
+  };
+}
+
+function sameSnapshotStat(left, right) {
+  return left.dev === right.dev && left.ino === right.ino && left.size === right.size &&
+    left.mtimeNs === right.mtimeNs && left.ctimeNs === right.ctimeNs;
+}
+
+function changedSnapshotError() {
+  const error = new Error('retro hunt history snapshot changed while reading');
+  error.code = 'ERR_HUNT_HISTORY_CHANGED';
+  return error;
 }
 
 /* Read the newest hunt summaries from the persisted ledger, newest-first.
@@ -69,7 +111,7 @@ async function readHuntHistory(options = {}) {
     throw error;
   }
   try {
-    const stat = await descriptor.stat();
+    const stat = await descriptor.stat({ bigint: true });
     /* A directory (or any non-regular path) is an unexpected condition, not
      * an empty history: on Windows a directory handle reads back as EOF, so
      * it is rejected explicitly here instead. */
@@ -77,6 +119,8 @@ async function readHuntHistory(options = {}) {
       throw new Error('retro hunt history path is not a regular file');
     }
     const size = Number(stat.size);
+    if (!Number.isSafeInteger(size)) throw new RangeError('retro hunt history file is too large');
+    const before = stat;
     const bytesToRead = Math.min(size, MAX_TAIL_BYTES);
     const start = size - bytesToRead;
     const buffer = Buffer.allocUnsafe(bytesToRead);
@@ -86,8 +130,8 @@ async function readHuntHistory(options = {}) {
       if (bytesRead === 0) break;
       total += bytesRead;
     }
+    if (total !== bytesToRead) throw changedSnapshotError();
     const data = total === buffer.length ? buffer : buffer.subarray(0, total);
-    if (!data.length) return { hunts: [] };
 
     /* Complete-line window: drop the mid-line head when the 512 KiB window
      * starts inside a record, and drop a trailing unterminated fragment
@@ -98,11 +142,23 @@ async function readHuntHistory(options = {}) {
       contentEnd = lastNewline + 1; /* 0 when the window holds no newline */
     }
     let contentStart = 0;
-    if (start > 0) {
-      const firstNewline = data.indexOf(0x0a, 0);
-      if (firstNewline < 0 || firstNewline + 1 > contentEnd) return { hunts: [] };
-      contentStart = firstNewline + 1;
+    if (start > 0 && data.length > 0) {
+      const preceding = Buffer.alloc(1);
+      const { bytesRead } = await descriptor.read(preceding, 0, 1, start - 1);
+      if (bytesRead !== 1) throw changedSnapshotError();
+      if (preceding[0] !== 0x0a) {
+        const firstNewline = data.indexOf(0x0a, 0);
+        contentStart = firstNewline < 0 || firstNewline + 1 > contentEnd
+          ? contentEnd : firstNewline + 1;
+      }
     }
+    const after = await descriptor.stat({ bigint: true });
+    let named;
+    try { named = await fsPromises.stat(historyPath, { bigint: true }); }
+    catch (_) { throw changedSnapshotError(); }
+    if (!sameSnapshotStat(before, after) || !sameSnapshotStat(before, named))
+      throw changedSnapshotError();
+    if (!data.length) return { hunts: [] };
     if (contentStart >= contentEnd) return { hunts: [] };
 
     const text = data.subarray(contentStart, contentEnd).toString('utf8');

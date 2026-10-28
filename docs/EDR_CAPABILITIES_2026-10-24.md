@@ -8,10 +8,10 @@
 | --- | --- | --- | --- |
 | Remote triage 操作面板 | 本会话主代理 | 控制台新页签（`public/triage_panel.js` + index.html 接线）：进程表（maxResults 1..200、signature 徽标配色、容忍字段缺席）、连接表（1..512）、文件核查表单（路径/期望 SHA-256/模式文本框，客户端先行校验），200 行渲染上限，全量转义；admin key 走既有 setAdminKey 内存同步 | `console/triage_panel.test.js`（5 项纯函数）+ `check_html_js` |
 | 狩猎结果导出 | 并发会话 | `GET /api/hunt/retro/:huntId/export`（read）：内存命中导出完整结果（`source:'memory'`），历史命中导出摘要 + `matches_note`（`source:'history'`），ID 先行校验 `^hunt-[A-Za-z0-9-]{1,64}$`，JSON 附件头 | 其会话内验证（路由已落地，本会话复核路由实现与契约一致） |
-| triage 进程签名增强 | 并发会话（飞行中） | 头文件契约已落（`include_signature` 选择加入、词表 trusted/unsigned/untrusted/expired/revoked/unknown/not_checked、每请求 WinVerifyTrust 上限 100、seam 默认 not_checked），`NativeTriagePlatform::VerifySignature`/`EnrichProcessSignatures`/解析/console 接线在本记录时点进行中 | 未完成（见下方"进行中与边界"） |
-| ioc-sweep 模式指标 | 并发会话（飞行中） | `IocSweepPatternIndicator` API 已声明，.cpp/CLI/测试进行中 | 未完成 |
+| triage 进程签名增强 | 并发会话声明契约 + 本会话主代理补全实现 | `include_signature` 选择加入（WinVerifyTrust 按路径验签，每请求上限 100 次，词表 trusted/unsigned/untrusted/expired/revoked/unknown/not_checked，空映像与超限条目 not_checked）；控制台 `GET /api/response/triage/processes?include_signature=true`；UI 面板默认开启并渲染徽标 | 原生解析矩阵/enrichment 次序与上限/信封发射/真实平台词表校验 + 客户端与路由测试 |
+| ioc-sweep 模式指标 | 并发会话声明契约 + 本会话主代理补全实现 | feed 新增 `type:"pattern"`（2..512 偶长 hex）；单遍读取同时喂哈希与模式匹配（跨 64KiB 分块携带、非重叠前向）；sha 或模式任一命中入选，报告行带 `pattern_ids`；汇总仅在有模式时追加 `pattern_indicators`/`pattern_matches` | 端到端（含 64KiB 边界跨块标记）、拒绝矩阵、pattern-only feed、CLI 报告 |
 
-**第四批过程记录**：子代理配额被并发会话占满（四次派发全部 `model concurrency limit exceeded`），第四批改由主代理串行实现面板；signature/ioc-patterns 在主代理准备补全实现时检测到并发会话正在实时写入（`response_triage.cpp` +6 行、`retro_hunt_history.js` 契约测试先行），按工作区并发约定撤出其飞行文件、不产生双写。控制台全量 295 项中 292 通过、2 项失败均为并发会话自身 `retro_hunt_history_contract.test.js` 的 TDD 中间态（模块净化改动未落地），非本会话破坏。
+**第四批过程记录**：子代理配额被并发会话占满（四次派发全部 `model concurrency limit exceeded`），第四批全部由主代理串行实现。并发会话两度将共享树置于声明未定义的链接失败状态（`NativeTriagePlatform::VerifySignature` LNK2001；`RunIocSweep` 6 参重载歧义 C2668 + LNK2019），本会话按其头文件声明的完整契约补全两处实现并解除阻塞（对方若落自有版本，git 冲突可见且小）。UI 面板曾以 POST 调用 GET 路由——在路由接线时发现并改为 GET+query。最终联合验收：Release 构建退出 0；CTest **97 项全过**（1 权限跳过）；控制台 **300/301 通过 0 失败**（1 为 integration 设计内跳过；并发会话的历史契约测试亦已由其修复通过）；README 门禁 PASS。
 
 ## 第三批（2026-10-25 增补二）
 

@@ -53,7 +53,7 @@ test('history keeps valid stopped summaries and normalizes both path separator c
     const { hunts } = await readRecords(t, [
         summary({ hunt_id: 'posix', events_file: '/var/lib/edr/events.jsonl' }),
         summary({ hunt_id: 'windows', events_file: 'C:\\edr\\events.jsonl', truncated: true, stopped_reason: 'timeout' }),
-        summary({ hunt_id: 'missing', ioc_count: 0, scanned_lines: 0, scanned_bytes: 0,
+        summary({ hunt_id: 'missing', ioc_count: 1, scanned_lines: 0, scanned_bytes: 0,
             matched_lines: 0, match_count: 0, stopped_reason: 'missing_file' }),
     ]);
     assert.deepEqual(hunts.map(item => [item.hunt_id, item.events_file, item.stopped_reason]),

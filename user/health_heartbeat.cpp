@@ -116,7 +116,10 @@ HealthComponent SampleCollectorHealth(const std::string& name,
             {"events_pushed", sample.eventsPushed},
             {"worker_running", sample.running ? 1u : 0u},
         };
-        if (sample.countersAvailable) component.counters = sample.counters;
+        // Canonical common health remains authoritative on duplicate keys.
+        // Source counters extend it instead of hiding queue/loss information.
+        if (sample.countersAvailable)
+            component.counters.insert(sample.counters.begin(), sample.counters.end());
         if (sample.lastSuccess100ns)
             component.lastSuccess100ns = std::to_string(sample.lastSuccess100ns);
     } catch (...) {

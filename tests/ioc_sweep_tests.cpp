@@ -1319,7 +1319,99 @@ void TestCliRunWithProcessCheck() {
 
 } // namespace
 
+void TestPatternIndicatorsEndToEnd() {
+    SweepTempTree tree = MakeTempTree(L"pattern-e2e");
+    /* "MARKER" hits hit.txt; boundary file places "XBOUND" across the
+     * 64 KiB read chunk edge to exercise the matcher's carry. */
+    WriteTreeFile(tree.root + L"\\hit.txt", "pre MARKER post");
+    WriteTreeFile(tree.root + L"\\miss.txt", "nothing here");
+    std::string big(64 * 1024 + 16, '.');
+    big.replace(64 * 1024 - 2, 5, "XBOUND");
+    WriteTreeFile(tree.root + L"\\boundary.bin", big);
+
+    const std::string feed =
+        "{\"feed\":\"pat\",\"indicators\":["
+        "{\"id\":\"PAT-1\",\"type\":\"pattern\",\"value\":\"4d41524b4552\"}," /* MARKER */
+        "{\"id\":\"PAT-2\",\"type\":\"pattern\",\"value\":\"58424f554e44\"}," /* XBOUND */
+        "{\"id\":\"SHA-1\",\"type\":\"sha256\",\"value\":\"" +
+        std::string(kHashAbc) + "\"}]}";
+    const std::wstring feedPath = WriteFeedFile(tree, L"feed.json", feed);
+
+    std::vector<edr::IocSweepIndicator> shas;
+    std::vector<edr::IocSweepPatternIndicator> patterns;
+    std::string error;
+    IOC_CHECK(edr::LoadSweepIndicators(WideToUtf8Test(feedPath), shas,
+                                       patterns, error));
+    IOC_CHECK(shas.size() == 1);
+    IOC_CHECK(patterns.size() == 2);
+
+    edr::IocSweepOptions options;
+    options.roots.push_back(tree.root);
+    edr::IocSweepRunOptions runOptions;
+    const edr::IocSweepResult result = edr::RunIocSweep(
+        options, shas, runOptions, {}, {}, patterns);
+    /* hit.txt (pattern) and boundary.bin (pattern across chunk edge) both
+     * match; miss.txt does not; no sha hit exists in this tree. */
+    IOC_CHECK(result.matches.size() == 2);
+    IOC_CHECK(result.stats.pattern_matches == 2);
+    bool sawMarker = false, sawBoundary = false;
+    for (const edr::IocSweepMatch& match : result.matches) {
+        IOC_CHECK(match.ioc_ids.empty());
+        IOC_CHECK(!match.sha256_hex.empty());
+        const std::string text = WideToUtf8Test(match.path);
+        if (text.find("hit.txt") != std::string::npos) {
+            sawMarker = true;
+            IOC_CHECK(match.pattern_ids.size() == 1);
+            IOC_CHECK(match.pattern_ids[0] == "PAT-1");
+        }
+        if (text.find("boundary.bin") != std::string::npos) {
+            sawBoundary = true;
+            IOC_CHECK(match.pattern_ids.size() == 1);
+            IOC_CHECK(match.pattern_ids[0] == "PAT-2");
+        }
+    }
+    IOC_CHECK(sawMarker && sawBoundary);
+
+    /* Same feed via the CLI: report lines carry pattern_ids. */
+    edr::IocSweepCliOptions cli;
+    cli.roots.push_back(tree.root);
+    cli.feed_path = WideToUtf8Test(feedPath);
+    const std::wstring reportPath = tree.root + L"\\report.jsonl";
+    cli.report_path = WideToUtf8Test(reportPath);
+    IOC_CHECK(edr::RunIocSweepCli(cli) == 0);
+    const std::string report = ReadTreeFileText(reportPath);
+    IOC_CHECK(report.find("\"pattern_ids\":[\"PAT-1\"]") != std::string::npos);
+    IOC_CHECK(report.find("\"pattern_ids\":[\"PAT-2\"]") != std::string::npos);
+
+    /* Pattern-value rejection matrix. */
+    const char* kBadFeeds[] = {
+        "{\"indicators\":[{\"id\":\"P\",\"type\":\"pattern\",\"value\":\"414\"}]}",
+        "{\"indicators\":[{\"id\":\"P\",\"type\":\"pattern\",\"value\":\"41g2\"}]}",
+        "{\"indicators\":[{\"id\":\"P\",\"type\":\"pattern\",\"value\":\"\"}]}",
+        "{\"indicators\":[{\"id\":\"P\",\"type\":\"pattern\",\"value\":\"a\"}]}",
+    };
+    for (const char* bad : kBadFeeds) {
+        const std::wstring badPath = WriteFeedFile(tree, L"bad.json", bad);
+        std::vector<edr::IocSweepIndicator> s;
+        std::vector<edr::IocSweepPatternIndicator> p;
+        std::string e;
+        IOC_CHECK(!edr::LoadSweepIndicators(WideToUtf8Test(badPath), s, p, e));
+        DeleteFileW(badPath.c_str());
+    }
+    /* Pattern-only feed succeeds; sha list stays empty. */
+    const std::wstring onlyPath = WriteFeedFile(tree, L"only.json",
+        "{\"indicators\":[{\"id\":\"P\",\"type\":\"pattern\",\"value\":\"4d41\"}]}");
+    std::vector<edr::IocSweepIndicator> s2;
+    std::vector<edr::IocSweepPatternIndicator> p2;
+    std::string e2;
+    IOC_CHECK(edr::LoadSweepIndicators(WideToUtf8Test(onlyPath), s2, p2, e2));
+    IOC_CHECK(s2.empty());
+    IOC_CHECK(p2.size() == 1);
+}
+
 void RunIocSweepTests() {
+    std::fprintf(stderr, "[ioc_sweep] pattern indicators end to end\n");
+    TestPatternIndicatorsEndToEnd();
     std::fprintf(stderr, "[ioc_sweep] sha256 vectors\n");
     TestSha256KnownVectors();
     std::fprintf(stderr, "[ioc_sweep] feed valid + type filtering\n");

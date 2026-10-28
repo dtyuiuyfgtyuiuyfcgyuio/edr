@@ -221,9 +221,25 @@ void TestNewEpisodeAfterContinuousHeartbeat() {
     PS_CHECK(!HasField(feed("7", 43), edr::field::kPortScanScore));
 }
 
-void TestOutOfOrderCannotAddOrRetireEvidence() {
-    edr::PortScanDetector detector(true, 30, 32, 3);
+void TestInWindowOutOfOrderAcrossKeys() {
+    edr::PortScanDetector detector(true, 30, 32, 2);
     const uint64_t base = 800000000000ULL;
+    auto first = NetConnect(12, "scan.exe", "10.0.0.1", "1",
+        base + 100 * 10000000ULL);
+    detector.Enrich(first);
+    auto lateOtherKey = NetConnect(13, "other.exe", "10.0.0.2", "2",
+        base + 99 * 10000000ULL);
+    detector.Enrich(lateOtherKey);
+    PS_CHECK(!HasField(lateOtherKey, edr::field::kPortScanScore));
+    auto second = NetConnect(13, "other.exe", "10.0.0.2", "3",
+        base + 101 * 10000000ULL);
+    detector.Enrich(second);
+    PS_CHECK(HasField(second, edr::field::kPortScanScore));
+}
+
+void TestOutOfOrderDoesNotBackdateOrRewindExpiry() {
+    edr::PortScanDetector detector(true, 30, 32, 3);
+    const uint64_t base = 810000000000ULL;
     auto feed = [&](const char* port, unsigned seconds) {
         auto event = NetConnect(12, "scan.exe", "10.0.0.1", port,
             base + seconds * 10000000ULL);
@@ -231,9 +247,10 @@ void TestOutOfOrderCannotAddOrRetireEvidence() {
         return event;
     };
     feed("1", 100); feed("2", 101);
-    PS_CHECK(!HasField(feed("3", 99), edr::field::kPortScanScore));
-    auto current = feed("4", 102);
-    PS_CHECK(current.fields.at(edr::field::kPortScanSamplePorts) == "1,2,4");
+    feed("1", 99); // duplicate timestamp must remain at t=100
+    auto current = feed("3", 131); // t=100 evidence is outside the window
+    PS_CHECK(!HasField(current, edr::field::kPortScanScore));
+    PS_CHECK(detector.StateCount() == 1);
 }
 
 void TestPortCapacityRetainsMostRecentEvidence() {
@@ -256,6 +273,23 @@ void TestPortCapacityRetainsMostRecentEvidence() {
     PS_CHECK(!HasField(tick, edr::field::kPortScanScore));
 }
 
+void TestDestinationCapacityEvictsLeastRecentlyUsed() {
+    edr::PortScanDetector detector(true, 30, 32, 3);
+    const uint64_t base = 910000000000ULL;
+    for (unsigned i = 0; i < 256; ++i) {
+        const std::string ip = "10.0." + std::to_string(i) + ".1";
+        auto event = NetConnect(12, "scan.exe", ip.c_str(), "1", base + i);
+        detector.Enrich(event);
+    }
+    auto overflow = NetConnect(12, "scan.exe", "10.1.1.1", "1", base + 300);
+    detector.Enrich(overflow);
+    auto secondPort = NetConnect(12, "scan.exe", "10.0.0.1", "2", base + 301);
+    detector.Enrich(secondPort);
+    auto thirdPort = NetConnect(12, "scan.exe", "10.0.0.1", "3", base + 302);
+    detector.Enrich(thirdPort);
+    PS_CHECK(!HasField(thirdPort, edr::field::kPortScanScore));
+}
+
 void TestWrongEventTypeCannotMutateState() {
     edr::PortScanDetector detector(true, 30, 32, 1);
     auto event = NetConnect(12, "scan.exe", "10.0.0.1", "1", 1000);
@@ -271,8 +305,10 @@ void RunPortScanDetectorTests() {
     TestRollingPortsExpireDuringContinuousTraffic();
     TestRepeatedPortRefreshAndInclusiveBoundary();
     TestNewEpisodeAfterContinuousHeartbeat();
-    TestOutOfOrderCannotAddOrRetireEvidence();
+    TestInWindowOutOfOrderAcrossKeys();
+    TestOutOfOrderDoesNotBackdateOrRewindExpiry();
     TestPortCapacityRetainsMostRecentEvidence();
+    TestDestinationCapacityEvictsLeastRecentlyUsed();
     TestWrongEventTypeCannotMutateState();
     TestPidZeroIgnored();
     TestScanFlaggedOnSameHost();

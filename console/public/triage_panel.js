@@ -109,16 +109,12 @@
 
     /* ---- Fetch wiring ---- */
 
-    async function callTriage(path, body, statusId) {
+    async function callTriage(path, options, statusId) {
         if (!adminApiKey) {
             setStatus(statusId, 'Admin API key required (memory only) — enter it above or in Response -> Admin API key', false);
             return null;
         }
-        const response = await request(path, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(body),
-        }, adminApiKey);
+        const response = await request(path, options, adminApiKey);
         const data = await response.json().catch(() => ({}));
         if (response.status === 401) {
             setStatus(statusId, 'admin auth required', false);
@@ -140,6 +136,20 @@
         return data;
     }
 
+    /* Processes/connections are GET routes with query parameters; the file
+     * check is a POST with a JSON body. */
+    function getTriage(path, statusId) {
+        return callTriage(path, { method: 'GET' }, statusId);
+    }
+
+    function postTriage(path, body, statusId) {
+        return callTriage(path, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+        }, statusId);
+    }
+
     function parseMaxResults(inputId, fallback, max) {
         const node = element(inputId);
         if (!node || !node.value) return fallback;
@@ -155,8 +165,11 @@
         setStatus('remoteTriageProcessesStatus', 'Querying agent...');
         if (button) button.disabled = true;
         try {
-            const data = await callTriage('/api/response/triage/processes',
-                { maxResults: parseMaxResults('remoteTriageProcessesMax', 100, 200) },
+            /* Signature enrichment is opt-in (bounded WinVerifyTrust budget
+             * on the agent); the table renders badges when present. */
+            const maxResults = parseMaxResults('remoteTriageProcessesMax', 100, 200);
+            const data = await getTriage(
+                `/api/response/triage/processes?include_signature=true&max_results=${maxResults}`,
                 'remoteTriageProcessesStatus');
             if (!data) return;
             if (data.ok !== true) {
@@ -216,8 +229,9 @@
         setStatus('remoteTriageConnectionsStatus', 'Querying agent...');
         if (button) button.disabled = true;
         try {
-            const data = await callTriage('/api/response/triage/connections',
-                { maxResults: parseMaxResults('remoteTriageConnectionsMax', 256, 512) },
+            const maxResults = parseMaxResults('remoteTriageConnectionsMax', 256, 512);
+            const data = await getTriage(
+                `/api/response/triage/connections?max_results=${maxResults}`,
                 'remoteTriageConnectionsStatus');
             if (!data) return;
             if (data.ok !== true) {
@@ -286,7 +300,7 @@
             const body = { path };
             if (sha) body.sha256 = sha.toLowerCase();
             if (parsed.patterns.length) body.patterns = parsed.patterns;
-            const data = await callTriage('/api/response/triage/file', body,
+            const data = await postTriage('/api/response/triage/file', body,
                 'remoteTriageFileStatus');
             if (!data) return;
             renderFileResult(data);

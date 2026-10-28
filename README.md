@@ -2,13 +2,31 @@
 
 面向 Windows 平台的端点检测与响应（EDR）原型：多源遥测采集 → 有界事件总线 → 行为增强 → JSON 规则引擎（MITRE ATT&CK 映射）→ 告警 / 上报 / 认证响应，配套本地 Web 控制台。
 
-**537 条规则**（`EDR-001` ~ `EDR-544`，覆盖 249 项 ATT&CK 技术、13 个战术）· **36 个采集器** · **168 个检测器** · **10 个解析器** · **252 个测试套件源文件**。逐条评分与规则索引见 [`CODE_WIKI.md`](CODE_WIKI.md)。
+**537 条规则**（`EDR-001` ~ `EDR-544`，覆盖 249 项 ATT&CK 技术、13 个战术）· **36 个采集器** · **168 个检测器** · **10 个解析器** · **254 个测试套件源文件**。逐条评分与规则索引见 [`CODE_WIKI.md`](CODE_WIKI.md)。
 
 > **免责声明**：安全研究 / 原型验证用途。进程终止、文件隔离、主机隔离具有破坏性，请在**隔离测试环境**中使用；所有破坏性操作默认 dry-run。
 
 ---
 
 ## 功能特性
+
+### 有界启动恢复（2026-10-28）
+
+控制台启动时对 alerts/events/triage 复用尾读模块，每个账本最多恢复末尾 16MiB（另读至多 1 字节判定行边界），单行 512KiB，并保持原有记录数上限。仅恢复有提交换行的完整记录，截断、坏 JSON、非法 UTF-8 和字段不合法记录分别计数；`GET /api/stats.recovery` 区分 `complete` / `partial` / `missing` 并给出窗口预算。只有首次打开 ENOENT 表示缺文件；权限、短读、文件替换或读取期间变化会拒绝初始化，不展示为正常空历史。回溯狩猎同样不再把权限故障或目录路径误报为 missing_file。验证见[实施记录](docs/EDR_REMEDIATION_2026-10-28.md)，定向命令：`node --test console/recovery.test.js`。
+
+### 摄取持久化确认（2026-10-28）
+
+控制台 `/ingest`、`/ingest/falco` 和 `/ingest/events` 只有在 JSONL 写入、刷盘和关闭成功后才提交内存去重、查询和索引状态。打开文件前失败仍可重试；写入、刷盘或关闭结果不确定，或发现未以换行结束的旧尾记录时，该账本锁存 `recovery_required`，后续摄取返回 `503 code=ingest_storage_unavailable`，不删除或补写原记录。`GET /api/stats` 的 `ingest_storage.alerts/events` 返回状态及不含绝对路径的错误码；两个账本独立隔离。恢复前须停止实例并核验/修复账本，随后重启；不提供运行时绕过开关。原生 Reporter 保留未确认的 spool 项。实现及验证见[分阶段实施记录](docs/EDR_REMEDIATION_2026-10-28.md)。
+
+定向验证：`node --test console/ingest_durability.test.js`；真实 WinHTTP/Reporter/spool 联调由 CTest `edr_ingest_delivery_integration_tests` 驱动 `edr_reporter_ingest_probe`，没有该探针时独立 Node 测试明确跳过，不算联调通过。
+
+### Sysmon 生产订阅观测（2026-10-27）
+
+`user/collector_sysmon.cpp` 保留生产 pull 订阅，常驻健康计数区分订阅、等待唤醒、`EvtNext`、复位和后续交付。设置 `$env:EDR_SYSMON_TRACE='1'` 后向 stderr 输出逐次 JSONL 诊断（默认关闭），包含本次运行标识、UTC、线程、查询/flags/bookmark 和原生 EventID/EventRecordID；不输出完整 XML。生产 callback 为 null，push callback 只用于独立现场对照。通用丢弃/交付计数与扩展计数同时保留。
+
+手动工具 `scripts/sysmon_live_probe.cpp` 直接链接生产 collector，构建：`cmake --build <build> --config Release --target edr_sysmon_live_probe`（需 `BUILD_TESTING=ON`，不随默认构建运行，也不注册为 CTest）。在已具备 Sysmon 日志和读取权限的来宾中运行 `scripts/verify_sysmon_delivery.ps1`，先等待 pull/push ready 再执行显式指定的既有触发器，保存独立源查询、callback、生产 trace、完整健康快照和退出码；采集交付与 EDR-544 命中分别判定。工具不安装或重配置 Sysmon。使用命令和本机/来宾验收边界见[交付记录](docs/EDR_SYSMON_OBSERVABILITY_2026-10-27.md)。
+
+专项验证：`ctest --test-dir <build> -C Release --output-on-failure -R "sysmon_collector_pull|health_snapshot|sysmon_raw_access|sysmon_parser_contract"`。探针离线契约与 PowerShell 5.1 runner 回归分别由 `tests/sysmon_live_probe_contract_tests.py` 和 `tests/sysmon_live_runner_tests.ps1` 执行，命令见交付记录；它们不连接真实 Sysmon 来源。真实生产断点仍须来宾同窗口复验，本机注入测试通过不代表现场恢复。
 
 ### 检测窗口、父进程实例与订阅交付（2026-10-25）
 
@@ -28,7 +46,7 @@
 
 Security 4776 使用原生 Security-Auditing provider、Security channel 与 Version 0 契约。`user/ntlm_validation_detector.cpp` 按日志所属计算机与来源工作站分别聚合：60 秒内至少 12 次失败、5 个账户产生 EDR-542；达标后 120 秒内其中一个账户凭据验证成功产生 EDR-543（T1110.003，均 medium/alert）。配置 `ntlm_validation: {"enable": false}` 默认关闭，启用时还需 `enable_security_log: true` 及相应凭据验证审计策略。失败告警每来源冷却 300 秒，成功每账户每轮一次；最多 1024 来源、8192 失败观察及独立 8192 条记录去重缓存，容量淘汰在健康心跳中显示 `coverage_limited` 与累计计数。原始记录逐条交付；不把来源工作站当作 IP，也不从提供方 PID 推断行为进程。验证成功不等于已经建立登录会话。
 
-`edr.exe --ioc-scan <目录> [--ioc-scan <目录> ...] --ioc-feed <feed.json> [--ioc-report <report.jsonl>] [--ioc-processes]` 执行一次只读扫描，不启动采集器或响应。哈希由独立头 `user/ioc_sweep_sha256.h`（FIPS 180-4 流式 SHA-256）计算，复用 threat_intel 的 JSON 结构、仅匹配 sha256 类型；`--ioc-max-files` 默认 20000、`--ioc-max-dirs` 默认 10000（范围均 1..1000000），`--ioc-max-mb` 默认 64（1..4096），深度固定 8。相对根目录按当前工作目录解析，默认跳过重解析点，UNC、设备路径及 I/O 错误显式计数。`--ioc-processes` 追加运行进程映像核查（Toolhelp32 一次快照，仅 `PROCESS_QUERY_LIMITED_INFORMATION` 打开，从磁盘对映像文件哈希、非内存扫描；>64MiB 映像记为 `too_large` 未验证项，pid 0 跳过，进程数上限 4096），报告行带 `kind:"file"`/`kind:"process"` 区分，stdout 汇总含 `processes_seen`/`process_images_hashed`/`process_matches`。标准输出包含匹配数、错误数和文件/目录上限标记；达到上限的部分扫描仍返回 0，参数、情报或报告输出失败返回非零。JSONL 报告在扫描后写出；不会自动隔离或删除命中文件。
+`edr.exe --ioc-scan <目录> [--ioc-scan <目录> ...] --ioc-feed <feed.json> [--ioc-report <report.jsonl>] [--ioc-processes]` 执行一次只读扫描，不启动采集器或响应。哈希由独立头 `user/ioc_sweep_sha256.h`（FIPS 180-4 流式 SHA-256）计算，复用 threat_intel 的 JSON 结构、匹配 sha256 与 **pattern** 两类指标（`{"type":"pattern","value":"<2..512 位偶长十六进制>"}`，2026-10-25 增补）：feed 携带模式指标即自动启用内容扫描——同一遍读取在喂哈希的同时流式匹配字节模式（跨 64KiB 分块携带边界、非重叠前向，超限文件整体跳过不扫描），文件因 sha 命中或任一模式出现而入选，报告行带 `pattern_ids`（实际 sha256 仍然计算），stdout 汇总仅在 feed 含模式时追加 `pattern_indicators`/`pattern_matches`；`--ioc-max-files` 默认 20000、`--ioc-max-dirs` 默认 10000（范围均 1..1000000），`--ioc-max-mb` 默认 64（1..4096），深度固定 8。相对根目录按当前工作目录解析，默认跳过重解析点，UNC、设备路径及 I/O 错误显式计数。`--ioc-processes` 追加运行进程映像核查（Toolhelp32 一次快照，仅 `PROCESS_QUERY_LIMITED_INFORMATION` 打开，从磁盘对映像文件哈希、非内存扫描；>64MiB 映像记为 `too_large` 未验证项，pid 0 跳过，进程数上限 4096），报告行带 `kind:"file"`/`kind:"process"` 区分，stdout 汇总含 `processes_seen`/`process_images_hashed`/`process_matches`。标准输出包含匹配数、错误数和文件/目录上限标记；达到上限的部分扫描仍返回 0，参数、情报或报告输出失败返回非零。JSONL 报告在扫描后写出；不会自动隔离或删除命中文件。
 
 新增正式测试覆盖原生 XML、订阅、总线、关联、生产规则、JSONL、产品开关以及真实 IOC CLI（`edr_ioc_sweep_tests`、`edr_ioc_sweep_cli_tests`、`edr_response_triage_tests`）。Sigma 导入管道另有 CTest 门禁 `edr_sigma_pipeline_product_tests`：六个内置样例经 `scripts/sigma_to_edr.py` 转换、`validate_edr_rule` 模式校验后合并，再由 `edr_rule_lint` 验收（0 错误、0 bad_id），并含不支持构造的负例与字节确定性检查。本轮隔离构建和验证范围见[能力扩展交付记录](docs/EDR_CAPABILITIES_2026-10-24.md)。
 
@@ -208,7 +226,7 @@ set EDR_RESPONSE_COMMAND_KEY_FILE=..\response_key.txt
 
 > 仅监听本地命名管道（默认 `\\.\pipe\edr-response-v1`），仅允许 SYSTEM / Administrators，HMAC-SHA256 认证 + 命令密钥 + 重放保护。终止 / 挂起 / 恢复校验 `pid + createTime100ns` 并拒绝系统关键进程；删除文件校验 `path` + `sha256` 精确匹配，并校验 agent 自身及目标文件身份、实际 Windows / Program Files / ProgramData / Public 目录（含非 C 盘安装）；系统目录查询失败则拒绝删除。目标在审计 attempt 后被替换或新建会返回 `identity_changed` 且记录 outcome；隔离校验管理 IP 精确匹配。自动终止的快照写入在目标策略/身份核验和持久化 attempt 之后执行，失败会记录 `snapshot_failed` 并停止终止；自动删除缺少告警 SHA-256 时返回 `hash_unavailable`，不调用删除执行器。所有真实动作仍受现有显式开关控制，默认 dry-run；`outcome_unknown` 禁止盲重试。文件身份复核与最终删除之间仍有短暂并发路径竞态。
 > 控制台自身 dry-run 时，转发前核对 native 自报的 `delete_file` / `suspend` / `resume` 能力：为 `real`（配置漂移）则拒绝转发并记录 `local_only`，能力未知则返回 `native_not_ready`，确认为 `dry_run` 才转发并记录 native 结果。
-> 只读远程排查动作 `triage_processes` / `triage_connections` / `triage_file`（实现 `user/response_triage.cpp`，协议解析 `user/response_server.cpp`）：仅读取进程快照（Toolhelp32 + `PROCESS_QUERY_LIMITED_INFORMATION`，扫描上限 4096、结果上限 200）、TCP/UDP 连接表（`GetExtendedTcpTable`/`GetExtendedUdpTable`，结果上限 512）与文件只读事实（`FILE_READ_DATA|FILE_READ_ATTRIBUTES` 打开，拒绝目录 / 重解析点 / 设备与 UNC 路径，>64 MiB 返回 `file_too_large`，绝不跟随符号链接；可选 `sha256` 为期望值并返回 `hash_matched`；可选 `patterns` 为 1..8 条十六进制字节模式（每条 2..128 hex，即 1..64 字节），在同一句柄上流式做**非重叠前向**内容扫描并返回 `pattern_hits`（仅命中>0 的条目、每条计数上限 1000，扫描 I/O 失败不毁掉哈希结果、改标 `pattern_scan_failed`），用于"有字节特征但没有哈希"的响应方场景）。三类动作在 dry-run 与 real 模式下都真实执行（只读，无破坏性），不写入除响应审计账本外的任何端点状态；attempt/outcome 审计记录沿用哈希链且不干扰破坏性动作的 pending 状态，账本写入失败不阻断只读查询（响应 `audit_written:false`）。响应体有界（15 KiB 预算，超出部分置 `truncated`）。控制台提供 `GET /api/response/triage/processes?max_results=N`（1..200）、`GET /api/response/triage/connections?max_results=N`（1..512）及 `POST /api/response/triage/file`（body 为 `{path, sha256?, patterns?}`），均需 admin API key 与已启用的响应通道基础设施；只读调用不依赖破坏性动作开关。原生不可用或执行失败返回 503，保留原生 `audit_written`；控制台仅审计摘要，追加失败另标 `console_audit_written:false`。动作词表纳入 `console/response_statuses.js`，`/api/response/audit?action=triage_*` 可按动作过滤。原生回归为 CTest 目标 `edr_response_triage_tests`（含模式扫描矩阵、跨 64KiB 分块命中、计数上限与扫描失败降级），客户端与路由回归由控制台测试自动发现；CTest 另有 `edr_response_channel_integration_tests`（需 node，经 `EDR_BIN` 指向构建产物）拉起真实 `edr.exe` 做命名管道端到端验证——管道 DACL 仅允许提权 SYSTEM/管理员客户端，非提权运行时该项探测后干净跳过。控制台 UI 提供 Remote triage 页签（2026-10-25，`public/triage_panel.js`）：进程表（可选 maxResults 1..200，容忍并渲染每行 `signature` 徽标——trusted 绿 / unsigned·untrusted·revoked 红 / expired·unknown 琥珀 / not_checked 灰，字段仅在启用 `include_signature` 的代理响应中出现）、连接表（可选 maxResults 1..512）、文件核查表单（路径 + 可选期望 SHA-256 + 可选十六进制模式文本框，客户端先行校验 1..8 条、偶长 2..128，原生拒绝状态映射为人话提示），表格渲染上限 200 行、API 字符串全量转义；纯辅助函数（模式解析、徽标配色、状态文案、FILETIME 换算）经受保护导出由 `console/triage_panel.test.js` 覆盖。
+> 只读远程排查动作 `triage_processes` / `triage_connections` / `triage_file`（实现 `user/response_triage.cpp`，协议解析 `user/response_server.cpp`）：仅读取进程快照（Toolhelp32 + `PROCESS_QUERY_LIMITED_INFORMATION`，扫描上限 4096、结果上限 200）、TCP/UDP 连接表（`GetExtendedTcpTable`/`GetExtendedUdpTable`，结果上限 512）与文件只读事实（`FILE_READ_DATA|FILE_READ_ATTRIBUTES` 打开，拒绝目录 / 重解析点 / 设备与 UNC 路径，>64 MiB 返回 `file_too_large`，绝不跟随符号链接；可选 `sha256` 为期望值并返回 `hash_matched`；可选 `patterns` 为 1..8 条十六进制字节模式（每条 2..128 hex，即 1..64 字节），在同一句柄上流式做**非重叠前向**内容扫描并返回 `pattern_hits`（仅命中>0 的条目、每条计数上限 1000，扫描 I/O 失败不毁掉哈希结果、改标 `pattern_scan_failed`），用于"有字节特征但没有哈希"的响应方场景）。三类动作在 dry-run 与 real 模式下都真实执行（只读，无破坏性），不写入除响应审计账本外的任何端点状态；attempt/outcome 审计记录沿用哈希链且不干扰破坏性动作的 pending 状态，账本写入失败不阻断只读查询（响应 `audit_written:false`）。响应体有界（15 KiB 预算，超出部分置 `truncated`）。控制台提供 `GET /api/response/triage/processes?max_results=N`（1..200，追加可选 `include_signature=true|false`——按路径对每个进程做 Authenticode 验签（WinVerifyTrust，每请求至多 100 次调用，超出与无映像路径的条目报 `not_checked`），词表 `trusted`/`unsigned`/`untrusted`/`expired`/`revoked`/`unknown`/`not_checked`，仅在开启时每行携带 `signature` 字段）、`GET /api/response/triage/connections?max_results=N`（1..512，不接受该参数）及 `POST /api/response/triage/file`（body 为 `{path, sha256?, patterns?}`），均需 admin API key 与已启用的响应通道基础设施；只读调用不依赖破坏性动作开关。原生不可用或执行失败返回 503，保留原生 `audit_written`；控制台仅审计摘要，追加失败另标 `console_audit_written:false`。动作词表纳入 `console/response_statuses.js`，`/api/response/audit?action=triage_*` 可按动作过滤。原生回归为 CTest 目标 `edr_response_triage_tests`（含模式扫描矩阵、跨 64KiB 分块命中、计数上限与扫描失败降级），客户端与路由回归由控制台测试自动发现；CTest 另有 `edr_response_channel_integration_tests`（需 node，经 `EDR_BIN` 指向构建产物）拉起真实 `edr.exe` 做命名管道端到端验证——管道 DACL 仅允许提权 SYSTEM/管理员客户端，非提权运行时该项探测后干净跳过。控制台 UI 提供 Remote triage 页签（2026-10-25，`public/triage_panel.js`）：进程表（可选 maxResults 1..200，默认携带 `include_signature=true`，渲染每行 `signature` 徽标——trusted 绿 / unsigned·untrusted·revoked 红 / expired·unknown 琥珀 / not_checked 灰）、连接表（可选 maxResults 1..512）、文件核查表单（路径 + 可选期望 SHA-256 + 可选十六进制模式文本框，客户端先行校验 1..8 条、偶长 2..128，原生拒绝状态映射为人话提示），表格渲染上限 200 行、API 字符串全量转义；纯辅助函数（模式解析、徽标配色、状态文案、FILETIME 换算）经受保护导出由 `console/triage_panel.test.js` 覆盖。
 
 ### 运行测试
 
@@ -289,6 +307,9 @@ cd console && npm test                                  :: Web 控制台测试
 
 ## 相关文档
 
+- [T1/T2 再次验收（2026-10-28）](docs/EDR_ACCEPTANCE_2026-10-28.md)：功能门禁通过；独立验链发现历史数字规范化不兼容 AC28-01，综合验收暂不通过。
+- [当前项目全面审查（2026-10-28）](docs/EDR_PROJECT_AUDIT_2026-10-28.md)：摄取持久化反例、恢复与容量、SDK/打包、历史覆盖和现场验收缺口，附已实现事项排除清单。
+- [审查后的分阶段开发计划（2026-10-28）](docs/superpowers/plans/2026-10-28-edr-project-remediation.md)：任务优先级、成本、依赖、文件范围与验收标准；当前交付仅为审查和规划。
 - [未完成任务收尾验收（2026-10-24）](docs/EDR_COMPLETION_2026-10-24.md)：测试证书库接入、VM 脚本回归与当前工作区验证。
 - [显式凭据与网络保护交付记录（2026-10-23）](docs/EDR_AUTH_NETWORK_2026-10-23.md)：Security 4648、Defender 1125/1126、字段契约与验收证据。
 - [遗留收尾与工作区验收（2026-10-24）](docs/EDR_CONTINUATION_2026-10-24.md)：TLS 测试证书、VM 密码保真、来宾 TEMP 路径与探针新鲜度，以及当前回归结果。
@@ -316,7 +337,7 @@ Reporter 未确认队列容量包含单个 in-flight 项；成功只确认所发
 
 ### 事实快照
 
-最后核对：2026-10-25（由 `node scripts\readme_sync_check.js --fix` 生成）
+最后核对：2026-10-28（由 `node scripts\readme_sync_check.js --fix` 生成）
 
 | 项目 | 实际值 |
 | ---- | ------ |
@@ -327,10 +348,10 @@ Reporter 未确认队列容量包含单个 in-flight 项；成功只确认所发
 | 采集器实现文件 | 36 个（`user/collector_*.cpp`） |
 | 检测器实现文件 | 168 个（`user/*_detector.cpp`） |
 | 日志/遥测解析器 | 10 个（`user/*_parser.cpp`） |
-| 单元测试套件文件 | 252 个（`tests/*_tests.cpp`） |
-| CTest 注册目标 | 95 个：`edr_alerter_durability_tests`、`edr_audit_recovery_tests`、`edr_behavior_baseline_edge_tests`、`edr_behavior_baseline_tests`、`edr_behavior_contract_tests`、`edr_bulwark_feature_tests`、`edr_collector_runtime_health_tests`、`edr_correlation_rollup_tests`、`edr_credential_handle_delivery_tests`、`edr_critical_process_collector_tests`、`edr_dcsync_audit_tests`、`edr_defender_cfa_tests`、`edr_defender_exclusion_tests`、`edr_defender_network_protection_tests`、`edr_defender_tests`、`edr_dispatch_timing_tests`、`edr_dns_delivery_contract_tests`、`edr_dns_failure_tests`、`edr_doh_abuse_tests`、`edr_driver_protocol_tests`、`edr_endpoint_identity_tests`、`edr_etw_health_tests`、`edr_etw_tamper_tests`、`edr_event_delivery_tests`、`edr_event_log_bookmark_tests`、`edr_event_log_replay_config_tests`、`edr_fim_collector_tests`、`edr_firewall_collector_tests`、`edr_health_snapshot_tests`、`edr_health_snapshot_unit_tests`、`edr_hook_scan_collector_tests`、`edr_incident_correlation_tests`、`edr_incident_store_health_tests`、`edr_ioc_sweep_cli_tests`、`edr_ioc_sweep_tests`、`edr_listener_collector_tests`、`edr_local_account_collector_tests`、`edr_local_account_native_read_tests`、`edr_logon_success_config_tests`、`edr_logon_success_tests`、`edr_lsass_sam_collector_tests`、`edr_lsass_sam_state_tests`、`edr_lsass_snapshot_native_probe_tests`、`edr_native_tests`、`edr_net_etw_tests`、`edr_ntlm_validation_delivery_tests`、`edr_ntlm_validation_detector_tests`、`edr_ntlm_validation_load_tests`、`edr_ntlm_validation_product_tests`、`edr_privilege_escalation_contract_tests`、`edr_process_context_tests`、`edr_process_tree_observation_tests`、`edr_production_rule_lint`、`edr_quarantine_restore_native_tests`、`edr_quarantine_restore_tests`、`edr_rat_analyzer_tests`、`edr_registry_watch_snapshot_tests`、`edr_reporter_delivery_tests`、`edr_reporter_metrics_tests`、`edr_reporter_spool_config_tests`、`edr_reporter_spool_tests`、`edr_response_channel_integration_tests`、`edr_response_identity_tests`、`edr_response_stream_replay_tests`、`edr_response_triage_tests`、`edr_rule_engine_reload_tests`、`edr_rule_lint_tests`、`edr_security_audit_visibility_tests`、`edr_security_directory_access_tests`、`edr_security_explicit_credentials_tests`、`edr_security_log_contract_tests`、`edr_security_ntlm_validation_tests`、`edr_service_collector_tests`、`edr_share_collector_tests`、`edr_share_native_read_tests`、`edr_sigma_pipeline_product_tests`、`edr_syslog_forwarder_tests`、`edr_sysmon_executable_tests`、`edr_sysmon_file_delete_tests`、`edr_sysmon_parser_contract_tests`、`edr_sysmon_raw_access_product_tests`、`edr_sysmon_raw_access_tests`、`edr_sysmon_sensor_health_tests`、`edr_sysmon_tamper_tests`、`edr_sysmon_wmi_subscription_tests`、`edr_task_content_redaction_tests`、`edr_taskscheduler_runtime_tests`、`edr_telemetry_contract_tests`、`edr_telemetry_contract_unit_tests`、`edr_telemetry_delivery_integration_tests`、`edr_threat_intel_reload_tests`、`edr_threat_intel_tests`、`edr_triage_cli_tests`、`edr_triage_pack_tests`、`edr_usb_collector_tests` |
+| 单元测试套件文件 | 254 个（`tests/*_tests.cpp`） |
+| CTest 注册目标 | 99 个：`edr_alerter_durability_tests`、`edr_audit_recovery_tests`、`edr_behavior_baseline_edge_tests`、`edr_behavior_baseline_tests`、`edr_behavior_contract_tests`、`edr_bulwark_feature_tests`、`edr_collector_runtime_health_tests`、`edr_correlation_rollup_tests`、`edr_credential_handle_delivery_tests`、`edr_critical_process_collector_tests`、`edr_dcsync_audit_tests`、`edr_defender_cfa_tests`、`edr_defender_exclusion_tests`、`edr_defender_network_protection_tests`、`edr_defender_tests`、`edr_detection_delivery_pipeline_tests`、`edr_detection_window_identity_tests`、`edr_dispatch_timing_tests`、`edr_dns_delivery_contract_tests`、`edr_dns_failure_tests`、`edr_doh_abuse_tests`、`edr_driver_protocol_tests`、`edr_endpoint_identity_tests`、`edr_etw_health_tests`、`edr_etw_tamper_tests`、`edr_event_delivery_tests`、`edr_event_log_bookmark_tests`、`edr_event_log_replay_config_tests`、`edr_fim_collector_tests`、`edr_firewall_collector_tests`、`edr_health_snapshot_tests`、`edr_health_snapshot_unit_tests`、`edr_hook_scan_collector_tests`、`edr_incident_correlation_tests`、`edr_incident_store_health_tests`、`edr_ingest_delivery_integration_tests`、`edr_ioc_sweep_cli_tests`、`edr_ioc_sweep_tests`、`edr_listener_collector_tests`、`edr_local_account_collector_tests`、`edr_local_account_native_read_tests`、`edr_logon_success_config_tests`、`edr_logon_success_tests`、`edr_lsass_sam_collector_tests`、`edr_lsass_sam_state_tests`、`edr_lsass_snapshot_native_probe_tests`、`edr_native_tests`、`edr_net_etw_tests`、`edr_ntlm_validation_delivery_tests`、`edr_ntlm_validation_detector_tests`、`edr_ntlm_validation_load_tests`、`edr_ntlm_validation_product_tests`、`edr_privilege_escalation_contract_tests`、`edr_process_context_tests`、`edr_process_tree_observation_tests`、`edr_production_rule_lint`、`edr_quarantine_restore_native_tests`、`edr_quarantine_restore_tests`、`edr_rat_analyzer_tests`、`edr_registry_watch_snapshot_tests`、`edr_reporter_delivery_tests`、`edr_reporter_metrics_tests`、`edr_reporter_spool_config_tests`、`edr_reporter_spool_tests`、`edr_response_channel_integration_tests`、`edr_response_identity_tests`、`edr_response_stream_replay_tests`、`edr_response_triage_tests`、`edr_rule_engine_reload_tests`、`edr_rule_lint_tests`、`edr_security_audit_visibility_tests`、`edr_security_directory_access_tests`、`edr_security_explicit_credentials_tests`、`edr_security_log_contract_tests`、`edr_security_ntlm_validation_tests`、`edr_service_collector_tests`、`edr_share_collector_tests`、`edr_share_native_read_tests`、`edr_sigma_pipeline_product_tests`、`edr_syslog_forwarder_tests`、`edr_sysmon_collector_pull_tests`、`edr_sysmon_executable_tests`、`edr_sysmon_file_delete_tests`、`edr_sysmon_parser_contract_tests`、`edr_sysmon_raw_access_product_tests`、`edr_sysmon_raw_access_tests`、`edr_sysmon_sensor_health_tests`、`edr_sysmon_tamper_tests`、`edr_sysmon_wmi_subscription_tests`、`edr_task_content_redaction_tests`、`edr_taskscheduler_runtime_tests`、`edr_telemetry_contract_tests`、`edr_telemetry_contract_unit_tests`、`edr_telemetry_delivery_integration_tests`、`edr_threat_intel_reload_tests`、`edr_threat_intel_tests`、`edr_triage_cli_tests`、`edr_triage_pack_tests`、`edr_usb_collector_tests` |
 | 配置顶层键 | 297 个（其中嵌套配置段 181 个） |
-| 控制台 HTTP 路由 | 57 条 |
+| 控制台 HTTP 路由 | 58 条 |
 | 驱动源文件 | 13 个，变体 all / minifilter / none / wfp |
 | Agent 配置 | Cursor 38 个 / Codex 38 个；缺失镜像 0，元数据差异 0，模型/effort 问题 0，解析错误 0 |
 | 代理命令行参数 | `--baseline`、`--config`、`--console`、`--help`、`--install-service`、`--ioc-feed`、`--ioc-max-dirs`、`--ioc-max-files`、`--ioc-max-mb`、`--ioc-processes`、`--ioc-report`、`--ioc-scan`、`--out`、`--redact=off`、`--redact=on`、`--rules`、`--selftest`、`--service`、`--sysinfo`、`--triage`、`--uninstall-service`、`-h` |
@@ -357,7 +378,7 @@ Reporter 未确认队列容量包含单个 in-flight 项；成功只确认所发
 </details>
 
 <details>
-<summary>控制台 HTTP 路由清单（57 条，按鉴权角色分组）</summary>
+<summary>控制台 HTTP 路由清单（58 条，按鉴权角色分组）</summary>
 
 | 角色 | 方法 | 路由 |
 | ---- | ---- | ---- |
@@ -380,6 +401,7 @@ Reporter 未确认队列容量包含单个 in-flight 项；成功只确认所发
 | read | GET | `/api/export/events` |
 | read | GET | `/api/hunt/retro` |
 | read | GET | `/api/hunt/retro/:huntId` |
+| read | GET | `/api/hunt/retro/:huntId/export` |
 | read | GET | `/api/incidents` |
 | read | GET | `/api/incidents/:incidentId` |
 | read | GET | `/api/incidents/:incidentId/graph` |
@@ -674,7 +696,7 @@ HTTP 健康新增两组 `*_attempts/succeeded/failed/consecutive_failures/in_pro
 
 新增 CTest：`edr_sysmon_executable_tests`、`edr_defender_exclusion_tests`、`edr_lsass_sam_state_tests`、`edr_lsass_sam_collector_tests`、`edr_lsass_snapshot_native_probe_tests`、`edr_process_tree_observation_tests`、`edr_credential_handle_delivery_tests`。原生探针只检查系统元数据与自持句柄，环境不可用返回 77 并显式跳过；其余回归不访问真实 LSASS。`--selftest` 随 Sysmon/Defender 开关注入相应原生解析样例。字段、来源、审查与完整验收见[本阶段记录](docs/EDR_EVIDENCE_COVERAGE_2026-10-21.md)。
 
-_README 生成日期：2026-10-25（Sysmon 原始设备读取、严格字段契约、关联状态完整性与驱动启动阶段记录），基于当前工作目录源码整理。_
+_README 生成日期：2026-10-28（首批摄取持久化确认与有界启动恢复；保留 Sysmon 和驱动现场待验边界），基于当前工作目录源码整理。_
 
 GitLab source snapshots: use `-DEDR_IMONITOR=OFF` without the external SDK. To enable iMonitor, clone `https://github.com/wecooperate/iMonitorSDK.git` into `iMonitorSDK` and check out `3f3d8774808c16bb066aea0201f4bed3fb71ae07`. Source snapshots published through the GitLab API do not preserve local Git history or submodule entries.
 

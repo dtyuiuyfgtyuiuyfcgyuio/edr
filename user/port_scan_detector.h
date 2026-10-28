@@ -12,9 +12,12 @@
  * Counting ports per destination IP avoids browser/CDN host fan-out and
  * BitTorrent peer meshes, which open many IPs on one or two ports.
  *
- * State is a bounded, time-expiring LRU; expired destinations are swept
- * lazily on every Enrich and a key whose destinations all expire is dropped
- * so its flag resets. Enrichment is best-effort and never throws.
+ * State is a bounded, time-expiring LRU: up to the configured process-key
+ * capacity, 256 destinations per key, and 256 recent ports per destination.
+ * Expired observations are swept lazily on Enrich. Capacity eviction can discard
+ * older scan evidence when a process exceeds these bounds. Each destination
+ * rearms after its live port count falls below the threshold. Enrichment is
+ * best-effort and never throws.
  *
  * Thread-safety: no internal synchronization; only the single EventBus
  * consumer thread calls Enrich (see main.cpp).
@@ -24,7 +27,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <set>
+#include <map>
 #include <string>
 #include <unordered_map>
 
@@ -46,13 +49,13 @@ public:
 
 private:
     struct DestState {
-        std::set<uint16_t> ports;
+        std::map<uint16_t, uint64_t> portTimes100ns;
         uint64_t lastSeen100ns = 0;
+        bool flagged = false;
     };
 
     struct KeyState {
         std::unordered_map<std::string, DestState> dests;
-        bool flagged = false;
         uint64_t lastSeen100ns = 0;
     };
 
@@ -65,6 +68,9 @@ private:
     uint32_t m_windowSeconds;
     size_t m_stateCapacity;
     uint32_t m_minDistinctPorts;
+    /* Global event-time watermark drives expiry; in-window late samples are
+     * accepted without moving it backward. */
+    uint64_t m_watermark100ns = 0;
     std::unordered_map<std::string, KeyState> m_keys;
 };
 

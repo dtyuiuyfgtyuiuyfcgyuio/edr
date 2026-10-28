@@ -29,6 +29,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <memory>
 
 #include "ioc_sweep_sha256.h"
 #include "json_lite.h"
@@ -310,10 +311,12 @@ bool DecodePatternHex(const std::string& raw, std::string& normalizedHex,
 
 } /* namespace */
 
-bool LoadSha256Indicators(const std::string& feed_path,
-                          std::vector<IocSweepIndicator>& out,
-                          std::string& error) {
-    out.clear();
+bool LoadSweepIndicators(const std::string& feed_path,
+                         std::vector<IocSweepIndicator>& sha_out,
+                         std::vector<IocSweepPatternIndicator>& pattern_out,
+                         std::string& error) {
+    sha_out.clear();
+    pattern_out.clear();
     error.clear();
     if (feed_path.empty()) {
         error = "no IOC feed path given";
@@ -350,7 +353,8 @@ bool LoadSha256Indicators(const std::string& feed_path,
             return false;
         }
 
-        std::vector<IocSweepIndicator> loaded;
+        std::vector<IocSweepIndicator> shas;
+        std::vector<IocSweepPatternIndicator> patterns;
         std::set<std::string> seenPairs;
         for (const jsonlite::Value& entry : list->array) {
             if (entry.type != jsonlite::Type::Object) {
@@ -378,36 +382,66 @@ bool LoadSha256Indicators(const std::string& feed_path,
             }
             const std::string indicatorType =
                 LowerAscii(TrimAscii(type->str));
-            /* Only the sha256 subset is interesting for the sweep; other
-             * indicator types (domain, ipv4, cert_sha256, ...) are ignored. */
-            if (indicatorType != "sha256") continue;
-
-            std::string normalized;
-            if (!HexValue64(value->str, normalized)) {
-                error = "sha256 indicator '" + indicatorId +
-                        "' must contain 64 hex digits";
-                return false;
+            /* The sweep consumes sha256 and pattern entries; other indicator
+             * types (domain, ipv4, cert_sha256, ...) are ignored. */
+            if (indicatorType == "sha256") {
+                std::string normalized;
+                if (!HexValue64(value->str, normalized)) {
+                    error = "sha256 indicator '" + indicatorId +
+                            "' must contain 64 hex digits";
+                    return false;
+                }
+                /* Collapse exact duplicates; same value under different ids
+                 * is kept so the sweep merges all ids into one match. */
+                if (!seenPairs.insert(indicatorId + "|sha|" + normalized)
+                         .second)
+                    continue;
+                IocSweepIndicator indicator;
+                indicator.id = indicatorId;
+                indicator.sha256_hex = normalized;
+                shas.push_back(std::move(indicator));
+            } else if (indicatorType == "pattern") {
+                const std::string normalized = LowerAscii(TrimAscii(value->str));
+                const size_t len = normalized.size();
+                if (len < 2 || len > 512 || len % 2 != 0 ||
+                    normalized.find_first_not_of("0123456789abcdef") !=
+                        std::string::npos) {
+                    error = "pattern indicator '" + indicatorId +
+                            "' must be 2..512 even-length hex characters";
+                    return false;
+                }
+                if (!seenPairs.insert(indicatorId + "|pat|" + normalized)
+                         .second)
+                    continue;
+                IocSweepPatternIndicator indicator;
+                indicator.id = indicatorId;
+                indicator.hex = normalized;
+                patterns.push_back(std::move(indicator));
             }
-            /* Collapse exact duplicates; same value under different ids is
-             * kept so the sweep merges all ids into one match. */
-            if (!seenPairs.insert(indicatorId + "|" + normalized).second) {
-                continue;
-            }
-            IocSweepIndicator indicator;
-            indicator.id = indicatorId;
-            indicator.sha256_hex = normalized;
-            loaded.push_back(std::move(indicator));
         }
-        if (loaded.empty()) {
-            error = "IOC feed contains no sha256 indicators";
+        if (shas.empty() && patterns.empty()) {
+            error = "IOC feed contains no usable indicators";
             return false;
         }
-        out.swap(loaded);
+        sha_out.swap(shas);
+        pattern_out.swap(patterns);
         return true;
     } catch (const std::exception& e) {
         error = std::string("IOC feed parse failed: ") + e.what();
         return false;
     }
+}
+
+bool LoadSha256Indicators(const std::string& feed_path,
+                          std::vector<IocSweepIndicator>& out,
+                          std::string& error) {
+    std::vector<IocSweepPatternIndicator> ignored;
+    if (!LoadSweepIndicators(feed_path, out, ignored, error)) return false;
+    if (out.empty()) {
+        error = "IOC feed contains no sha256 indicators";
+        return false;
+    }
+    return true;
 }
 
 /* ------------------------------------------------------------------ */
@@ -610,10 +644,95 @@ bool SameFileTime(const LARGE_INTEGER& actual, const FILETIME& expected) {
            static_cast<DWORD>(actual.HighPart) == expected.dwHighDateTime;
 }
 
+/* Streaming presence matcher for hex content patterns (same carry
+ * algorithm as response_triage's ScanFileForPatterns, presence-only): each
+ * Feed() call covers the next contiguous chunk; the last (maxLen - 1)
+ * stream bytes are carried so patterns may span chunk boundaries. A pattern
+ * stops being scanned once it hits (non-overlapping forward scan). */
+class PatternMatcher {
+public:
+    explicit PatternMatcher(
+        const std::vector<IocSweepPatternIndicator>& indicators) {
+        for (const IocSweepPatternIndicator& indicator : indicators) {
+            Pattern pattern;
+            pattern.id = indicator.id;
+            pattern.bytes.reserve(indicator.hex.size() / 2);
+            for (size_t i = 0; i + 1 < indicator.hex.size(); i += 2) {
+                pattern.bytes.push_back(
+                    static_cast<unsigned char>(
+                        (HexNibble(indicator.hex[i]) << 4) |
+                        HexNibble(indicator.hex[i + 1])));
+            }
+            patterns_.push_back(std::move(pattern));
+        }
+        for (const Pattern& pattern : patterns_)
+            maxLen_ = (std::max)(maxLen_, pattern.bytes.size());
+    }
+
+    /* Feeds the next contiguous chunk of the stream. */
+    void Feed(const unsigned char* data, size_t length) {
+        if (patterns_.empty() || length == 0) return;
+        window_.assign(carry_.begin(), carry_.end());
+        window_.insert(window_.end(), data, data + length);
+        const uint64_t windowStart = consumed_ - carry_.size();
+        const uint64_t windowEnd = consumed_ + length;
+        for (Pattern& pattern : patterns_) {
+            if (pattern.hit) continue;
+            const size_t len = pattern.bytes.size();
+            uint64_t i = (std::max)(pattern.nextScanPos, windowStart);
+            for (; i + len <= windowEnd; ++i) {
+                const size_t offset = static_cast<size_t>(i - windowStart);
+                if (std::memcmp(window_.data() + offset, pattern.bytes.data(),
+                                len) == 0) {
+                    pattern.hit = true;
+                    break;
+                }
+            }
+            if (!pattern.hit) pattern.nextScanPos = i;
+        }
+        consumed_ = windowEnd;
+        const size_t tailLen = (std::min<size_t>)(maxLen_ - 1, window_.size());
+        carry_.assign(window_.end() - static_cast<std::ptrdiff_t>(tailLen),
+                      window_.end());
+    }
+
+    /* Ids of hitting patterns, in feed order. */
+    std::vector<std::string> HitIds() const {
+        std::vector<std::string> ids;
+        for (const Pattern& pattern : patterns_)
+            if (pattern.hit) ids.push_back(pattern.id);
+        return ids;
+    }
+
+    bool AnyPatternActive() const { return !patterns_.empty(); }
+
+private:
+    static unsigned char HexNibble(char c) {
+        if (c >= '0' && c <= '9') return static_cast<unsigned char>(c - '0');
+        if (c >= 'a' && c <= 'f')
+            return static_cast<unsigned char>(c - 'a' + 10);
+        return static_cast<unsigned char>(c - 'A' + 10);
+    }
+
+    struct Pattern {
+        std::string id;
+        std::vector<unsigned char> bytes;
+        bool hit = false;
+        uint64_t nextScanPos = 0;
+    };
+
+    std::vector<Pattern> patterns_;
+    size_t maxLen_ = 1;
+    uint64_t consumed_ = 0;
+    std::vector<unsigned char> carry_;
+    std::vector<unsigned char> window_;
+};
+
 HashResult HashOpenFile(HANDLE file, std::vector<uint8_t>& buffer,
                         uint64_t maxBytes,
                         const std::function<bool()>& cancelled,
-                        std::string& sha256Hex, uint64_t& bytesHashed) {
+                        std::string& sha256Hex, uint64_t& bytesHashed,
+                        PatternMatcher* matcher = nullptr) {
     iocsha256::Sha256 hasher;
     if (!hasher.valid()) return HashResult::Error;
     bytesHashed = 0;
@@ -632,6 +751,9 @@ HashResult HashOpenFile(HANDLE file, std::vector<uint8_t>& buffer,
             return HashResult::TooLarge;
         }
         if (!hasher.Update(buffer.data(), read)) return HashResult::Error;
+        /* Same single read pass feeds the running digest and the content
+         * pattern matcher (no extra I/O). */
+        if (matcher) matcher->Feed(buffer.data(), read);
         bytesHashed += read;
     }
     uint8_t digest[32];
@@ -646,7 +768,8 @@ IocSweepResult RunIocSweep(const IocSweepOptions& options,
                            const std::vector<IocSweepIndicator>& indicators,
                            const IocSweepRunOptions& run_options,
                            const std::function<bool()>& should_cancel,
-                           const std::function<void(const IocSweepMatch&)>& on_match) {
+                           const std::function<void(const IocSweepMatch&)>& on_match,
+                           const std::vector<IocSweepPatternIndicator>& pattern_indicators) {
     IocSweepResult result;
     IocSweepStats& stats = result.stats;
     if (options.max_files == 0 || options.max_directories == 0 ||
@@ -655,6 +778,10 @@ IocSweepResult RunIocSweep(const IocSweepOptions& options,
         return result;
     }
     const IndicatorIndex index = BuildIndicatorIndex(indicators);
+    /* Pattern scanning rides the same read pass when indicators exist; the
+     * matcher's stream state is per-file, so it is (re)built for every
+     * hashed file below. */
+    const bool scanPatterns = !pattern_indicators.empty();
     /* max_depth counts directory levels swept from each root: the root is at
      * depth 0 and is entered when max_depth >= 1. */
     const uint32_t maxDepth = options.max_depth;
@@ -842,8 +969,13 @@ IocSweepResult RunIocSweep(const IocSweepOptions& options,
 
             std::string sha256Hex;
             uint64_t bytesHashed = 0;
+            std::unique_ptr<PatternMatcher> fileMatcher;
+            if (scanPatterns)
+                fileMatcher = std::make_unique<PatternMatcher>(
+                    pattern_indicators);
             const HashResult hashResult = HashOpenFile(file.get(), buffer,
-                options.max_file_bytes, cancelled, sha256Hex, bytesHashed);
+                options.max_file_bytes, cancelled, sha256Hex, bytesHashed,
+                fileMatcher.get());
             if (hashResult == HashResult::Cancelled) {
                 stats.stopped_by_cancel = true;
                 return result;
@@ -866,13 +998,22 @@ IocSweepResult RunIocSweep(const IocSweepOptions& options,
             stats.files_hashed++;
 
             const auto found = index.find(sha256Hex);
-            if (found == index.end() || found->second.empty()) continue;
+            const std::vector<std::string> patternIds =
+                fileMatcher ? fileMatcher->HitIds()
+                            : std::vector<std::string>();
+            if ((found == index.end() || found->second.empty()) &&
+                patternIds.empty())
+                continue;
 
             IocSweepMatch match;
             match.path = childPath;
             match.size_bytes = actualSize;
             match.sha256_hex = sha256Hex;
-            match.ioc_ids = found->second;
+            if (found != index.end()) match.ioc_ids = found->second;
+            if (!patternIds.empty()) {
+                match.pattern_ids = patternIds;
+                stats.pattern_matches++;
+            }
             if (on_match) on_match(match);
             if (result.matches.size() < run_options.max_matches) {
                 result.matches.push_back(std::move(match));
@@ -880,6 +1021,16 @@ IocSweepResult RunIocSweep(const IocSweepOptions& options,
         }
     }
     return result;
+}
+
+IocSweepResult RunIocSweep(const IocSweepOptions& options,
+                           const std::vector<IocSweepIndicator>& indicators,
+                           const IocSweepRunOptions& run_options,
+                           const std::function<bool()>& should_cancel,
+                           const std::function<void(const IocSweepMatch&)>& on_match) {
+    /* Legacy sha-only entry point (kept overload-unambiguous in the header). */
+    return RunIocSweep(options, indicators, run_options, should_cancel,
+                       on_match, /*pattern_indicators=*/{});
 }
 
 /* ------------------------------------------------------------------ */
@@ -1154,7 +1305,17 @@ bool WriteMatchLine(FILE* file, const IocSweepMatch& match) {
         if (i != 0) line += ",";
         line += "\"" + jsonlite::escape(match.ioc_ids[i]) + "\"";
     }
-    line += "]}\n";
+    line += "]";
+    /* Pattern hits ride the same line when the feed carried patterns. */
+    if (!match.pattern_ids.empty()) {
+        line += ",\"pattern_ids\":[";
+        for (size_t i = 0; i < match.pattern_ids.size(); ++i) {
+            if (i != 0) line += ",";
+            line += "\"" + jsonlite::escape(match.pattern_ids[i]) + "\"";
+        }
+        line += "]";
+    }
+    line += "}\n";
     return fwrite(line.data(), 1, line.size(), file) == line.size() &&
            ferror(file) == 0;
 }
@@ -1212,8 +1373,10 @@ int RunIocSweepCli(const IocSweepCliOptions& cli) {
     }
 
     std::vector<IocSweepIndicator> indicators;
+    std::vector<IocSweepPatternIndicator> patternIndicators;
     std::string error;
-    if (!LoadSha256Indicators(cli.feed_path, indicators, error)) {
+    if (!LoadSweepIndicators(cli.feed_path, indicators, patternIndicators,
+                             error)) {
         std::fprintf(stderr, "[ioc-scan] feed load failed: %s\n", error.c_str());
         return 2;
     }
@@ -1227,8 +1390,10 @@ int RunIocSweepCli(const IocSweepCliOptions& cli) {
     IocSweepRunOptions runOptions;
     runOptions.max_matches = cli.max_files;
     IocSweepResult result;
+    /* A feed carrying pattern indicators simply enables the content scan
+     * (no separate CLI flag; see the header contract). */
     result = RunIocSweep(options, indicators, runOptions,
-        /*should_cancel=*/{}, /*on_match=*/{});
+        /*should_cancel=*/{}, /*on_match=*/{}, patternIndicators);
 
     /* The running-process image check rides along after the directory sweep
      * when requested; it uses the same indicator list and default options. */
@@ -1284,13 +1449,22 @@ int RunIocSweepCli(const IocSweepCliOptions& cli) {
             static_cast<unsigned long long>(processResult.matches.size()));
     }
     const IocSweepStats& stats = result.stats;
+    /* Pattern fields appear only when the feed carried patterns, keeping
+     * the sha-only summary byte-identical to the previous format. */
+    char patternTail[96] = "";
+    if (!patternIndicators.empty()) {
+        std::snprintf(patternTail, sizeof(patternTail),
+            ",\"pattern_indicators\":%zu,\"pattern_matches\":%llu",
+            patternIndicators.size(),
+            static_cast<unsigned long long>(stats.pattern_matches));
+    }
     std::printf(
         "{\"ioc_sweep\":true,\"files_seen\":%llu,\"files_hashed\":%llu,"
         "\"files_skipped_large\":%llu,\"files_skipped_reparse\":%llu,"
         "\"dirs_seen\":%llu,\"errors\":%llu,\"depth_skipped\":%llu,"
         "\"file_cap_reached\":%s,\"directory_cap_reached\":%s,"
         "\"stopped_by_cancel\":%s,"
-        "\"indicators\":%zu,\"matches\":%llu,\"matches_reported\":%zu%s}\n",
+        "\"indicators\":%zu,\"matches\":%llu,\"matches_reported\":%zu%s%s}\n",
         static_cast<unsigned long long>(stats.files_seen),
         static_cast<unsigned long long>(stats.files_hashed),
         static_cast<unsigned long long>(stats.files_skipped_large),
@@ -1304,6 +1478,7 @@ int RunIocSweepCli(const IocSweepCliOptions& cli) {
         indicators.size(),
         static_cast<unsigned long long>(result.matches.size()),
         matchesReported,
+        patternTail,
         processTail);
     std::fflush(stdout);
     return 0;

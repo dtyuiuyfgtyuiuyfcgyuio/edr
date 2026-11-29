@@ -103,6 +103,7 @@ const RESTORE_QUARANTINE_NATIVE_STATUSES = Object.freeze([
 const ISOLATE_NATIVE_STATUSES = Object.freeze([
     'isolated',
     'enable_failed',
+    'outcome_unknown',
     'policy_mismatch',
     'unavailable',
     'replay',
@@ -112,6 +113,7 @@ const ISOLATE_NATIVE_STATUSES = Object.freeze([
 const UNISOLATE_NATIVE_STATUSES = Object.freeze([
     'restored',
     'disable_failed',
+    'outcome_unknown',
     'policy_mismatch',
     'unavailable',
     'replay',

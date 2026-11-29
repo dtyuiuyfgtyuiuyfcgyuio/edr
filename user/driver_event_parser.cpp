@@ -14,8 +14,10 @@ namespace edr {
 
 bool ParseDriverEvent(const struct ::EDR_EVENT_HEADER& hdr,
                       const uint8_t* tlv, uint32_t tlvLen, Event& ev,
-                      bool& malformed) {
+                      bool& malformed, std::optional<EDR_DRIVER_LOSS_COUNTERS>* loss) {
     malformed = false;
+    if (loss) loss->reset();
+    std::optional<EDR_DRIVER_LOSS_COUNTERS> stats;
     ev = Event();
     ev.type = hdr.type;
     ev.ts100ns = hdr.ts_100ns;
@@ -41,6 +43,16 @@ bool ParseDriverEvent(const struct ::EDR_EVENT_HEADER& hdr,
             return false;
         }
         const uint8_t* value = tlv + off;
+        if (th.tag == EDR_TAG_DRIVER_LOSS_COUNTERS && hdr.type == EDR_EVT_STATS) {
+            if (th.len != sizeof(EDR_DRIVER_LOSS_COUNTERS) || stats) {
+                malformed = true;
+                return false;
+            }
+            stats.emplace();
+            std::memcpy(&*stats, value, sizeof(*stats));
+            off += th.len;
+            continue;
+        }
         const size_t units = th.len / 2; /* odd trailing byte is dropped */
         std::wstring wide(units, L'\0');
         if (units != 0) {
@@ -133,6 +145,13 @@ bool ParseDriverEvent(const struct ::EDR_EVENT_HEADER& hdr,
             ev.fields[field::kOldFilePath] =
                 WideToUtf8(wide.c_str(), wide.size());
             break;
+        case EDR_TAG_NEW_FILE_PATH:
+            if (ev.type == EDR_EVT_FILE_RENAME && th.len != 0 && th.len % sizeof(wchar_t) == 0 &&
+                wide.find(L'\0') == std::wstring::npos) {
+                auto destination = WideToUtf8(wide.c_str(), wide.size());
+                if (!destination.empty()) ev.fields[field::kNewFilePath] = std::move(destination);
+            }
+            break;
         case EDR_TAG_REG_OPERATION: {
             uint8_t op = 0;
             if (th.len >= sizeof(op)) {
@@ -146,6 +165,11 @@ bool ParseDriverEvent(const struct ::EDR_EVENT_HEADER& hdr,
         }
         off += th.len;
     }
+    if (off != tlvLen) {
+        malformed = true;
+        return false;
+    }
+    if (loss) *loss = stats;
     return true;
 }
 

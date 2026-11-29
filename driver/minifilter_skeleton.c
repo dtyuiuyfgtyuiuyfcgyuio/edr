@@ -199,11 +199,12 @@ static VOID EmitFileEvent(_In_ USHORT EventType,
  * also duplicated as OLD_FILE_PATH for context.
  */
 static VOID EmitRenameEvent(_In_reads_bytes_(OldPathBytes) const WCHAR* OldPath,
-                            _In_ USHORT OldPathBytes)
+                            _In_ USHORT OldPathBytes,
+                            _In_ BOOLEAN OldTruncated,
+                            _In_opt_ PCUNICODE_STRING Destination)
 {
     EDR_EVENT_HEADER hdr;
     EDR_TLV_BUILDER tlv;
-    BOOLEAN truncPath = FALSE;
 
     if (g_MiniQueue == NULL ||
         !EdrQueueIsEnabled(g_MiniQueue, EDR_ENABLE_FILE)) {
@@ -225,8 +226,14 @@ static VOID EmitRenameEvent(_In_reads_bytes_(OldPathBytes) const WCHAR* OldPath,
     TlvAppendUtf16(&tlv, EDR_TAG_FILE_PATH, OldPath, OldPathBytes);
     /* Also emit as OLD_FILE_PATH for explicit rename rules. */
     TlvAppendUtf16(&tlv, EDR_TAG_OLD_FILE_PATH, OldPath, OldPathBytes);
+    if (Destination != NULL && Destination->Length != 0 && Destination->Buffer != NULL) {
+        if (Destination->Length <= EDR_STR_MAX_BYTES)
+            TlvAppendUtf16(&tlv, EDR_TAG_NEW_FILE_PATH, Destination->Buffer, Destination->Length);
+        else
+            tlv.Truncated = TRUE;
+    }
 
-    if (truncPath || tlv.Truncated) {
+    if (OldTruncated || tlv.Truncated) {
         hdr.flags |= EDR_FLAG_TRUNCATED;
     }
 
@@ -349,15 +356,15 @@ EdrMiniPostCreate(_Inout_ PFLT_CALLBACK_DATA Data,
 }
 
 /*
- * Rename context: captures the old normalized path for post-op emission.
- * The new file name is not captured (it is available in the pre-op buffer
- * but the post-op may not have it safely; we emit the old path only).
+ * Rename context keeps the original path and Filter Manager's destination
+ * name reference for post-success tunneling resolution.
  */
 typedef struct _EDR_MINI_RENAME_CTX {
     ULONG CtxType; /* EDR_MINI_CTX_RENAME */
     WCHAR OldPath[EDR_STR_MAX_BYTES / sizeof(WCHAR)];
     USHORT OldPathBytes;
     BOOLEAN Truncated;
+    PFLT_FILE_NAME_INFORMATION Destination;
 } EDR_MINI_RENAME_CTX;
 
 /*
@@ -378,7 +385,6 @@ EdrMiniPreSetInfo(_Inout_ PFLT_CALLBACK_DATA Data,
     BOOLEAN truncated = FALSE;
     ULONG ruleIndex = 0;
 
-    UNREFERENCED_PARAMETER(FltObjects);
     *CompletionContext = NULL;
 
     if (Data->Iopb->MajorFunction != IRP_MJ_SET_INFORMATION) {
@@ -407,9 +413,8 @@ EdrMiniPreSetInfo(_Inout_ PFLT_CALLBACK_DATA Data,
             return FLT_PREOP_SUCCESS_NO_CALLBACK;
         }
         deleteRequested = (dispEx->Flags & FILE_DISPOSITION_DELETE) != 0;
-    } else if (Data->Iopb->Parameters.SetFileInformation.FileInformationClass ==
-               FileRenameInformation) {
-        /* File rename: capture the old path for post-op telemetry. */
+    } else if (Data->Iopb->Parameters.SetFileInformation.FileInformationClass == FileRenameInformation ||
+               Data->Iopb->Parameters.SetFileInformation.FileInformationClass == FileRenameInformationEx) {
         if (g_MiniQueue == NULL ||
             !EdrQueueIsEnabled(g_MiniQueue, EDR_ENABLE_FILE)) {
             return FLT_PREOP_SUCCESS_NO_CALLBACK;
@@ -424,27 +429,21 @@ EdrMiniPreSetInfo(_Inout_ PFLT_CALLBACK_DATA Data,
         rctx->OldPathBytes = GetFilePathNormalized(Data, rctx->OldPath,
                                                      sizeof(rctx->OldPath),
                                                      &rctx->Truncated);
-        *CompletionContext = rctx;
-        return FLT_PREOP_SUCCESS_WITH_CALLBACK;
-    } else if (Data->Iopb->Parameters.SetFileInformation.FileInformationClass ==
-               FileRenameInformationEx) {
-        /* Extended rename: same handling as basic rename. */
-        if (g_MiniQueue == NULL ||
-            !EdrQueueIsEnabled(g_MiniQueue, EDR_ENABLE_FILE)) {
-            return FLT_PREOP_SUCCESS_NO_CALLBACK;
+        const PFILE_RENAME_INFORMATION rename = Data->Iopb->Parameters.SetFileInformation.InfoBuffer;
+        const ULONG length = Data->Iopb->Parameters.SetFileInformation.Length;
+        const ULONG nameOffset = FIELD_OFFSET(FILE_RENAME_INFORMATION, FileName);
+        if (FLT_IS_IRP_OPERATION(Data) && KeGetCurrentIrql() <= APC_LEVEL && rename && length >= nameOffset &&
+            rename->FileNameLength && rename->FileNameLength <= length - nameOffset &&
+            rename->FileNameLength % sizeof(WCHAR) == 0) {
+            PFLT_FILE_NAME_INFORMATION destination = NULL;
+            if (NT_SUCCESS(FltGetDestinationFileNameInformation(FltObjects->Instance,
+                FltObjects->FileObject, rename->RootDirectory, rename->FileName, rename->FileNameLength,
+                FLT_FILE_NAME_NORMALIZED | FLT_FILE_NAME_QUERY_DEFAULT, &destination))) {
+                rctx->Destination = destination;
+            }
         }
-        EDR_MINI_RENAME_CTX* rctx = (EDR_MINI_RENAME_CTX*)ExAllocatePool2(
-            POOL_FLAG_NON_PAGED, sizeof(EDR_MINI_RENAME_CTX), EDR_POOL_TAG);
-        if (rctx == NULL) {
-            return FLT_PREOP_SUCCESS_NO_CALLBACK;
-        }
-        memset(rctx, 0, sizeof(EDR_MINI_RENAME_CTX));
-        rctx->CtxType = EDR_MINI_CTX_RENAME;
-        rctx->OldPathBytes = GetFilePathNormalized(Data, rctx->OldPath,
-                                                     sizeof(rctx->OldPath),
-                                                     &rctx->Truncated);
         *CompletionContext = rctx;
-        return FLT_PREOP_SUCCESS_WITH_CALLBACK;
+        return rctx->Destination ? FLT_PREOP_SYNCHRONIZE : FLT_PREOP_SUCCESS_WITH_CALLBACK;
     } else {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
@@ -498,17 +497,22 @@ EdrMiniPostSetInfo(_Inout_ PFLT_CALLBACK_DATA Data,
     EDR_MINI_CREATE_CTX* ctx = (EDR_MINI_CREATE_CTX*)CompletionContext;
 
     UNREFERENCED_PARAMETER(FltObjects);
-    UNREFERENCED_PARAMETER(Flags);
-
     if (ctx == NULL) {
         return FLT_POSTOP_FINISHED_PROCESSING;
     }
 
     if (ctx->CtxType == EDR_MINI_CTX_RENAME) {
-        /* Rename post-op: emit FILE_RENAME event on success. */
-        if (NT_SUCCESS(Data->IoStatus.Status) && ctx->PathBytes != 0) {
-            EmitRenameEvent(ctx->Path, ctx->PathBytes);
+        EDR_MINI_RENAME_CTX* rename = (EDR_MINI_RENAME_CTX*)CompletionContext;
+        if (!(Flags & FLTFL_POST_OPERATION_DRAINING) && NT_SUCCESS(Data->IoStatus.Status)) {
+            PCUNICODE_STRING destination = NULL;
+            PFLT_FILE_NAME_INFORMATION tunneled = NULL;
+            if (rename->Destination && NT_SUCCESS(FltGetTunneledName(Data, rename->Destination, &tunneled))) {
+                destination = tunneled ? &tunneled->Name : &rename->Destination->Name;
+            }
+            EmitRenameEvent(rename->OldPath, rename->OldPathBytes, rename->Truncated, destination);
+            if (tunneled) FltReleaseFileNameInformation(tunneled);
         }
+        if (rename->Destination) FltReleaseFileNameInformation(rename->Destination);
     } else {
         /* Delete post-op: emits accepted-delete intent only on success. */
         if (NT_SUCCESS(Data->IoStatus.Status) && ctx->PathBytes != 0) {
@@ -529,17 +533,34 @@ EdrMiniPostSetInfo(_Inout_ PFLT_CALLBACK_DATA Data,
  */
 static NTSTATUS EdrMiniUnload(_In_ FLT_FILTER_UNLOAD_FLAGS Flags)
 {
+    PDRIVER_OBJECT driverObject = g_EdrDriverObject;
+    NTSTATUS status;
+
     UNREFERENCED_PARAMETER(Flags);
+
+    if (driverObject == NULL) {
+        return g_EdrFilter == NULL ? STATUS_SUCCESS :
+               STATUS_INVALID_DEVICE_STATE;
+    }
+
+    /* Do all operations that can fail while Filter Manager still owns the
+     * filter. A non-mandatory unload can then be rejected without having
+     * irreversibly unregistered the filter first. */
+    status = EdrCommonTeardownPrepare(driverObject);
+    if (!NT_SUCCESS(status)) {
+        /* This error prevents a nonmandatory unload only. FltMgr proceeds
+         * with mandatory unloads, so retained callback state is a release
+         * blocker rather than proof that the image remains resident. */
+        return status;
+    }
 
     if (g_EdrFilter != NULL) {
         FltUnregisterFilter(g_EdrFilter);
         g_EdrFilter = NULL;
     }
     g_MiniQueue = NULL;
-    if (g_EdrDriverObject != NULL) {
-        return EdrCommonTeardown(g_EdrDriverObject);
-    }
-    return STATUS_SUCCESS;
+    g_EdrDriverObject = NULL;
+    return EdrCommonTeardownFinish(driverObject);
 }
 
 static const FLT_OPERATION_REGISTRATION g_Callbacks[] = {
@@ -549,7 +570,8 @@ static const FLT_OPERATION_REGISTRATION g_Callbacks[] = {
 };
 
 static const FLT_REGISTRATION g_FilterRegistration = {
-    sizeof(FLT_REGISTRATION), FLT_REGISTRATION_VERSION, 0, NULL,
+    sizeof(FLT_REGISTRATION), FLT_REGISTRATION_VERSION,
+    FLTFL_REGISTRATION_DO_NOT_SUPPORT_SERVICE_STOP, NULL,
     g_Callbacks, EdrMiniUnload, NULL, NULL, NULL, NULL, NULL, NULL, NULL
 };
 

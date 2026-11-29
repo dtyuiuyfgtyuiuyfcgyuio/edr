@@ -1,8 +1,24 @@
 #include "event_bus.h"
 #include <cstdio>
 #include <optional>
+#include <vector>
 
 namespace edr {
+
+size_t EventSizeBytes(const Event& ev) noexcept {
+    size_t bytes = sizeof(Event);
+    bytes += ev.source.capacity();
+    bytes += ev.processIdentity.capacity();
+    bytes += ev.parentProcessIdentity.capacity();
+    if (!ev.fields.empty()) {
+        bytes += sizeof(ev.fields);
+        for (const auto& entry : ev.fields) {
+            bytes += sizeof(entry) + entry.first.capacity() +
+                     entry.second.capacity();
+        }
+    }
+    return bytes;
+}
 
 static void AcknowledgeConsumption(const Event& event, bool accepted) noexcept {
     if (!event.onConsumed) return;
@@ -70,12 +86,10 @@ static std::string SemanticKey(const Event& ev) {
         AppendField(key, ev, field::kPpid);
         break;
     case 3:
-        AppendField(key, ev, field::kRegKey);
-        AppendField(key, ev, field::kRegValue);
-        AppendField(key, ev, field::kRegOperation);
-        AppendField(key, ev, field::kRegOldTarget);
-        AppendField(key, ev, field::kRegNewTarget);
-        break;
+        // Equal content and process identity do not identify a registry
+        // operation: the same process can repeat the same write. Providers do
+        // not share a stable per-operation identifier, so preserve both.
+        return {};
     case 4:
         AppendField(key, ev, field::kFilePath);
         break;
@@ -217,10 +231,7 @@ static std::string SemanticKey(const Event& ev) {
         AppendField(key, ev, field::kOldFilePath);
         break;
     case 51:
-        AppendField(key, ev, field::kRegKey);
-        AppendField(key, ev, field::kRegValue);
-        AppendField(key, ev, field::kRegOperation);
-        break;
+        return {}; // Registry deletes have the same occurrence ambiguity.
     case 53:
         AppendField(key, ev, field::kFirewallRuleName);
         AppendField(key, ev, field::kFirewallAction);
@@ -270,10 +281,34 @@ bool SemanticDeduplicator::IsDuplicate(const Event& ev) {
     return duplicate;
 }
 
-EventBus::EventBus(size_t capacity) : m_capacity(capacity) {}
+EventBus::EventBus(size_t capacity)
+    : EventBus(capacity, kDefaultByteCapacity, kDefaultMaxEventBytes) {}
+
+EventBus::EventBus(size_t capacity, size_t byteCapacity,
+                   size_t maxEventBytes)
+    : m_capacity(capacity),
+      m_byteCapacity(byteCapacity),
+      m_maxEventBytes(byteCapacity != 0 && maxEventBytes > byteCapacity
+                          ? byteCapacity
+                          : maxEventBytes) {}
 
 EventBus::~EventBus() {
     Stop();
+}
+
+bool EventBus::Configure(size_t capacity, size_t byteCapacity,
+                         size_t maxEventBytes) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_thread.joinable() || !m_queue.empty()) return false;
+    m_capacity = capacity;
+    m_byteCapacity = byteCapacity;
+    m_maxEventBytes = byteCapacity != 0 && maxEventBytes > byteCapacity
+                          ? byteCapacity
+                          : maxEventBytes;
+    m_pendingBytes = 0;
+    m_stats = EventBusStats{};
+    m_dropped.store(0);
+    return true;
 }
 
 void EventBus::Start(ISink* sink) {
@@ -288,6 +323,7 @@ void EventBus::Stop() {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (!m_thread.joinable()) {
             abandoned.swap(m_queue);
+            m_pendingBytes = 0;
             m_stats.abandoned += abandoned.size();
             m_dropped.fetch_add(abandoned.size());
         } else {
@@ -302,29 +338,51 @@ void EventBus::Stop() {
 }
 
 bool EventBus::Push(const Event& ev) {
+    const size_t eventBytes = EventSizeBytes(ev);
+    const bool byteLimited = m_byteCapacity != 0;
     bool dropped = false;
-    std::optional<Event> evicted;
+    bool rejectIncoming = false;
+    std::vector<Event> evicted;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (m_capacity == 0) {
+        const bool oversized =
+            (m_maxEventBytes != 0 && eventBytes > m_maxEventBytes) ||
+            (byteLimited && eventBytes > m_byteCapacity);
+        if (m_capacity == 0 || oversized) {
             m_dropped.fetch_add(1);
-            ++m_stats.overflowDropped;
+            if (m_capacity == 0) ++m_stats.overflowDropped;
+            else ++m_stats.oversizedDropped;
             dropped = true;
-            evicted = ev;
+            rejectIncoming = true;
         } else {
-            if (m_queue.size() >= m_capacity) {
-                evicted = std::move(m_queue.front().event);
+            /* Byte budget is enforced by evicting the oldest queued evidence,
+             * exactly like the entry-count budget. An event that cannot fit
+             * even in an empty queue was rejected above instead of silently
+             * truncating detector-visible fields. */
+            while (!m_queue.empty() &&
+                   (m_queue.size() >= m_capacity ||
+                    (byteLimited &&
+                     m_pendingBytes > m_byteCapacity - eventBytes))) {
+                const bool countPressure = m_queue.size() >= m_capacity;
+                evicted.push_back(std::move(m_queue.front().event));
+                m_pendingBytes -= m_queue.front().bytes;
                 m_queue.pop_front();
                 m_dropped.fetch_add(1);
-                ++m_stats.overflowDropped;
+                if (countPressure) ++m_stats.overflowDropped;
+                else ++m_stats.byteEvicted;
                 dropped = true;
             }
-            m_queue.push_back({ev, std::chrono::steady_clock::now()});
+            m_queue.push_back(
+                {ev, eventBytes, std::chrono::steady_clock::now()});
+            m_pendingBytes += eventBytes;
             if (m_queue.size() > m_stats.highWatermark)
                 m_stats.highWatermark = m_queue.size();
+            if (m_pendingBytes > m_stats.highWatermarkBytes)
+                m_stats.highWatermarkBytes = m_pendingBytes;
         }
     }
-    if (evicted) AcknowledgeConsumption(*evicted, false);
+    if (rejectIncoming) evicted.push_back(ev);
+    for (const auto& item : evicted) AcknowledgeConsumption(item, false);
     m_cv.notify_one();
     return !dropped;
 }
@@ -338,7 +396,10 @@ EventBusStats EventBus::SnapshotStats() const {
     std::lock_guard<std::mutex> lock(m_mutex);
     EventBusStats sample = m_stats;
     sample.capacity = m_capacity;
+    sample.byteCapacity = m_byteCapacity;
+    sample.maxEventBytes = m_maxEventBytes;
     sample.pending = m_queue.size();
+    sample.pendingBytes = m_pendingBytes;
     sample.dropped = m_dropped.load();
     if (!m_queue.empty()) {
         const auto age = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -349,16 +410,42 @@ EventBusStats EventBus::SnapshotStats() const {
 }
 
 void EventBus::ConsumerLoop() {
+    const auto interval = std::chrono::milliseconds(200);
+    auto nextTick = std::chrono::steady_clock::now() + interval;
     for (;;) {
+        if (std::chrono::steady_clock::now() >= nextTick) {
+            const auto elapsed = std::chrono::system_clock::now().time_since_epoch();
+            const uint64_t now100ns = 116444736000000000ULL +
+                static_cast<uint64_t>(std::chrono::duration_cast<
+                    std::chrono::nanoseconds>(elapsed).count() / 100);
+            auto idleWatermark = std::chrono::steady_clock::now();
+            {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (!m_queue.empty() && m_queue.front().enqueued < idleWatermark)
+                    idleWatermark = m_queue.front().enqueued;
+            }
+            try {
+                if (m_sink) m_sink->OnTick(now100ns, idleWatermark);
+            } catch (...) {
+                std::lock_guard<std::mutex> lock(m_mutex);
+                ++m_stats.maintenanceFailed;
+                std::fprintf(stderr, "[edr-bus] periodic maintenance failed\n");
+            }
+            nextTick = std::chrono::steady_clock::now() + interval;
+        }
         Event ev;
         {
             std::unique_lock<std::mutex> lock(m_mutex);
-            m_cv.wait(lock, [&] { return m_stop.load() || !m_queue.empty(); });
+            m_cv.wait_until(lock, nextTick,
+                [&] { return m_stop.load() || !m_queue.empty(); });
             if (m_stop.load() && m_queue.empty()) {
                 return;
             }
+            if (m_queue.empty()) continue;
+            const size_t queuedBytes = m_queue.front().bytes;
             ev = std::move(m_queue.front().event);
             m_queue.pop_front();
+            m_pendingBytes -= queuedBytes;
             m_stats.inFlight = 1;
         }
         if (m_deduplicator.IsDuplicate(ev)) {

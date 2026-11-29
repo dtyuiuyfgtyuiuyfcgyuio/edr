@@ -17,7 +17,6 @@
 namespace edr {
 namespace {
 
-constexpr size_t kQueueCapacity = 64;
 uint64_t CurrentFileTime() {
     FILETIME fileTime;
     GetSystemTimePreciseAsFileTime(&fileTime);
@@ -95,6 +94,7 @@ void AutoResponder::Enqueue(const Alert& alert) {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (m_queue.size() >= kQueueCapacity) {
             m_dropped.fetch_add(1);
+            EmitFollowUp(alert, "queue_dropped", NewRequestId());
             std::fprintf(stderr,
                 "[edr] auto-response queue full; dropping alert for rule %s\n",
                 alert.ruleId.c_str());

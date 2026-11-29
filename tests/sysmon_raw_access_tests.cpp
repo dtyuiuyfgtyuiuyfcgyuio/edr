@@ -1,4 +1,5 @@
 #include <windows.h>
+#include "audit_ledger_test_cleanup.h"
 #include <winevt.h>
 
 #include <cstdio>
@@ -147,7 +148,7 @@ static void TestQueries() {
 
 static void TestDelivery(const char* rules) {
     const std::string path = "raw-access-" + std::to_string(GetCurrentProcessId()) + ".jsonl";
-    struct Cleanup { std::string path; ~Cleanup() { DeleteFileA(path.c_str()); } } cleanup{path};
+    struct Cleanup { std::string path; ~Cleanup() { RemoveAuditLedgerTestFiles(path); } } cleanup{path};
     Alerter alerts(path, false, false);
     CHECK(alerts.Open());
     RuleEngine engine;

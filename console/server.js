@@ -18,11 +18,15 @@ const { resolveWithinBase } = require('./path_guard');
 const { TECHNIQUE_CONFIG_MAP } = require('./technique_config_map');
 const { resolveDeploymentSecurity, assertBindAllowed } = require('./deployment_security');
 const { buildProcessHunt } = require('./process_hunt');
-const { parseIocSet, runRetroHunt } = require('./retro_hunt');
+const { ProcessInventory } = require('./process_inventory');
+const { parseIocSet, runRetroHuntWindow } = require('./retro_hunt');
 const { readHuntHistory } = require('./retro_hunt_history');
 const { buildNavigatorLayer } = require('./navigator_layer');
 const { createQueryGate, LedgerQueryBusyError } = require('./query_gate');
+const { readVerifiedLedger } = require('./verified_ledger');
 const { rotateEventsFileIfNeeded, parseRotationConfig } = require('./events_rotation');
+const { csvText, stringifyCsv } = require('./csv_export');
+const { queryEvidence, readEvidenceFile } = require('./evidence_query');
 
 const LIMITS = Object.freeze({
     bodyBytes: 256 * 1024,
@@ -38,7 +42,7 @@ const LIMITS = Object.freeze({
     triageEvents: 20000,
     auditEvents: 20000,
     auditScanBytes: 16 * 1024 * 1024,
-    auditLineBytes: 64 * 1024,
+    auditLineBytes: 8 * 1024 * 1024,
     auditReadChunkBytes: 64 * 1024,
     auditVerifyBytes: 256 * 1024 * 1024,
     auditVerifyRecords: 200000,
@@ -139,6 +143,33 @@ function stableValue(value) {
 function alertCaseId(alert) {
     const identity = [alert.sourceId, alert.id || '', alert.rule, alert.timestamp, stableValue(alert.event || {})];
     return `alert-${crypto.createHash('sha256').update(JSON.stringify(identity)).digest('hex').slice(0, 32)}`;
+}
+
+function parseHistoryCursor(value) {
+    if (value === undefined) return undefined;
+    if (typeof value !== 'string' || !/^[0-9a-f]{32}$/.test(value))
+        throw new ValidationError('cursor is invalid');
+    return value;
+}
+
+function historyPage(records, limit, cursor, offset, keyOf) {
+    if (cursor !== undefined) {
+        let anchor = -1;
+        for (let index = 0; index < records.length; index++) {
+            if (keyOf(records[index]) !== cursor) continue;
+            if (anchor !== -1) return null;
+            anchor = index;
+        }
+        if (anchor === -1) return null;
+        offset = anchor + 1;
+    }
+    const page = records.slice(offset, offset + limit);
+    const nextCursor = offset + page.length < records.length ? keyOf(page.at(-1)) : null;
+    return { page, nextCursor };
+}
+
+function expiredHistoryCursor(res) {
+    return res.status(409).json({ code: 'cursor_expired', error: 'restart pagination from the first page' });
 }
 
 function isObject(value) {
@@ -327,6 +358,11 @@ function normalizeNativeAlert(input, sourceId) {
     };
     if (mitreAttack) alert.mitre_attack = mitreAttack;
     if (mitreTactic) alert.mitre_tactic = mitreTactic;
+    if (input.alert_ref !== undefined) {
+        if (!incidents.isAlertReference(input.alert_ref))
+            throw new ValidationError('alert_ref is invalid');
+        alert.alert_ref = input.alert_ref;
+    }
     return alert;
 }
 
@@ -813,7 +849,6 @@ async function lookupThreatIntel(type, value, apiKey) {
                 status: response.status,
                 cached: false,
             };
-            threatIntelCache.set(cacheKey, { data: result, timestamp: Date.now() });
             return result;
         }
         const stats = data.data?.attributes?.last_analysis_stats || {};
@@ -855,7 +890,49 @@ function createRuntime(options = {}) {
     // functions cannot be selected or configured through an HTTP request.
     const verifyLedger = options.ledgerReaders?.verifyFileStream || require('./audit_chain').verifyFileStream;
     const loadIncidentLedger = options.ledgerReaders?.loadIncidentsAsync || incidents.loadIncidentsAsync;
+    const eventHistoryCursorKey = crypto.randomBytes(32);
     const ledgerQueryGate = createQueryGate();
+    /* One verified descriptor scan per read: chain trust, retained window and
+     * returned records all come from the same snapshot, never from a cached
+     * startup read or a second tail pass. */
+    async function verifiedSnapshot(file, retainRecords, auditOptions = {}) {
+        return readVerifiedLedger(file, {
+            verifyFileStream: verifyLedger,
+            maxFileBytes: LIMITS.auditVerifyBytes,
+            maxRecordBytes: LIMITS.auditLineBytes,
+            maxRecords: LIMITS.auditVerifyRecords,
+            retainBytes: LIMITS.auditScanBytes,
+            retainRecords,
+            ...auditOptions,
+        });
+    }
+    function snapshotMetadata(loaded) {
+        return { chain_trust: loaded.chain_trust, completeness: loaded.completeness,
+            snapshot: loaded.snapshot,
+            ...(loaded.semantic_trust ? { semantic_trust: loaded.semantic_trust } : {}) };
+    }
+    function ledgerUnavailable(res, loaded) {
+        if (loaded.available) return false;
+        res.status(503).json({ error: 'ledger verification unavailable',
+            code: 'ledger_unavailable', ...snapshotMetadata(loaded) });
+        return true;
+    }
+    function snapshotHeaders(res, loaded) {
+        res.setHeader('X-EDR-Chain-Trust', loaded.chain_trust.status);
+        res.setHeader('X-EDR-History-Completeness', loaded.completeness.status);
+        if (loaded.snapshot && loaded.snapshot.id)
+            res.setHeader('X-EDR-Snapshot-Id', loaded.snapshot.id);
+    }
+    async function verifiedAlerts() {
+        const loaded = await verifiedSnapshot(files.alerts, LIMITS.alerts);
+        if (!loaded.available) return loaded;
+        const records = loaded.records.map(normalizePersistedAlert);
+        if (records.some(record => !record)) return { ...loaded, available: false,
+            chain_trust: loaded.chain_trust,
+            completeness: { status: 'unavailable', reason: 'invalid_alert_record' },
+            snapshot: loaded.snapshot };
+        return { ...loaded, records };
+    }
     const deploymentSecurity = resolveDeploymentSecurity(env);
     /* Events-ledger rotation knobs (EDR_EVENTS_ROTATE_BYTES / _KEEP). Parsed
      * once at runtime start; an invalid explicit value throws RangeError so
@@ -976,7 +1053,7 @@ function createRuntime(options = {}) {
     }).filter(Boolean);
     let events = [];
     const eventIds = new Map();
-    const processes = new Map();
+    const processes = new ProcessInventory();
     const wsClients = new Set();
     const recentAlerts = new Map();
     const alertTriage = new Map();
@@ -1286,9 +1363,13 @@ function createRuntime(options = {}) {
         } catch (error) { next(error); }
     });
 
-    app.get('/api/alerts', auth('read'), (req, res) => {
+    app.get('/api/alerts', auth('read'), async (req, res, next) => {
+        try {
         const limit = Math.min(Math.max(Number.parseInt(req.query.limit, 10) || 100, 1), LIMITS.queryLimit);
         const offset = Math.max(Number.parseInt(req.query.offset, 10) || 0, 0);
+            const cursor = parseHistoryCursor(req.query.cursor);
+            if (cursor !== undefined && req.query.offset !== undefined)
+                throw new ValidationError('cursor and offset are mutually exclusive');
         const severity = boundedString(req.query.severity, 'severity', 32);
         const rule = boundedString(req.query.rule, 'rule', 256);
         const status = boundedString(req.query.status, 'status', 32);
@@ -1302,7 +1383,11 @@ function createRuntime(options = {}) {
         if (priority && !TRIAGE_PRIORITIES.has(priority)) throw new ValidationError('priority is not supported');
         if (since && !Number.isFinite(Date.parse(since))) throw new ValidationError('since must be an ISO-8601 timestamp');
         if (until && !Number.isFinite(Date.parse(until))) throw new ValidationError('until must be an ISO-8601 timestamp');
-        let result = alerts;
+        return await ledgerQueryGate.run(async () => {
+        const loaded = await verifiedAlerts();
+        if (ledgerUnavailable(res, loaded)) return;
+        snapshotHeaders(res, loaded);
+        let result = loaded.records;
         if (severity) result = result.filter(alert => alert.severity === severity);
         if (rule) result = result.filter(alert => alert.rule === rule);
         if (status) result = result.filter(alert => triageState(alert).status === status);
@@ -1330,17 +1415,32 @@ function createRuntime(options = {}) {
             result = result.filter(alert => Date.parse(alert.timestamp) <= untilMillis);
         }
         const total = result.length;
-        const start = Math.max(0, total - offset - limit);
-        const page = result.slice(start, total - offset).reverse().map(decorateAlert);
-        res.json({ total, alerts: page });
+        const paged = historyPage([...result].reverse(), limit, cursor, offset,
+            alert => alertCaseId(alert).slice(6));
+        if (!paged) return expiredHistoryCursor(res);
+        return res.json({ total, alerts: paged.page.map(decorateAlert), next_cursor: paged.nextCursor,
+            ...snapshotMetadata(loaded) });
+        });
+        } catch (error) { return next(error); }
     });
 
-    app.get('/api/alerts/:caseId/timeline', auth('read'), (req, res, next) => {
+    app.get('/api/alerts/:caseId/timeline', auth('read'), async (req, res, next) => {
         try {
             const caseId = boundedString(req.params.caseId, 'caseId', 64, true);
-            const alert = alerts.find(item => alertCaseId(item) === caseId);
-            if (!alert) return res.status(404).json({ error: 'alert not found' });
             const limit = Math.min(Math.max(Number.parseInt(req.query.limit, 10) || 30, 1), LIMITS.queryLimit);
+            return await ledgerQueryGate.run(async () => {
+            const loaded = await verifiedAlerts();
+            if (ledgerUnavailable(res, loaded)) return;
+            const alert = loaded.records.find(item => alertCaseId(item) === caseId);
+            if (!alert) {
+                /* A truncated window cannot prove absence across full history. */
+                const incomplete = loaded.completeness.status !== 'complete';
+                return res.status(incomplete ? 503 : 404).json({
+                    error: incomplete ? 'alert lookup incomplete within retained history' : 'alert not found',
+                    code: incomplete ? 'ledger_window_incomplete' : 'alert_not_found',
+                    ...snapshotMetadata(loaded),
+                });
+            }
             const sourceEvents = events
                 .filter(event => event.sourceId === alert.sourceId)
                 .sort((left, right) => Date.parse(left.timestamp) - Date.parse(right.timestamp));
@@ -1352,7 +1452,11 @@ function createRuntime(options = {}) {
             after = after.slice(0, Math.floor(limit / 2));
             const timeline = before.concat(after)
                 .map(event => ({ ...event, summary: eventSummary(event) }));
-            return res.json({ caseId, sourceId: alert.sourceId, total: sourceEvents.length, timeline });
+            return res.json({ caseId, sourceId: alert.sourceId, total: sourceEvents.length, timeline,
+                ...snapshotMetadata(loaded),
+                /* The verified alert anchor does not authenticate the events ledger. */
+                unverified_sources: ['events'] });
+            });
         } catch (error) { return next(error); }
     });
 
@@ -1479,12 +1583,34 @@ function createRuntime(options = {}) {
         } catch (error) { return next(error); }
     });
 
+    app.get('/api/events/history', auth('read'), async (req, res, next) => {
+        try {
+            if (Object.keys(req.query).some(key => !['limit', 'cursor'].includes(key)))
+                throw new ValidationError('unknown history query parameter');
+            const limit = req.query.limit === undefined ? 200 : boundedInteger(req.query.limit, 'limit');
+            if (limit < 1 || limit > LIMITS.queryLimit) throw new ValidationError('history limit is out of range');
+            return await ledgerQueryGate.run(async () => {
+                try {
+                    const result = await require('./event_history').readEventHistory({
+                        file: files.events, keepFiles: eventsRotation.enabled ? eventsRotation.keepFiles : 0,
+                        key: eventHistoryCursorKey, cursor: req.query.cursor, limit,
+                    });
+                    return res.json(result);
+                } catch (error) {
+                    if (error.status) return res.status(error.status).json({ code: error.code, error: error.message });
+                    throw error;
+                }
+            });
+        } catch (error) { next(error); }
+    });
+
     /* Reads are post-rotation-window: this route and /api/export/events
      * serve the in-memory event ring, not the ledger files, so rotated
      * events.jsonl.N history is intentionally absent from the results. */
     app.get('/api/events', auth('read'), (req, res, next) => {
         try {
             const limit = Math.min(Math.max(Number.parseInt(req.query.limit, 10) || 200, 1), LIMITS.queryLimit);
+            const cursor = parseHistoryCursor(req.query.cursor);
             const type = boundedString(req.query.type, 'type', 128);
             const sourceId = boundedString(req.query.sourceId, 'sourceId', 256);
             const processKey = boundedString(req.query.processKey, 'processKey', 1024);
@@ -1508,8 +1634,12 @@ function createRuntime(options = {}) {
             if (until) result = result.filter(event => event.timestamp <= until);
             if (query) result = result.filter(event => eventMatchesQuery(event, query));
             const total = result.length;
-            const selected = [...result].sort((left, right) => right.timestamp.localeCompare(left.timestamp)).slice(0, limit);
-            res.json({ total, events: selected.map(event => ({ ...event, summary: eventSummary(event) })) });
+            const sorted = [...result].sort((left, right) => right.timestamp.localeCompare(left.timestamp));
+            const paged = historyPage(sorted, limit, cursor, 0, event => crypto.createHash('sha256')
+                .update(JSON.stringify(['event', event.sourceId, event.eventId])).digest('hex').slice(0, 32));
+            if (!paged) return expiredHistoryCursor(res);
+            res.json({ total, events: paged.page.map(event => ({ ...event, summary: eventSummary(event) })),
+                next_cursor: paged.nextCursor, completeness: { status: 'retained_window', includes_rotated_history: false } });
         } catch (error) { next(error); }
     });
 
@@ -1631,7 +1761,8 @@ function createRuntime(options = {}) {
             let result = [...processes.values()];
             if (sourceId) result = result.filter(process => process.sourceId === sourceId);
             result.sort((a, b) => b.lastSeen.localeCompare(a.lastSeen));
-            res.json(result.slice(0, limit));
+            const inventory = processes.metadata();
+            res.json(result.slice(0, limit).map(process => ({ ...process, inventory })));
         } catch (error) { next(error); }
     });
 
@@ -1659,12 +1790,14 @@ function createRuntime(options = {}) {
                 eventLimit: positiveInteger(req.query.eventLimit, 'eventLimit', 500, 1000),
             });
             if (!result) return res.status(404).json({ error: 'process not found' });
+            result.inventory = processes.metadata();
             return res.json(result);
         } catch (error) { return next(error); }
     });
 
     app.get('/api/process-tree', auth('read'), (_req, res) => {
-        const nodes = [...processes.values()].map(process => ({ ...process, children: [] }));
+        const inventory = processes.metadata();
+        const nodes = [...processes.values()].map(process => ({ ...process, inventory, children: [] }));
         const byKey = new Map(nodes.map(node => [node.processKey, node]));
         const roots = [];
         for (const node of nodes) {
@@ -1739,11 +1872,15 @@ function createRuntime(options = {}) {
                 });
             }
             retroHuntActive += 1;
+            const huntAbort = new AbortController();
+            const cancelHunt = () => { if (!res.writableFinished) huntAbort.abort(); };
+            res.once('close', cancelHunt);
             try {
-                /* The hunt sweeps the ACTIVE events.jsonl only, bounded by
-                 * its own max_bytes budget; rotated events.jsonl.N history
-                 * is cold and never merged into the scan. */
-                const result = await runRetroHunt({ eventsPath: files.events, iocs, maxBytes });
+                const result = await runRetroHuntWindow({
+                    eventsPath: withinDataDir(files.events),
+                    keepFiles: eventsRotation.keepFiles,
+                    iocs, maxBytes, signal: huntAbort.signal,
+                });
                 retroHuntRuns.set(result.hunt_id, result);
                 while (retroHuntRuns.size > RETRO_HUNT_HISTORY) {
                     retroHuntRuns.delete(retroHuntRuns.keys().next().value);
@@ -1758,6 +1895,7 @@ function createRuntime(options = {}) {
                 }
                 return res.json(result);
             } finally {
+                res.removeListener('close', cancelHunt);
                 retroHuntActive -= 1;
             }
         } catch (error) { return next(error); }
@@ -2412,7 +2550,7 @@ function createRuntime(options = {}) {
                 const dispatched = Boolean(error.dispatched);
                 const status = error.code === 'EDR_RESPONSE_AUDIT_UNAVAILABLE' ? 'audit_failed' :
                     (dispatched ? 'outcome_unknown' : 'native_unavailable');
-                const effectiveMode = dispatched ? 'real' : 'real';
+                const effectiveMode = 'real';
                 logger.warn('[edr-console] native response unavailable', error.message);
                 appendJsonLine(files.audit, {
                     timestamp: new Date().toISOString(), action: 'delete_file',
@@ -2505,7 +2643,8 @@ function createRuntime(options = {}) {
             const readiness = await responseClient.readiness();
             if (readiness.capabilities?.isolation_status !== 'real')
                 return res.status(503).json({ ok: false, status: 'native_not_ready' });
-            return res.json(await responseClient.isolationStatus());
+            const result = await responseClient.isolationStatus();
+            return res.status(result.status === 'state_unknown' ? 503 : 200).json(result);
         } catch (error) {
             if (error instanceof ValidationError) return next(error);
             logger.warn('[edr-console] native isolation status unavailable', error.message);
@@ -2742,20 +2881,11 @@ function createRuntime(options = {}) {
                 throw new ValidationError('status is not supported for action');
             if (since && until && since > until) throw new ValidationError('since must not be after until');
 
-            let tail;
-            try {
-                tail = await readJsonLinesTailAsync(files.audit, {
-                    maxBytes: LIMITS.auditScanBytes,
-                    maxLineBytes: LIMITS.auditLineBytes,
-                    maxRecords: LIMITS.auditEvents,
-                });
-            } catch (_) {
-                return res.status(503).json({
-                    error: 'response audit ledger unavailable',
-                    status: 'unavailable',
-                });
-            }
-            let records = tail.records.filter(isObject);
+            return await ledgerQueryGate.run(async () => {
+            const loaded = await verifiedSnapshot(files.audit, LIMITS.auditEvents, { consoleAudit: true });
+            if (ledgerUnavailable(res, loaded)) return;
+            snapshotHeaders(res, loaded);
+            let records = loaded.records.filter(isObject).reverse();
             if (action) records = records.filter(record => record.action === action);
             if (status) records = records.filter(record => record.status === status);
             if (phase) records = records.filter(record => record.phase === phase);
@@ -2769,17 +2899,11 @@ function createRuntime(options = {}) {
                 total_within_scan_window: total,
                 records: records.slice(offset, offset + limit).map(publicAuditValue),
                 has_more: offset + limit < total,
+                ...snapshotMetadata(loaded),
                 supported_statuses: action
                     ? RESPONSE_AUDIT_STATUSES_BY_ACTION[action]
                     : RESPONSE_AUDIT_STATUSES,
-                integrity: {
-                    scanned_bytes: tail.scanned_bytes,
-                    window_truncated: tail.window_truncated,
-                    malformed_count: tail.malformed_count,
-                    oversized_count: tail.oversized_count,
-                    invalid_utf8_count: tail.invalid_utf8_count,
-                    truncated_tail: tail.truncated_tail,
-                },
+            });
             });
         } catch (error) { return next(error); }
     });
@@ -2792,6 +2916,7 @@ function createRuntime(options = {}) {
             if (Object.keys(req.query).some(k=>k!=='file')) throw new ValidationError('unknown query param');
             return await ledgerQueryGate.run(async () => {
                 const result = await verifyLedger(map[file], {
+                    ...(file === 'response' ? { consoleAudit: true } : {}),
                     maxFileBytes: LIMITS.auditVerifyBytes,
                     maxRecordBytes: LIMITS.auditLineBytes,
                     maxRecords: LIMITS.auditVerifyRecords,
@@ -2889,8 +3014,31 @@ function createRuntime(options = {}) {
                 const found = loaded.incidents.find(item => item.id === incidentId);
                 if (!found) return res.status(404).json({ error: 'incident not found', integrity: loaded.integrity,
                     completeness: loaded.completeness });
+                let alertEvidence = { status: 'historical', references: [] };
+                if (found.alertRefs !== undefined) {
+                    const omitted = Math.max(0, found.alertCount - found.alertRefs.length);
+                    const alertsSnapshot = await verifiedAlerts();
+                    const trust = snapshotMetadata(alertsSnapshot);
+                    if (!alertsSnapshot.available) {
+                        alertEvidence = { status: 'unavailable', omitted, references: [], ...trust };
+                    } else {
+                        const matches = new Map(found.alertRefs.map(reference => [reference, undefined]));
+                        for (const alert of alertsSnapshot.records) {
+                            if (matches.has(alert.alert_ref))
+                                matches.set(alert.alert_ref, matches.get(alert.alert_ref) === undefined ? alert : null);
+                        }
+                        const references = [...matches].map(([reference, alert]) => alert
+                            ? { reference, status: 'retained', caseId: alertCaseId(alert),
+                                rule: alert.rule, timestamp: alert.timestamp, severity: alert.severity }
+                            : { reference, status: alert === null ? 'ambiguous' : 'not_in_window' });
+                        alertEvidence = {
+                            status: omitted || references.some(entry => entry.status !== 'retained') ? 'partial' : 'available',
+                            omitted, references, ...trust,
+                        };
+                    }
+                }
                 return res.json({ incident: found, integrity: loaded.integrity,
-                    completeness: loaded.completeness });
+                    completeness: loaded.completeness, alert_evidence: alertEvidence });
             });
         } catch (error) { return next(error); }
     });
@@ -2994,6 +3142,16 @@ function createRuntime(options = {}) {
             if (!pb) return res.status(404).json({ error: 'playbook not found' });
             const runId = crypto.randomUUID();
 
+            /* Alert evidence is read once per run from the same verified
+             * snapshot; each native dispatch site below gates on it right
+             * before any channel call (a dry-run dispatch still carries the
+             * alert identity across the pipe). */
+            const evidence = await ledgerQueryGate.run(() => verifiedAlerts());
+            if (!evidence.available) {
+                return res.status(503).json({ error: 'ledger verification unavailable',
+                    code: 'ledger_unavailable', playbookId, runId, ...snapshotMetadata(evidence) });
+            }
+
             const hostIsolationIp = hostIsolationManagementIp;
             const hostIsolationPorts = hostIsolationAllowedPorts;
 
@@ -3001,9 +3159,15 @@ function createRuntime(options = {}) {
             const missing = [];
             let hasUncertain = false;
             let hasFailed = false;
+            const requireVerifiedAlertEvidence = () => {
+                if (evidence.chain_trust.status === 'verified') return;
+                const error = new Error('real playbook execution requires verified alert evidence');
+                error.code = 'EDR_PLAYBOOK_UNTRUSTED_ALERT_EVIDENCE';
+                throw error;
+            };
 
             for (const caseId of caseIds) {
-                const alert = alerts.find(item => alertCaseId(item) === caseId);
+                const alert = evidence.records.find(item => alertCaseId(item) === caseId);
                 if (!alert) {
                     missing.push(caseId);
                     const auditMissing = {
@@ -3034,6 +3198,8 @@ function createRuntime(options = {}) {
                     let effectiveMode = 'dry_run';
                     let outcomeDetail = null;
                     let dispatched = false;
+                    let actionCallStarted = false;
+                    let untrustedEvidence = false;
                     const stepWouldBeReal = (action === 'terminate' && realTerminationEnabled) ||
                         (action === 'quarantine' && realQuarantineEnabled) ||
                         (action === 'suspend' && realSuspendEnabled) ||
@@ -3052,6 +3218,10 @@ function createRuntime(options = {}) {
                             effectiveMode = 'real';
                             outcomeDetail = { error: 'a prior playbook step was dry_run' };
                         } else if (action === 'terminate' || action === 'suspend' || action === 'resume') {
+                            /* A real-capable process action refuses unverified
+                             * evidence before even resolving the target. */
+                            if (responseFoundationEnabled && stepWouldBeReal &&
+                                evidence.chain_trust.status !== 'verified') requireVerifiedAlertEvidence();
                             const pidRaw = alert.event?.pid ?? alert.event?.ProcessId ?? valueFrom(alert.event || {}, ['pid', 'ProcessId']);
                             const pid = boundedInteger(step.target?.pid ?? pidRaw, 'target.pid');
                             if (pid === undefined || pid === 0 || pid === 4) throw new ValidationError('process target pid missing or protected');
@@ -3067,6 +3237,7 @@ function createRuntime(options = {}) {
                             const enableReal = action === 'terminate' ? realTerminationEnabled :
                                 action === 'suspend' ? realSuspendEnabled : realResumeEnabled;
                             if (responseFoundationEnabled && responseClient) {
+                                if (evidence.chain_trust.status !== 'verified') requireVerifiedAlertEvidence();
                                 try {
                                     const readiness = await responseClient.readiness();
                                     const readinessMode = readiness === true ? 'dry_run' : readiness && readiness.effective_mode;
@@ -3078,6 +3249,7 @@ function createRuntime(options = {}) {
                                             effectiveMode = 'real';
                                         } else {
                                             assertResponseAuditWritable(readiness);
+                                            actionCallStarted = true;
                                             const result = await responseClient[action]({ reason: stepReason, target });
                                             status = result.status || 'failed';
                                             effectiveMode = result.effective_mode || 'real';
@@ -3097,6 +3269,7 @@ function createRuntime(options = {}) {
                                                 effectiveMode = 'dry_run';
                                             }
                                         } else {
+                                            actionCallStarted = true;
                                             const result = await responseClient[action]({ reason: stepReason, target });
                                             if (result.effective_mode === 'dry_run' && result.ok !== false) {
                                                 status = 'native_dry_run_accepted';
@@ -3109,11 +3282,12 @@ function createRuntime(options = {}) {
                                         }
                                     }
                                 } catch (error) {
-                                    dispatched = Boolean(error.dispatched);
+                                    dispatched = actionCallStarted && Boolean(error.dispatched);
                                     status = error.code === 'EDR_RESPONSE_AUDIT_UNAVAILABLE' ? 'audit_failed' :
                                         (dispatched ? 'outcome_unknown' : (enableReal ? 'not_ready' : 'native_unavailable'));
                                     effectiveMode = enableReal ? 'real' : 'dry_run';
-                                    outcomeDetail = { error: error.message, dispatched };
+                                    outcomeDetail = { error: error.message, dispatched,
+                                        requestId: dispatched ? error.requestId : undefined };
                                 }
                             } else {
                                 if (enableReal) {
@@ -3128,6 +3302,8 @@ function createRuntime(options = {}) {
                             const alertSha = alert.event?.sha256 ?? alert.event?.hash ?? valueFrom(alert.event || {}, ['sha256', 'hash', 'Hashes']);
                             let sha = step.target?.sha256 ?? alertSha;
                             if (Array.isArray(sha)) sha = sha[0];
+                            if (realQuarantineEnabled && responseFoundationEnabled &&
+                                evidence.chain_trust.status !== 'verified') requireVerifiedAlertEvidence();
                             if (typeof sha !== 'string' || !/^[a-f0-9]{64}$/i.test(sha))
                                 throw new ValidationError('quarantine requires a SHA-256 digest');
                             const p = step.target?.path ?? alert.event?.file_path ?? alert.event?.path ?? alert.event?.image;
@@ -3142,6 +3318,7 @@ function createRuntime(options = {}) {
                                 step.target.sha256.toLowerCase() !== alertSha.toLowerCase())
                                 throw new ValidationError('target.sha256 does not match the alert');
                             if (realQuarantineEnabled && responseFoundationEnabled && responseClient) {
+                                if (evidence.chain_trust.status !== 'verified') requireVerifiedAlertEvidence();
                                 try {
                                     const readiness = await responseClient.readiness();
                                     if (readiness.capabilities?.quarantine !== 'real') {
@@ -3149,6 +3326,7 @@ function createRuntime(options = {}) {
                                         effectiveMode = 'real';
                                     } else {
                                         assertResponseAuditWritable(readiness);
+                                        actionCallStarted = true;
                                         const result = await responseClient.quarantine({ reason: stepReason, target });
                                         if (result.effective_mode !== 'real') {
                                             status = 'outcome_unknown';
@@ -3160,11 +3338,12 @@ function createRuntime(options = {}) {
                                         }
                                     }
                                 } catch (error) {
-                                    dispatched = Boolean(error.dispatched);
+                                    dispatched = actionCallStarted && Boolean(error.dispatched);
                                     status = error.code === 'EDR_RESPONSE_AUDIT_UNAVAILABLE' ? 'audit_failed' :
                                         (dispatched ? 'outcome_unknown' : 'native_unavailable');
                                     effectiveMode = 'real';
-                                    outcomeDetail = { error: error.message, dispatched };
+                                    outcomeDetail = { error: error.message, dispatched,
+                                        requestId: dispatched ? error.requestId : undefined };
                                 }
                             } else if (realQuarantineEnabled) {
                                 status = 'not_ready';
@@ -3175,10 +3354,13 @@ function createRuntime(options = {}) {
                             }
                         } else if (action === 'isolate' || action === 'unisolate') {
                             const enable = action === 'isolate';
+                            if (responseFoundationEnabled && hostIsolationEnabled &&
+                                evidence.chain_trust.status !== 'verified') requireVerifiedAlertEvidence();
                             if (!hostIsolationEnabled || !responseFoundationEnabled || !responseClient || !hostIsolationIp) {
                                 status = 'not_ready';
                                 effectiveMode = 'real';
                             } else {
+                                if (evidence.chain_trust.status !== 'verified') requireVerifiedAlertEvidence();
                                 try {
                                     const readiness = await responseClient.readiness();
                                     if (readiness.capabilities?.host_isolation !== 'real') {
@@ -3187,17 +3369,19 @@ function createRuntime(options = {}) {
                                     } else {
                                         assertResponseAuditWritable(readiness);
                                         const method = enable ? 'isolate' : 'unisolate';
+                                        actionCallStarted = true;
                                         const result = await responseClient[method]({ reason: stepReason, managementIp: hostIsolationIp, allowedPorts: hostIsolationPorts });
                                         status = result.status || (result.ok ? (enable ? 'isolated' : 'restored') : 'failed');
                                         effectiveMode = result.effective_mode || 'real';
                                         outcomeDetail = result;
                                     }
                                 } catch (error) {
-                                    dispatched = Boolean(error.dispatched);
+                                    dispatched = actionCallStarted && Boolean(error.dispatched);
                                     status = error.code === 'EDR_RESPONSE_AUDIT_UNAVAILABLE' ? 'audit_failed' :
                                         (dispatched ? 'outcome_unknown' : 'native_unavailable');
                                     effectiveMode = 'real';
-                                    outcomeDetail = { error: error.message, dispatched };
+                                    outcomeDetail = { error: error.message, dispatched,
+                                        requestId: dispatched ? error.requestId : undefined };
                                 }
                             }
                         } else {
@@ -3205,13 +3389,19 @@ function createRuntime(options = {}) {
                             effectiveMode = 'dry_run';
                         }
                     } catch (error) {
-                        if (error instanceof ValidationError) {
+                        if (error.code === 'EDR_PLAYBOOK_UNTRUSTED_ALERT_EVIDENCE') {
+                            status = 'not_ready';
+                            effectiveMode = stepWouldBeReal ? 'real' : 'dry_run';
+                            outcomeDetail = { error: error.message };
+                            untrustedEvidence = true;
+                        } else if (error instanceof ValidationError) {
                             status = 'target_invalid';
                             outcomeDetail = { error: error.message };
                         } else {
-                            dispatched = Boolean(error.dispatched);
+                            dispatched = actionCallStarted && Boolean(error.dispatched);
                             status = dispatched ? 'outcome_unknown' : 'native_unavailable';
-                            outcomeDetail = { error: error.message, dispatched };
+                            outcomeDetail = { error: error.message, dispatched,
+                                requestId: dispatched ? error.requestId : undefined };
                         }
                     }
 
@@ -3242,7 +3432,14 @@ function createRuntime(options = {}) {
                         logger.error('[edr-console] playbook outcome audit failed', error.message);
                         hasUncertain = true;
                         return res.status(503).json({ ok: false, playbookId, runId,
-                            overall: 'outcome_unknown', hasUncertain: true, missing, steps: results });
+                            code: 'playbook_outcome_audit_unavailable',
+                            error: 'playbook step outcome could not be persisted',
+                            overall: 'outcome_unknown', hasUncertain: true, missing,
+                            steps: [...results, { caseId, runId, step: stepNumber, action,
+                                status: 'outcome_unknown', effective_mode: effectiveMode,
+                                outcome_unknown: true, reason: stepReason,
+                                detail: { error: 'playbook outcome audit unavailable',
+                                    requestId: outcomeDetail?.requestId } }] });
                     }
 
                     results.push({
@@ -3257,6 +3454,13 @@ function createRuntime(options = {}) {
                         outcome_unknown: status === 'outcome_unknown',
                         detail: outcomeDetail,
                     });
+                    if (untrustedEvidence) {
+                        return res.status(503).json({ ok: false, playbookId, runId,
+                            code: 'untrusted_alert_evidence',
+                            error: 'real playbook execution requires verified alert evidence',
+                            overall: 'failed', hasUncertain: false, missing, steps: results,
+                            ...snapshotMetadata(evidence) });
+                    }
                     if (!playbooks.stepSucceeded(action, status, effectiveMode) || outcomeDetail?.ok === false) {
                         hasFailed = true;
                         break;
@@ -3274,7 +3478,7 @@ function createRuntime(options = {}) {
     });
 
     /* Export alerts as CSV */
-    app.get('/api/export/alerts', auth('read'), (req, res, next) => {
+    app.get('/api/export/alerts', auth('read'), async (req, res, next) => {
         try {
             const severity = boundedString(req.query.severity, 'severity', 32);
             const status = req.query.status ? boundedString(req.query.status, 'status', 32) : undefined;
@@ -3287,7 +3491,11 @@ function createRuntime(options = {}) {
             if (priority && !TRIAGE_PRIORITIES.has(priority)) throw new ValidationError('priority is not supported');
             if (since && !Number.isFinite(Date.parse(since))) throw new ValidationError('since must be an ISO-8601 timestamp');
             if (until && !Number.isFinite(Date.parse(until))) throw new ValidationError('until must be an ISO-8601 timestamp');
-            let filtered = alerts;
+            return await ledgerQueryGate.run(async () => {
+            const loaded = await verifiedAlerts();
+            if (ledgerUnavailable(res, loaded)) return;
+            snapshotHeaders(res, loaded);
+            let filtered = loaded.records;
             if (severity) filtered = filtered.filter(alert => alert.severity === severity);
             if (status) filtered = filtered.filter(alert => triageState(alert).status === status);
             if (assignee) filtered = filtered.filter(alert => triageState(alert).assignee === assignee);
@@ -3318,12 +3526,13 @@ function createRuntime(options = {}) {
                     (mitreTactics(alert) || []).join('; '),
                     (mitreTechniques(alert) || []).join('; '),
                     summary,
-                ].map(value => `"${String(value).replace(/"/g, '""')}"`);
+                ].map(csvText);
             });
-            const csv = '\uFEFF' + columns.join(',') + '\n' + rows.map(row => row.join(',')).join('\n');
+            const csv = stringifyCsv(columns, rows);
             res.setHeader('Content-Type', 'text/csv; charset=utf-8');
             res.setHeader('Content-Disposition', 'attachment; filename="edr_alerts_export.csv"');
             res.send(csv);
+            });
         } catch (error) { next(error); }
     });
 
@@ -3359,8 +3568,8 @@ function createRuntime(options = {}) {
                 event.sourceId || '',
                 event.processKey || '',
                 eventSummary(event),
-            ].map(value => `"${String(value).replace(/"/g, '""')}"`));
-            const csv = '\uFEFF' + columns.join(',') + '\n' + rows.map(row => row.join(',')).join('\n');
+            ].map(csvText));
+            const csv = stringifyCsv(columns, rows);
             res.setHeader('Content-Type', 'text/csv; charset=utf-8');
             res.setHeader('Content-Disposition', 'attachment; filename="edr_events_export.csv"');
             res.send(csv);
@@ -3549,8 +3758,9 @@ function createRuntime(options = {}) {
                     return res.status(503).json({ error: 'rule catalog is not valid JSON' });
                 }
             }
-            let catalogRules = Array.isArray(coverageCache.doc?.rules)
+            const allCatalogRules = Array.isArray(coverageCache.doc?.rules)
                 ? coverageCache.doc.rules.filter(isObject) : [];
+            let catalogRules = allCatalogRules;
             // severity/tactic filters act on catalog side (operator slice of deployed rules)
             if (severity) {
                 catalogRules = catalogRules.filter(rule => rule.severity === severity);
@@ -3575,7 +3785,9 @@ function createRuntime(options = {}) {
 
             const bySeverity = {};
             const tacticsMap = new Map(); /* tactic -> Map(technique -> [ruleId]) */
-            const knownTechniques = new Set();
+            const knownTechniques = new Set(allCatalogRules.flatMap(rule =>
+                Array.isArray(rule.mitre_attack)
+                    ? rule.mitre_attack.filter(technique => typeof technique === 'string') : []));
             const unmappedRules = [];
             for (const rule of catalogRules) {
                 if (typeof rule.id !== 'string') continue;
@@ -3589,7 +3801,6 @@ function createRuntime(options = {}) {
                     unmappedRules.push(rule.id);
                     continue;
                 }
-                for (const technique of attack) knownTechniques.add(technique);
                 const tacticsForRule = tacticList.length ? tacticList : ['Unmapped'];
                 const techniquesForRule = attack.length ? attack : ['(tactic-level only)'];
                 for (const tac of tacticsForRule) {
@@ -3630,8 +3841,8 @@ function createRuntime(options = {}) {
                     ...referenceGaps.map(t => ['referenceGap', t]),
                 ];
                 const limited = combined.slice(0, LIMITS.queryLimit);
-                const rows = limited.map(row => row.map(v => `"${String(v).replace(/"/g, '""')}"`).join(','));
-                const csv = '\uFEFF' + columns.join(',') + '\n' + rows.join('\n');
+                const rows = limited.map(row => row.map(csvText));
+                const csv = stringifyCsv(columns, rows);
                 res.setHeader('Content-Type', 'text/csv; charset=utf-8');
                 res.setHeader('Content-Disposition', 'attachment; filename="coverage_export.csv"');
                 return res.send(csv);
@@ -3694,8 +3905,9 @@ function createRuntime(options = {}) {
                     return res.status(503).json({ error: 'rule catalog is not valid JSON' });
                 }
             }
-            let catalogRules = Array.isArray(coverageCache.doc?.rules)
+            const allCatalogRules = Array.isArray(coverageCache.doc?.rules)
                 ? coverageCache.doc.rules.filter(isObject) : [];
+            let catalogRules = allCatalogRules;
             if (severity) {
                 catalogRules = catalogRules.filter(rule => rule.severity === severity);
             }
@@ -3713,21 +3925,21 @@ function createRuntime(options = {}) {
             }
             const firedCatalogIds = new Set(
                 effectiveAlerts.map(alert => alert.rule).filter(rule => catalogIdSet.has(rule)));
+            // Reference gaps are catalog-wide facts. Applying severity/tactic
+            // filters before this set is built would turn techniques covered
+            // by excluded rules into false global gaps.
             const knownTechniques = new Set();
-            for (const rule of catalogRules) {
-                const attack = Array.isArray(rule.mitre_attack) ? rule.mitre_attack.filter(t => typeof t === 'string') : [];
-                for (const technique of attack) knownTechniques.add(technique);
-            }
-            const referenceGaps = REFERENCE_TECHNIQUES.filter(technique => !knownTechniques.has(technique));
-            const neverFired = catalogIds.filter(id => !firedCatalogIds.has(id));
             const techniqueToRuleIds = new Map();
-            for (const rule of catalogRules) {
+            for (const rule of allCatalogRules) {
                 const attack = Array.isArray(rule.mitre_attack) ? rule.mitre_attack.filter(t => typeof t === 'string') : [];
                 for (const technique of attack) {
+                    knownTechniques.add(technique);
                     if (!techniqueToRuleIds.has(technique)) techniqueToRuleIds.set(technique, []);
                     techniqueToRuleIds.get(technique).push(rule.id);
                 }
             }
+            const referenceGaps = REFERENCE_TECHNIQUES.filter(technique => !knownTechniques.has(technique));
+            const neverFired = catalogIds.filter(id => !firedCatalogIds.has(id));
             // Gap items reuse referenceGaps + neverFired aggregation concept:
             // primary source is referenceGaps (technique blind spots); ruleIds are catalog rules covering that technique.
             const gaps = referenceGaps.map(technique => {
@@ -3741,16 +3953,26 @@ function createRuntime(options = {}) {
             });
             // Also expose neverFired rule-centric gaps as additional rows for completeness (technique derived from rule)
             // but keep export stable: sorted by technique, limited by LIMITS.queryLimit
+            const neverFiredRows = catalogRules
+                .filter(rule => typeof rule.id === 'string' && neverFired.includes(rule.id))
+                .map(rule => ({
+                    rowType: 'never_fired',
+                    technique: Array.isArray(rule.mitre_attack)
+                        ? rule.mitre_attack.filter(value => typeof value === 'string').join(';') : '',
+                    configKey: '',
+                    detector: '',
+                    ruleIds: '',
+                    ruleId: rule.id,
+                }));
+            const exportRows = [
+                ...gaps.map(item => ({ rowType: 'reference_gap', ...item, ruleIds: (item.ruleIds || []).join(';'), ruleId: '' })),
+                ...neverFiredRows,
+            ];
             const limited = gaps.slice(0, LIMITS.queryLimit);
             if (effectiveFormat === 'csv') {
-                const columns = ['technique', 'configKey', 'detector', 'ruleIds'];
-                const rows = limited.map(item => [
-                    item.technique || '',
-                    item.configKey || '',
-                    item.detector || '',
-                    (item.ruleIds || []).join(';'),
-                ].map(value => `"${String(value).replace(/"/g, '""')}"`).join(','));
-                const csv = '\uFEFF' + columns.join(',') + '\n' + rows.join('\n');
+                const columns = ['rowType', 'technique', 'configKey', 'detector', 'ruleIds', 'ruleId'];
+                const rows = exportRows.slice(0, LIMITS.queryLimit).map(item => columns.map(column => csvText(item[column])));
+                const csv = stringifyCsv(columns, rows);
                 res.setHeader('Content-Type', 'text/csv; charset=utf-8');
                 res.setHeader('Content-Disposition', 'attachment; filename="gaps_export.csv"');
                 return res.send(csv);
@@ -3787,7 +4009,7 @@ function createRuntime(options = {}) {
     });
 
     /* Evidence browsing — read-only, never triggers response actions. */
-    app.get('/api/evidence', auth('read'), (req, res, next) => {
+    app.get('/api/evidence', auth('read'), async (req, res, next) => {
         try {
             exactKeys(req.query, ['requestId', 'rule', 'severity', 'since', 'until', 'limit', 'offset'], 'query');
             const requestIdFilter = boundedString(req.query.requestId, 'requestId', 256);
@@ -3797,120 +4019,84 @@ function createRuntime(options = {}) {
             const untilRaw = boundedString(req.query.until, 'until', 64);
             if (sinceRaw && !Number.isFinite(Date.parse(sinceRaw))) throw new ValidationError('since must be an ISO-8601 timestamp');
             if (untilRaw && !Number.isFinite(Date.parse(untilRaw))) throw new ValidationError('until must be an ISO-8601 timestamp');
-            const limit = Math.min(Math.max(Number.parseInt(req.query.limit, 10) || 100, 1), LIMITS.queryLimit);
-            const offset = Math.max(Number.parseInt(req.query.offset, 10) || 0, 0);
-            const dedup = new Map();
-            for (const alert of alerts) {
-                const requestId = parseEvidenceRequestId(alert);
-                if (!requestId) continue;
-                if (dedup.has(requestId)) continue;
-                dedup.set(requestId, {
-                    requestId,
-                    rule: alert.rule || '',
-                    severity: alert.severity || '',
-                    timestamp: alert.timestamp || '',
-                });
+            const parseEvidencePage = (value, name, fallback, min) => {
+                if (value === undefined) return fallback;
+                if (typeof value !== 'string' || !/^\d+$/.test(value)) throw new ValidationError(`${name} must be a non-negative integer`);
+                const parsed = Number(value);
+                if (!Number.isSafeInteger(parsed) || parsed < min) throw new ValidationError(`${name} is out of range`);
+                return parsed;
+            };
+            const limit = Math.min(parseEvidencePage(req.query.limit, 'limit', 100, 1), LIMITS.queryLimit);
+            const offset = parseEvidencePage(req.query.offset, 'offset', 0, 0);
+            const loaded = await ledgerQueryGate.run(() => queryEvidence({
+                directory: evidenceDir,
+                alerts: alerts.map(alert => ({
+                    requestId: parseEvidenceRequestId(alert),
+                    rule: alert.rule,
+                    severity: alert.severity,
+                    timestamp: alert.timestamp,
+                })),
+                requestIdFilter,
+                ruleFilter,
+                severityFilter,
+                sinceMillis: sinceRaw ? Date.parse(sinceRaw) : undefined,
+                untilMillis: untilRaw ? Date.parse(untilRaw) : undefined,
+                limit,
+                offset,
+                maxDirectories: 200000,
+                maxBytes: 64 * 1024 * 1024,
+                maxManifestBytes: EVIDENCE_MAX_BYTES,
+            }));
+            return res.status(loaded.complete ? 200 : 206).json(loaded);
+        } catch (error) {
+            if (error && ['EACCES', 'EPERM', 'EIO', 'evidence_manifest_invalid', 'evidence_manifest_too_large',
+                'evidence_query_changed', 'evidence_query_io_error', 'evidence_query_reparse_point'].includes(error.code)) {
+                return res.status(503).json({ error: 'evidence query is incomplete', code: error.code });
             }
-            try {
-                if (fs.existsSync(evidenceDir)) {
-                    const entries = fs.readdirSync(evidenceDir, { withFileTypes: true });
-                    for (const entry of entries) {
-                        if (!entry.isDirectory()) continue;
-                        const name = entry.name.toLowerCase();
-                        if (!REQUEST_ID_RE.test(name)) continue;
-                        if (dedup.has(name)) continue;
-                        let rule = '';
-                        let severity = '';
-                        let timestamp = '';
-                        try {
-                            const target = evidenceFilePathWithinBase(evidenceDir, name, 'manifest.json');
-                            if (fs.existsSync(target)) {
-                                const lstat = fs.lstatSync(target);
-                                if (!lstat.isSymbolicLink() && lstat.isFile() && lstat.size <= EVIDENCE_MAX_BYTES) {
-                                    const raw = fs.readFileSync(target, 'utf8');
-                                    const doc = JSON.parse(raw);
-                                    if (doc && doc.schema === 'edr.snapshot.manifest.v1') {
-                                        if (typeof doc.ruleId === 'string') rule = doc.ruleId;
-                                        if (typeof doc.severity === 'string') severity = doc.severity;
-                                        if (typeof doc.generatedAt === 'string') timestamp = doc.generatedAt;
-                                    }
-                                }
-                            }
-                        } catch (_) {}
-                        dedup.set(name, { requestId: name, rule, severity, timestamp });
-                    }
-                }
-            } catch (_) {}
-            let evidence = [...dedup.values()].sort((left, right) =>
-                String(right.timestamp || '').localeCompare(String(left.timestamp || '')));
-            if (requestIdFilter) {
-                const needle = requestIdFilter.toLowerCase();
-                evidence = evidence.filter(item => String(item.requestId || '').toLowerCase().includes(needle));
-            }
-            if (ruleFilter) {
-                const needle = ruleFilter.toLowerCase();
-                evidence = evidence.filter(item => String(item.rule || '').toLowerCase().includes(needle));
-            }
-            if (severityFilter) evidence = evidence.filter(item => item.severity === severityFilter);
-            if (sinceRaw) {
-                const sinceMillis = Date.parse(sinceRaw);
-                evidence = evidence.filter(item => Number.isFinite(Date.parse(item.timestamp || '')) && Date.parse(item.timestamp) >= sinceMillis);
-            }
-            if (untilRaw) {
-                const untilMillis = Date.parse(untilRaw);
-                evidence = evidence.filter(item => Number.isFinite(Date.parse(item.timestamp || '')) && Date.parse(item.timestamp) <= untilMillis);
-            }
-            const total = evidence.length;
-            const paged = evidence.slice(offset, offset + limit);
-            return res.json({ total, limit, offset, evidence: paged });
-        } catch (error) { return next(error); }
+            return next(error);
+        }
     });
 
-    app.get('/api/evidence/:requestId/manifest', auth('read'), (req, res, next) => {
+    const handleEvidenceFileError = (error, res, next) => {
+        if (error && error.code === 'ENOENT') return res.status(404).json({ error: 'evidence not found' });
+        if (error && error.code === 'evidence_file_too_large')
+            return res.status(413).json({ error: 'file exceeds 8MB limit' });
+        if (error && ['EACCES', 'EPERM', 'EIO', 'evidence_manifest_invalid', 'evidence_query_changed',
+            'evidence_query_io_error', 'evidence_query_reparse_point'].includes(error.code)) {
+            return res.status(503).json({ error: 'evidence query is incomplete', code: error.code });
+        }
+        return next(error);
+    };
+
+    app.get('/api/evidence/:requestId/manifest', auth('read'), async (req, res, next) => {
         try {
             exactKeys(req.query, [], 'query');
             const requestId = validateRequestIdParam(req.params.requestId);
-            const manifestPath = evidenceFilePathWithinBase(evidenceDir, requestId, 'manifest.json');
-            let stat;
-            try { stat = fs.lstatSync(manifestPath); } catch (_) {
-                return res.status(404).json({ error: 'evidence not found' });
-            }
-            if (stat.isSymbolicLink()) return res.status(400).json({ error: 'symbolic link is not allowed' });
-            if (!stat.isFile()) return res.status(404).json({ error: 'evidence not found' });
-            if (stat.size > EVIDENCE_MAX_BYTES) return res.status(413).json({ error: 'file exceeds 8MB limit' });
-            const raw = fs.readFileSync(manifestPath, 'utf8');
+            const raw = await readEvidenceFile({ directory: evidenceDir, requestId, fileName: 'manifest.json', maxBytes: EVIDENCE_MAX_BYTES });
             let doc;
-            try { doc = JSON.parse(raw); } catch (_) {
-                return res.status(500).json({ error: 'manifest is not valid JSON' });
+            try { doc = JSON.parse(raw.toString('utf8')); } catch (_) {
+                return res.status(503).json({ error: 'manifest is not valid JSON', code: 'evidence_manifest_invalid' });
             }
             if (!doc || doc.schema !== 'edr.snapshot.manifest.v1') {
-                return res.status(500).json({ error: 'manifest schema mismatch' });
+                return res.status(503).json({ error: 'manifest schema mismatch', code: 'evidence_manifest_invalid' });
             }
             return res.json(doc);
-        } catch (error) { return next(error); }
+        } catch (error) { return handleEvidenceFileError(error, res, next); }
     });
 
-    app.get('/api/evidence/:requestId/file', auth('read'), (req, res, next) => {
+    app.get('/api/evidence/:requestId/file', auth('read'), async (req, res, next) => {
         try {
             const requestId = validateRequestIdParam(req.params.requestId);
             exactKeys(req.query, ['file'], 'query');
             const fileName = boundedString(req.query.file, 'file', 64, true);
             if (!evidenceAllowedFile(fileName)) throw new ValidationError('file must be one of snapshot.txt, process_tree.json, alert.json, response.json, manifest.json');
-            const filePath = evidenceFilePathWithinBase(evidenceDir, requestId, fileName);
-            let stat;
-            try { stat = fs.lstatSync(filePath); } catch (_) {
-                return res.status(404).json({ error: 'evidence not found' });
-            }
-            if (stat.isSymbolicLink()) return res.status(400).json({ error: 'symbolic link is not allowed' });
-            if (!stat.isFile()) return res.status(404).json({ error: 'evidence not found' });
-            if (stat.size > EVIDENCE_MAX_BYTES) return res.status(413).json({ error: 'file exceeds 8MB limit' });
-            const data = fs.readFileSync(filePath);
+            const data = await readEvidenceFile({ directory: evidenceDir, requestId, fileName, maxBytes: EVIDENCE_MAX_BYTES });
             const contentType = fileName.endsWith('.json') ? 'application/json; charset=utf-8' : 'text/plain; charset=utf-8';
             res.setHeader('Content-Type', contentType);
             res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
-            res.setHeader('Content-Length', String(stat.size));
+            res.setHeader('Content-Length', String(data.length));
             return res.send(data);
-        } catch (error) { return next(error); }
+        } catch (error) { return handleEvidenceFileError(error, res, next); }
     });
 
     /* Threat Intelligence lookup */

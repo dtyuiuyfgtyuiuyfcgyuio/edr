@@ -83,6 +83,16 @@ void TestDriverQueueCounterAppearsOnlyAfterStatsObservation() {
     edr::ObserveDriverStatsHealth(health, EDR_EVT_STATS, 3u); // observable wrap
     sample = health.Snapshot();
     CRH_CHECK(sample.counters.at("kernel_queue_dropped") == 3u);
+    CRH_CHECK(sample.counters.count("kernel_queue_corrupt_slots") == 0);
+    health.ObserveKernelLossCounters(EDR_DRIVER_LOSS_COUNTERS{2, 6});
+    sample = health.Snapshot();
+    CRH_CHECK(sample.counters.at("kernel_queue_corrupt_slots") == 2u);
+    CRH_CHECK(sample.counters.at("kernel_policy_pin_failures") == 6u);
+    CRH_CHECK(sample.counters.at("kernel_queue_dropped") == 3u);
+    health.ResetKernelStats();
+    sample = health.Snapshot();
+    CRH_CHECK(sample.counters.count("kernel_queue_corrupt_slots") == 0);
+    CRH_CHECK(sample.counters.count("kernel_queue_dropped") == 0);
 }
 
 void TestRuntimeHealthSeparatesSubmissionFromOverflow() {

@@ -93,7 +93,7 @@ test('GET /api/process-hunt returns only the same-source root subtree with HTTP 
     const mcpCalls = [];
     const mcpHandlers = buildHandlers({
         retrying: operation => operation(),
-        get: async (pathname, { query }) => {
+        get: async (pathname, { query = {} } = {}) => {
             mcpCalls.push({ pathname, query });
             const search = new URLSearchParams();
             for (const [name, value] of Object.entries(query)) search.set(name, String(value));
@@ -113,6 +113,8 @@ test('GET /api/process-hunt returns only the same-source root subtree with HTTP 
     assert.equal(mcpResult.truncated, true);
     assert.deepEqual(mcpResult.reasons, ['node_limit', 'event_limit']);
     assert.deepEqual(mcpResult.completeness, { scope: 'retained_window', status: 'partial' });
+    const mcpTree = await mcpHandlers.edr_process_tree({ max_nodes: 2 });
+    assert.deepEqual(mcpTree.roots[0].inventory, { retained: 5, evicted: 0, truncated: false });
 });
 
 test('GET /api/process-hunt requires read auth and an existing exact process key', async t => {

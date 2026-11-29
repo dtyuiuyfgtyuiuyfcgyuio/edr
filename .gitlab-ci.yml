@@ -1,0 +1,68 @@
+stages:
+  - verify
+
+windows-release:
+  stage: verify
+  tags:
+    - windows
+  timeout: 1h
+  parallel:
+    matrix:
+      - EDR_CI_IMONITOR: "OFF"
+        GIT_SUBMODULE_STRATEGY: none
+      - EDR_CI_IMONITOR: "ON"
+        GIT_SUBMODULE_STRATEGY: normal
+  script:
+    - powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ci_windows.ps1 -BuildDir build-ci -IMonitor $env:EDR_CI_IMONITOR
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths:
+      - build-ci/acceptance-*/
+      - build-ci/Testing/Temporary/
+      - build-ci/edr.exe
+      - build-ci/edr_guard.exe
+      - build-ci/edr_rule_lint.exe
+      - build-ci/edr_alert_chain_probe.exe
+      - build-ci/edr_incident_chain_probe.exe
+      - build-ci/edr_reporter_ingest_probe.exe
+      - build-ci/edr_native_tests.exe
+      - build-ci/edr_sysmon_live_probe.exe
+      - build-ci-driver/driver/edrdrv.sys
+      - build-ci/CMakeCache.txt
+      - build-ci/build.ninja
+      - build-ci-driver/CMakeCache.txt
+
+windows-release-acceptance:
+  stage: verify
+  tags:
+    - windows
+  when: manual
+  allow_failure: false
+  timeout: 1h
+  parallel:
+    matrix:
+      - EDR_CI_IMONITOR: "OFF"
+        GIT_SUBMODULE_STRATEGY: none
+      - EDR_CI_IMONITOR: "ON"
+        GIT_SUBMODULE_STRATEGY: normal
+  script:
+    - powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/ci_windows.ps1 -BuildDir build-ci-acceptance -IMonitor $env:EDR_CI_IMONITOR -RequireNativeResponse
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths:
+      - build-ci-acceptance/acceptance-*/
+      - build-ci-acceptance/Testing/Temporary/
+      - build-ci-acceptance/edr.exe
+      - build-ci-acceptance/edr_guard.exe
+      - build-ci-acceptance/edr_rule_lint.exe
+      - build-ci-acceptance/edr_alert_chain_probe.exe
+      - build-ci-acceptance/edr_incident_chain_probe.exe
+      - build-ci-acceptance/edr_reporter_ingest_probe.exe
+      - build-ci-acceptance/edr_native_tests.exe
+      - build-ci-acceptance/edr_sysmon_live_probe.exe
+      - build-ci-acceptance-driver/driver/edrdrv.sys
+      - build-ci-acceptance/CMakeCache.txt
+      - build-ci-acceptance/build.ninja
+      - build-ci-acceptance-driver/CMakeCache.txt

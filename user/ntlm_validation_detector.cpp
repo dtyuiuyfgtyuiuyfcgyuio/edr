@@ -2,6 +2,7 @@
 
 #define NOMINMAX
 #include <windows.h>
+#include "credential_identity.h"
 
 #include <algorithm>
 #include <cwctype>
@@ -19,8 +20,6 @@ constexpr uint64_t kSuccessWindow100ns = 120ULL * kTicksPerSecond;
 constexpr uint64_t kFailureCooldown100ns = 300ULL * kTicksPerSecond;
 constexpr size_t kMinFailureCount = 12;
 constexpr size_t kMinDistinctAccounts = 5;
-constexpr size_t kMaxIdentityCharacters = 256;
-constexpr size_t kMaxInputBytes = 4096;
 constexpr size_t kMaxSeenRecordIds = 8192;
 
 const std::string& FieldValue(const Event& event, const char* key) {
@@ -34,47 +33,7 @@ std::string JoinKey(const std::string& left, const std::string& right) {
            std::to_string(right.size()) + ":" + right;
 }
 
-bool NormalizeIdentity(const std::string& value, std::string& normalized) {
-    normalized.clear();
-    if (value.empty() || value.size() > kMaxInputBytes) return false;
-    const int required = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
-        value.data(), static_cast<int>(value.size()), nullptr, 0);
-    if (required <= 0 || required > static_cast<int>(kMaxInputBytes))
-        return false;
-    std::wstring wide(static_cast<size_t>(required), L'\0');
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, value.data(),
-            static_cast<int>(value.size()), &wide[0], required) != required)
-        return false;
-
-    size_t first = 0;
-    size_t last = wide.size();
-    while (first < last && std::iswspace(wide[first])) ++first;
-    while (last > first && std::iswspace(wide[last - 1])) --last;
-    if (first == last || last - first > kMaxIdentityCharacters) return false;
-    wide = wide.substr(first, last - first);
-    for (wchar_t ch : wide) {
-        if (std::iswcntrl(ch)) return false;
-    }
-
-    const int lowerRequired = LCMapStringEx(LOCALE_NAME_INVARIANT,
-        LCMAP_LOWERCASE, wide.data(), static_cast<int>(wide.size()), nullptr,
-        0, nullptr, nullptr, 0);
-    if (lowerRequired <= 0) return false;
-    std::wstring lower(static_cast<size_t>(lowerRequired), L'\0');
-    if (LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, wide.data(),
-            static_cast<int>(wide.size()), &lower[0], lowerRequired, nullptr,
-            nullptr, 0) != lowerRequired)
-        return false;
-
-    const int utf8Required = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
-        lower.data(), static_cast<int>(lower.size()), nullptr, 0, nullptr, nullptr);
-    if (utf8Required <= 0 || utf8Required > static_cast<int>(kMaxInputBytes))
-        return false;
-    normalized.resize(static_cast<size_t>(utf8Required));
-    return WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, lower.data(),
-        static_cast<int>(lower.size()), &normalized[0], utf8Required, nullptr,
-        nullptr) == utf8Required;
-}
+using credential_detail::NormalizeIdentity;
 
 bool ParseStatus(const std::string& value, uint32_t& status) {
     if (value.size() != 10 || value[0] != '0' ||

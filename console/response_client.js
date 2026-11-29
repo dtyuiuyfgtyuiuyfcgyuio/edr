@@ -44,6 +44,13 @@ function isUint64Decimal(value) {
         BigInt(value) <= MAX_UINT64;
 }
 
+function dispatchedResponseError(message, requestId) {
+    const error = new Error(message);
+    error.dispatched = true;
+    error.requestId = requestId;
+    return error;
+}
+
 function nowFiletime() {
     return (BigInt(Date.now()) * 10000n + FILETIME_EPOCH).toString();
 }
@@ -102,6 +109,7 @@ class ResponseClient {
                 socket.destroy();
                 if (error) {
                     error.dispatched = dispatched;
+                    if (dispatched) error.requestId = payload.requestId;
                     reject(error);
                 } else resolve(value);
             };
@@ -141,12 +149,24 @@ class ResponseClient {
             throw new Error('native response readiness was invalid');
         if (result.audit !== undefined) {
             const audit = result.audit;
+            const storageState = audit?.storage_state;
+            const storageStates = ['ready', 'warning', 'quota_exhausted',
+                'manifest_exhausted', 'failed', 'unavailable'];
+            const storageBlocked = storageState !== undefined &&
+                !['ready', 'warning'].includes(storageState);
             if (!audit || typeof audit !== 'object' || Array.isArray(audit) ||
                 typeof audit.available !== 'boolean' ||
                 typeof audit.pending !== 'boolean' ||
                 typeof audit.writable !== 'boolean' ||
-                audit.writable !== (audit.available && !audit.pending))
+                (storageState !== undefined && !storageStates.includes(storageState)) ||
+                audit.writable !== (audit.available && !audit.pending && !storageBlocked))
                 throw new Error('native response audit state was invalid');
+            for (const field of ['storage_total_bytes', 'storage_quota_bytes', 'manifest_bytes']) {
+                const value = audit[field];
+                if (value !== undefined && (typeof value !== 'string' ||
+                    !/^(0|[1-9][0-9]{0,19})$/.test(value) || BigInt(value) > 18446744073709551615n))
+                    throw new Error('native response audit state was invalid');
+            }
         }
         if (result.capabilities !== undefined) {
             const capabilities = result.capabilities;
@@ -185,7 +205,7 @@ class ResponseClient {
             typeof result.exit_observed !== 'boolean' ||
             !Number.isInteger(result.win32_error) || result.win32_error < 0 ||
             result.win32_error > 0xffffffff)
-            throw new Error('native response result was invalid');
+            throw dispatchedResponseError('native response result was invalid', requestId);
         return result;
     }
 
@@ -205,7 +225,7 @@ class ResponseClient {
             (result.sidecar_sha256 !== undefined &&
                 !/^[a-f0-9]{64}$/i.test(result.sidecar_sha256)) ||
             (result.quarantine_path !== undefined && typeof result.quarantine_path !== 'string'))
-            throw new Error('native quarantine result was invalid');
+            throw dispatchedResponseError('native quarantine result was invalid', requestId);
         return result;
     }
 
@@ -249,6 +269,7 @@ class ResponseClient {
             /* A complete authenticated reply means the native request was
              * dispatched even when its payload violates the response schema. */
             error.dispatched = true;
+            error.requestId = requestId;
             throw error;
         }
     }
@@ -267,7 +288,7 @@ class ResponseClient {
             typeof result.deleted !== 'boolean' ||
             !Number.isInteger(result.win32_error) || result.win32_error < 0 ||
             result.win32_error > 0xffffffff)
-            throw new Error('native delete_file result was invalid');
+            throw dispatchedResponseError('native delete_file result was invalid', requestId);
         return result;
     }
 
@@ -281,7 +302,7 @@ class ResponseClient {
         if (!result || result.requestId !== requestId || typeof result.ok !== 'boolean' ||
             !statuses.includes(result.status) ||
             (result.error !== undefined && typeof result.error !== 'string'))
-            throw new Error('native isolation result was invalid');
+            throw dispatchedResponseError('native isolation result was invalid', requestId);
         return result;
     }
 
@@ -298,6 +319,10 @@ class ResponseClient {
         const result = await this.request({
             version: 1, requestId, timestamp: nowFiletime(), action: 'isolation_status',
         });
+        if (result && result.requestId === requestId && result.ok === false &&
+            result.status === 'state_unknown' && result.isolated === null &&
+            typeof result.error === 'string')
+            return result;
         if (!result || result.requestId !== requestId || result.ok !== true ||
             result.status !== 'ready' || typeof result.isolated !== 'boolean')
             throw new Error('native isolation status was invalid');
@@ -323,7 +348,7 @@ class ResponseClient {
             !['dry_run', 'real'].includes(result.effective_mode) ||
             !Number.isInteger(result.win32_error) || result.win32_error < 0 ||
             result.win32_error > 0xffffffff)
-            throw new Error('native suspend result was invalid');
+            throw dispatchedResponseError('native suspend result was invalid', requestId);
         return result;
     }
 
@@ -339,7 +364,7 @@ class ResponseClient {
             !['dry_run', 'real'].includes(result.effective_mode) ||
             !Number.isInteger(result.win32_error) || result.win32_error < 0 ||
             result.win32_error > 0xffffffff)
-            throw new Error('native resume result was invalid');
+            throw dispatchedResponseError('native resume result was invalid', requestId);
         return result;
     }
 

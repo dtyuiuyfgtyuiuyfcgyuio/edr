@@ -10,6 +10,20 @@ const { createRuntime } = require('./server');
 
 const quietLogger = { log() {}, warn() {}, error() {} };
 
+test('retro hunt route includes retained files with shared completeness metadata', async t => {
+    const runtime = await fixture(t, { EDR_ADMIN_API_KEY: 'admin-key' });
+    fs.writeFileSync(path.join(runtime.dataDir, 'events.jsonl'), '{}\n');
+    fs.writeFileSync(path.join(runtime.dataDir, 'events.jsonl.1'), '{"query":"retained.example"}\n');
+    const response = await runtime.send('/api/hunt/retro', { method: 'POST', key: 'admin-key',
+        body: { iocs: [{ type: 'domain', value: 'retained.example' }] } });
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.equal(body.matched_lines, 1);
+    assert.equal(body.matches[0].events_file, 'events.jsonl.1');
+    assert.equal(body.completeness.status, 'complete');
+    assert(Number.isSafeInteger(body.read_bytes));
+});
+
 // Same boot pattern as server.test.js: real loopback HTTP server on an
 // ephemeral port, per-test dataDir under the OS temp dir.
 function localHttpRequest(url, { method = 'GET', headers, body } = {}) {

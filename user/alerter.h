@@ -12,6 +12,7 @@
 #include <string>
 
 #include "rule_engine.h"
+#include "audit_ledger_segments.h"
 
 namespace edr {
 
@@ -26,14 +27,37 @@ public:
 
     struct WriteStatus {
         bool writable = false;
+        bool segmented = false;
         uint64_t writeFailures = 0;
         uint64_t chainSequence = 0;
+        uint64_t segmentSequence = 0;
+        uint64_t segmentRecords = 0;
+        uint64_t segmentBytes = 0;
+        uint64_t segmentRecordLimit = 0;
+        uint64_t segmentByteLimit = 0;
+        uint64_t totalBytes = 0;
+        uint64_t quotaBytes = 0;
+        uint64_t manifestBytes = 0;
+        uint64_t sealedSegments = 0;
+        uint64_t archivedSegments = 0;
+        bool quotaWarning = false;
+        bool manifestWarning = false;
+        std::string storageState = "unavailable";
+        std::string coverageStatus = "complete";
         std::string lastError;
     };
 
     Alerter(std::string alertsPath, bool redact, bool useEventLog,
             AppendFunction appendFunction = {});
     ~Alerter();
+
+    /* Per-segment rotation budgets for the segmented JSONL writer. Values are
+     * clamped to >= 1 and apply on the next Open(); the append-function test
+     * boundary is unaffected. */
+    void SetSegmentLimits(uint64_t maxRecords, uint64_t maxBytes);
+    void SetMaxRetainedSegments(size_t maxRetained);
+    void SetStorageLimits(size_t maxRetainedSegments, uint64_t maxTotalBytes);
+    bool RetainHotSegments(size_t maxRetained, std::string& error);
 
     bool Open(); /* false: file could not be opened (eventlog may still work) */
     void OnAlert(const Alert& alert);
@@ -53,6 +77,7 @@ public:
     static std::string Redact(const std::string& text);
 
 private:
+    AuditLedgerSegments m_segments;
     void WriteEventLog(const std::string& line, const std::string& severity);
 
     std::string m_path;
@@ -63,6 +88,8 @@ private:
     mutable std::mutex m_mutex;
     void* m_eventSource = nullptr; /* HANDLE */
     uint64_t m_chainSeq = 0;
+    uint64_t m_segmentMaxRecords = 100000;
+    uint64_t m_segmentMaxBytes = 64u * 1024u * 1024u;
     std::string m_chainPrev = std::string(64, '0');
     bool m_opened = false;
     bool m_writeFailed = false;

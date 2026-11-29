@@ -9,9 +9,9 @@
  *
  * Read-side contract: rotated files (events.jsonl.1 .. events.jsonl.N) are
  * COLD HISTORY. The console's /api/events and /api/export/events serve the
- * in-memory ring (post-rotation window), and the retro hunt sweeps only the
- * active file under its own byte budget. Rotated files are never merged
- * back into any read. */
+ * in-memory ring (post-rotation window). Retro hunt explicitly captures the
+ * configured retained segment set under one shared IO/time/match budget;
+ * it reports rotation or gaps instead of claiming a complete history. */
 
 const fs = require('fs');
 
@@ -130,4 +130,21 @@ function rotateEventsFileIfNeeded({ eventsPath, config, fsMod = fs }) {
     return { rotated: true, bytes: size };
 }
 
-module.exports = { rotateEventsFileIfNeeded, parseRotationConfig };
+const eventSnapshotStamp = stat => [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
+async function captureEventSegments(eventsPath, keepFiles) {
+    const snapshots = []; let gap = false, missingSeen = false;
+    for (let slot = 0; slot <= keepFiles; ++slot) {
+        const file = slot ? `${eventsPath}.${slot}` : eventsPath;
+        try {
+            const stat = await fs.promises.lstat(file, { bigint: true });
+            if (!stat.isFile() || stat.isSymbolicLink() || stat.size > BigInt(Number.MAX_SAFE_INTEGER)) {
+                const error = new Error('event history segment is not a regular addressable file');
+                error.code = 'ERR_HUNT_NOT_FILE'; throw error;
+            }
+            if (missingSeen) gap = true;
+            snapshots.push({ path: file, stamp: eventSnapshotStamp(stat), bytes: Number(stat.size), slot });
+        } catch (error) { if (error.code !== 'ENOENT') throw error; missingSeen = true; }
+    }
+    return { snapshots, gap };
+}
+module.exports = { rotateEventsFileIfNeeded, parseRotationConfig, captureEventSegments, eventSnapshotStamp };

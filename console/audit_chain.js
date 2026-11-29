@@ -5,9 +5,13 @@ const fs = require('fs');
 const fsPromises = require('node:fs/promises');
 const { TextDecoder } = require('node:util');
 const { setImmediate: yieldToLoop } = require('node:timers/promises');
+const { createResponseAuditSemantics } = require('./response_audit_semantics');
 
 const ZERO_HASH = '0'.repeat(64);
 const appendState = new Map();
+const SEGMENT_ANCHOR = Symbol('verified manifest anchor');
+const RESPONSE_SEMANTICS = Symbol('response semantic validator');
+const CONSOLE_SEMANTICS = Symbol('console semantic validator');
 
 // Canonical helpers
 // chain_seq: positive safe integer, starting at 1 for each chain
@@ -17,6 +21,18 @@ const appendState = new Map();
 // canonicalPayloadJson = JSON.stringify(payloadStable) where payloadStable is the record
 //                        without chain_* fields, with keys sorted recursively for determinism.
 // This exact form is documented and shared with the C++ writer.
+// Exact uint64 values (including native alert ts_100ns) are decimal strings.
+// Unsafe integer numbers in a chained payload are incompatible: JSON.parse
+// has lost low bits, so accepting a coincidentally matching hash is unsound.
+
+function hasUnsafeNumber(value) {
+    if (typeof value === 'number')
+        return !Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value));
+    if (value === null || typeof value !== 'object') return false;
+    return Object.values(value).some(hasUnsafeNumber);
+}
+
+const UNSAFE_INTEGER_ISSUE = 'unsafe integer or non-finite payload number; exact integers require decimal strings (incompatible historical encoding)';
 
 function sha256Hex(text) {
     return crypto.createHash('sha256').update(text, 'utf8').digest('hex');
@@ -84,16 +100,12 @@ function verifyChain(input, options = {}) {
     // A JSONL file must end each committed record with a newline. A torn
     // append can leave parseable JSON, which must not be reported as intact.
     const incompleteTail = options.isPath && text.length > 0 && !text.endsWith('\n');
-    const rawLines = text.split('\n');
-    // Filter out trailing empty after final newline but keep internal empties as skipped
-    const lines = [];
-    for (const l of rawLines) {
-        if (l === '' || l === '\r') continue;
-        // trim \r
-        const trimmed = l.endsWith('\r') ? l.slice(0, -1) : l;
-        if (trimmed === '') continue;
-        lines.push(trimmed);
-    }
+    const lines = text.length === 0 ? [] : text.split('\n');
+    // The empty item produced by one final LF is a split artifact. Every
+    // preceding empty item is a real physical JSONL record and is invalid.
+    if (text.endsWith('\n')) lines.pop();
+    for (let i = 0; i < lines.length; i++)
+        if (lines[i].endsWith('\r')) lines[i] = lines[i].slice(0, -1);
 
     const total = lines.length;
     if (total === 0) {
@@ -124,6 +136,11 @@ function verifyChain(input, options = {}) {
     for (let idx = 0; idx < lines.length; idx++) {
         const lineNum = idx + 1;
         const raw = lines[idx];
+        if (raw === '') {
+            issues.push(`line ${lineNum}: empty physical audit record`);
+            if (valid) { valid = false; brokenAt = lineNum; }
+            continue;
+        }
         let obj;
         try {
             obj = JSON.parse(raw);
@@ -212,6 +229,11 @@ function verifyChain(input, options = {}) {
 
         // Verify chain_hash correctness
         const payload = stripChainFields(obj);
+        if (hasUnsafeNumber(payload)) {
+            issues.push(`line ${lineNum}: ${UNSAFE_INTEGER_ISSUE}`);
+            if (valid) { valid = false; brokenAt = lineNum; }
+            continue;
+        }
         const pHash = payloadHashFor(payload);
         const expectedHash = chainHashFor(seq, prev, pHash);
         if (expectedHash !== hash) {
@@ -263,8 +285,224 @@ function emptyStreamResult(status, extra = {}) {
  * `onRecord` runs for every syntactically valid JSON value; callers must not
  * publish callback state unless this result confirms a complete snapshot. */
 async function verifyFileStream(filePath, options = {}) {
+    if (options.responseAudit === true && options.consoleAudit === true)
+        throw new TypeError('responseAudit and consoleAudit are mutually exclusive');
+    if (options.responseAudit !== true && options.consoleAudit !== true)
+        return verifyFileStreamCore(filePath, options);
+    const semantic = options.responseAudit === true
+        ? createResponseAuditSemantics() : require('./console_audit_semantics').createConsoleAuditSemantics();
+    const semanticSymbol = options.responseAudit === true ? RESPONSE_SEMANTICS : CONSOLE_SEMANTICS;
+    const result = await verifyFileStreamCore(filePath, { ...options, [semanticSymbol]: semantic });
+    const semantic_trust = !result.valid
+        ? { status: 'unavailable', reason: 'hash_integrity_unverified', issues: [] }
+        : options.responseAudit === true && result.status === 'missing'
+            ? { status: 'unavailable', reason: 'response_ledger_missing', issues: [] }
+            : semantic.finish();
+    return { ...result, semantic_trust };
+}
+
+function responseRecordOptions(options, file, forward = true) {
+    const validator = options[RESPONSE_SEMANTICS] || options[CONSOLE_SEMANTICS];
+    if (!validator) return options;
+    return {
+        ...options,
+        onRecord(record, line, range) {
+            validator.consume(record, line, file);
+            if (forward) options.onRecord?.(record, line, range);
+        },
+    };
+}
+
+async function verifyFileStreamCore(filePath, options = {}) {
+    const path = require('node:path');
+    const responseSemantic = options[RESPONSE_SEMANTICS];
+    const consoleSemantic = options[CONSOLE_SEMANTICS];
+    const semantic = responseSemantic || consoleSemantic;
+    const manifestPath = `${filePath}.segments.json`;
+    let handle;
+    try {
+        const named = await fsPromises.lstat(manifestPath, { bigint: true });
+        if (!named.isFile() || named.isSymbolicLink() || named.nlink !== 1n) return emptyStreamResult('unreadable', { reason: 'invalid_segment_manifest_file' });
+        handle = await fsPromises.open(manifestPath, 'r');
+        const before = await handle.stat({ bigint: true });
+        if (!sameSnapshotStat(before, named) || before.size > 4n * 1024n * 1024n)
+            return emptyStreamResult('unreadable', { reason: 'invalid_segment_manifest_snapshot' });
+        /* Read only the captured snapshot range. readFile() follows a
+         * concurrently growing EOF before the later identity check runs. */
+        const manifestBytes = Buffer.alloc(Number(before.size));
+        let manifestRead = 0;
+        while (manifestRead < manifestBytes.length) {
+            const { bytesRead } = await handle.read(manifestBytes, manifestRead,
+                manifestBytes.length - manifestRead, manifestRead);
+            if (bytesRead === 0)
+                return emptyStreamResult('unreadable', { reason: 'snapshot_changed' });
+            manifestRead += bytesRead;
+        }
+        const text = manifestBytes.toString('utf8');
+        const manifest = JSON.parse(text);
+        const check = require('./audit_segments').validateManifest(manifest);
+        if (!check.valid) return emptyStreamResult('broken', { reason: 'invalid_segment_manifest', issues: check.issues });
+        if (manifest.active.state !== 'ready') return emptyStreamResult('unreadable', { reason: 'segment_commit_pending' });
+        const maxBytes = positiveLimit(options.maxFileBytes, 256 * 1024 * 1024);
+        const maxRecords = positiveLimit(options.maxRecords, 200000);
+        let bytes = 0, records = 0, legacy = 0, scannedBytes = 0;
+        let lastSeq = Number(manifest.coverage.first_seq) - 1;
+        let lastHash = manifest.coverage.first_prev_hash;
+        const archivedSnapshots = [];
+        const archivedSnapshotIds = [];
+        let archivedBytes = 0;
+        let archivedScannedBytes = 0;
+        let archivedRecords = 0;
+        let proveArchivedHistory = Boolean(responseSemantic && manifest.coverage.status === 'retained_range');
+        if (consoleSemantic && manifest.coverage.status === 'retained_range')
+            consoleSemantic.markHistoryIncomplete();
+        if (proveArchivedHistory) {
+            if (!manifest.checkpoint || !Array.isArray(manifest.archived_segments) ||
+                manifest.archived_segments.length === 0) {
+                semantic.markBroken('retained response range requires its archived segments and checkpoint');
+                proveArchivedHistory = false;
+            } else {
+                for (const entry of manifest.archived_segments) {
+                    const file = path.join(path.dirname(filePath), entry.file);
+                    let stat;
+                    try { stat = await fsPromises.lstat(file, { bigint: true }); }
+                    catch (error) {
+                        if (error.code === 'ENOENT') {
+                            semantic.markUnavailable(`archived response segment is missing: ${entry.file}`);
+                            proveArchivedHistory = false;
+                            break;
+                        }
+                        throw error;
+                    }
+                    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n) {
+                        semantic.markUnavailable(`archived response segment is not a regular file: ${entry.file}`);
+                        proveArchivedHistory = false;
+                        break;
+                    }
+                    archivedSnapshots.push({ file, stat, entry });
+                    archivedBytes += Number(stat.size);
+                    archivedRecords += Number(entry.record_count);
+                }
+            }
+        }
+        const snapshots = [];
+        const descriptors = [...manifest.segments, manifest.active];
+        for (const entry of descriptors) {
+            const file = path.join(path.dirname(filePath), entry.file);
+            let stat;
+            try { stat = await fsPromises.lstat(file, { bigint: true }); }
+            catch (error) { if (error.code === 'ENOENT') return emptyStreamResult('broken', { reason: 'missing_expected_segment', segment: entry.file }); throw error; }
+            if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1n) return emptyStreamResult('unreadable', { reason: 'invalid_segment_file' });
+            if (stat.size > BigInt(maxBytes - bytes)) return emptyStreamResult('limit_exceeded', { limit: 'file_bytes' });
+            snapshots.push({ file, stat, entry }); bytes += Number(stat.size);
+        }
+        if (proveArchivedHistory && (archivedBytes + bytes > maxBytes ||
+            archivedRecords + manifest.segments.reduce((sum, entry) => sum + Number(entry.record_count), 0) > maxRecords)) {
+            semantic.markUnavailable('response archive exceeds the configured verification window');
+            proveArchivedHistory = false;
+        }
+        if (proveArchivedHistory) {
+            const archivedSemantic = responseSemantic.fork();
+            let checkedArchiveBytes = 0;
+            let checkedArchiveRecords = 0;
+            for (const { file, stat, entry } of archivedSnapshots) {
+                const result = await verifyFileSnapshot(file, {
+                    ...options,
+                    maxFileBytes: Math.max(1, maxBytes - checkedArchiveBytes),
+                    maxRecords: Math.max(1, maxRecords - checkedArchiveRecords),
+                    [SEGMENT_ANCHOR]: entry,
+                    onRecord(record, line) { archivedSemantic.consume(record, line, entry.file); },
+                });
+                if (!result.valid || !['verified', 'legacy', 'mixed'].includes(result.status) ||
+                    result.legacyPrefix !== entry.legacy_prefix_records ||
+                    result.sha256 !== entry.sha256 || String(result.fileBytes) !== entry.bytes ||
+                    String(result.total) !== entry.record_count || String(result.lastSeq) !== entry.last_seq ||
+                    result.lastHash !== entry.last_hash) {
+                    semantic.markBroken('archived response segment integrity check failed',
+                        result.brokenAt, entry.file);
+                    proveArchivedHistory = false;
+                    break;
+                }
+                if (!sameSnapshotStat(stat, await fsPromises.lstat(file, { bigint: true }))) {
+                    semantic.markUnavailable(`archived response segment changed during verification: ${entry.file}`);
+                    proveArchivedHistory = false;
+                    break;
+                }
+                checkedArchiveBytes += result.fileBytes;
+                checkedArchiveRecords += result.total;
+                archivedScannedBytes += result.scannedBytes;
+                archivedSnapshotIds.push(result.snapshot.id);
+                if (archivedSemantic.finish().status === 'broken') {
+                    responseSemantic.adopt(archivedSemantic);
+                    proveArchivedHistory = false;
+                    break;
+                }
+            }
+            if (proveArchivedHistory) {
+                responseSemantic.adopt(archivedSemantic);
+                responseSemantic.verifyCheckpoint(manifest.checkpoint);
+            }
+        }
+        let offset = 0;
+        const snapshotIds = [];
+        for (const { file, stat, entry } of snapshots) {
+            const recordsUsed = records + (proveArchivedHistory ? archivedRecords : 0);
+            if (recordsUsed >= maxRecords && stat.size > 0n) return emptyStreamResult('limit_exceeded', { limit: 'record_count' });
+            const result = await verifyFileSnapshot(file, {
+                ...options, maxFileBytes: Math.max(1, maxBytes - offset),
+                maxRecords: Math.max(1, maxRecords - recordsUsed),
+                [SEGMENT_ANCHOR]: entry,
+                onRecord(value, line, range) {
+                    semantic?.consume(value, line, entry.file);
+                    options.onRecord?.(value, records + line, { start: offset + range.start, fileBytes: bytes });
+                },
+            });
+            if (!result.valid || !['verified', 'legacy', 'mixed'].includes(result.status)) return result;
+            if (Number(entry.first_seq) !== lastSeq + 1 || entry.first_prev_hash !== lastHash ||
+                result.legacyPrefix !== entry.legacy_prefix_records ||
+                (entry.state === 'sealed' && (result.sha256 !== entry.sha256 ||
+                    String(result.fileBytes) !== entry.bytes || String(result.total) !== entry.record_count ||
+                    String(result.lastSeq) !== entry.last_seq || result.lastHash !== entry.last_hash)))
+                return emptyStreamResult('broken', { reason: 'segment_digest_or_range_mismatch', segment: entry.file });
+            // Link this verification to the descriptor captured for the set.
+            if (result.snapshot.id !== sha256Hex([stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':')))
+                return emptyStreamResult('unreadable', { reason: 'snapshot_changed' });
+            snapshotIds.push(result.snapshot.id); lastSeq = result.lastSeq; lastHash = result.lastHash;
+            records += result.total; legacy += result.legacyPrefix; scannedBytes += result.scannedBytes;
+            offset += result.fileBytes;
+        }
+        for (const { file, stat } of snapshots) {
+            if (!sameSnapshotStat(stat, await fsPromises.lstat(file, { bigint: true })))
+                return emptyStreamResult('unreadable', { reason: 'snapshot_changed' });
+        }
+        if (!sameSnapshotStat(before, await handle.stat({ bigint: true })) ||
+            !sameSnapshotStat(before, await fsPromises.lstat(manifestPath, { bigint: true })))
+            return emptyStreamResult('unreadable', { reason: 'snapshot_changed' });
+        for (const { file, stat } of archivedSnapshots) {
+            if (!sameSnapshotStat(stat, await fsPromises.lstat(file, { bigint: true })))
+                return emptyStreamResult('unreadable', { reason: 'snapshot_changed' });
+        }
+        return { valid: true, status: records > 0 && legacy === records ? 'legacy' : legacy > 0 ? 'mixed' : 'verified',
+            total: records, legacyPrefix: legacy, brokenAt: null, issues: [], issueCount: 0,
+            scannedBytes: scannedBytes + archivedScannedBytes, fileBytes: bytes, history: manifest.coverage.status,
+            snapshot: { id: sha256Hex(text + archivedSnapshotIds.join(':') + snapshotIds.join(':')), bytes }, lastSeq, lastHash };
+    } catch (error) {
+        if (error.code === 'ENOENT' && handle === undefined) {
+            try {
+                await fsPromises.lstat(`${filePath}.writer.lock`);
+                return emptyStreamResult('broken', { reason: 'missing_segment_manifest' });
+            } catch (markerError) {
+                if (markerError.code !== 'ENOENT') return emptyStreamResult('unreadable', { reason: 'segment_marker_unreadable' });
+            }
+            return verifyFileSnapshot(filePath, responseRecordOptions(options));
+        }
+        return emptyStreamResult('unreadable', { reason: error instanceof SyntaxError ? 'invalid_segment_manifest' : 'segment_read_failed' });
+    } finally { await handle?.close(); }
+}
+
+async function verifyFileSnapshot(filePath, options = {}) {
     const maxFileBytes = positiveLimit(options.maxFileBytes, 256 * 1024 * 1024);
-    const maxRecordBytes = positiveLimit(options.maxRecordBytes, 64 * 1024);
+    const maxRecordBytes = positiveLimit(options.maxRecordBytes, 8 * 1024 * 1024);
     const maxRecords = positiveLimit(options.maxRecords, 200000);
     const maxIssues = Number.isSafeInteger(options.maxIssues) && options.maxIssues >= 0
         ? options.maxIssues : 64;
@@ -277,13 +515,16 @@ async function verifyFileStream(filePath, options = {}) {
     let scannedBytes = 0;
     let total = 0;
     let legacyPrefix = 0;
-    let legacyOpen = true;
-    let expectedSeq = null;
-    let expectedPrev = null;
+    const anchor = options[SEGMENT_ANCHOR];
+    let legacyOpen = !anchor || Number(anchor.first_seq) === 1;
+    let expectedSeq = anchor ? Number(anchor.first_seq) : null;
+    let expectedPrev = anchor ? anchor.first_prev_hash : null;
+    const fileHash = crypto.createHash('sha256');
     let valid = true;
     let brokenAt = null;
     let issueCount = 0;
     let issuesTruncated = false;
+    let streamFileBytes = 0;
     const issues = [];
     const seenSeqs = new Set();
     const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -333,20 +574,29 @@ async function verifyFileStream(filePath, options = {}) {
         expectedSeq = seq + 1;
         expectedPrev = hash;
 
-        const expectedHash = chainHashFor(seq, prev,
-            payloadHashFor(stripChainFields(value)));
+        const payload = stripChainFields(value);
+        if (hasUnsafeNumber(payload)) {
+            addIssue(line, UNSAFE_INTEGER_ISSUE);
+            return;
+        }
+        const expectedHash = chainHashFor(seq, prev, payloadHashFor(payload));
         if (expectedHash !== hash)
             addIssue(line, 'chain_hash mismatch (byte tamper detected)');
     };
 
-    const consumeRecord = (parts, byteLength) => {
+    const consumeRecord = (parts, byteLength, recordStart) => {
         let bytes = Buffer.concat(parts, byteLength);
         if (bytes.length && bytes[bytes.length - 1] === 0x0d)
             bytes = bytes.subarray(0, bytes.length - 1);
-        if (!bytes.length) return { ok: true, countable: false };
         if (total >= maxRecords) {
             total += 1; /* observed the first record outside the verified window */
             return { ok: false, limit: 'record_count' };
+        }
+        if (!bytes.length) {
+            total += 1;
+            addIssue(total, 'empty physical audit record');
+            legacyOpen = false;
+            return { ok: true, countable: true };
         }
 
         total += 1;
@@ -372,7 +622,8 @@ async function verifyFileStream(filePath, options = {}) {
             checkChainedRecord(value, total);
         }
 
-        if (typeof options.onRecord === 'function') options.onRecord(value, total);
+        if (typeof options.onRecord === 'function')
+            options.onRecord(value, total, { start: recordStart, fileBytes: streamFileBytes });
         return { ok: true, countable: true };
     };
 
@@ -395,6 +646,7 @@ async function verifyFileStream(filePath, options = {}) {
         }
 
         const fileBytes = Number(before.size);
+        streamFileBytes = fileBytes;
         if (fileBytes > 0) {
             stream = descriptor.createReadStream({
                 start: 0,
@@ -407,6 +659,7 @@ async function verifyFileStream(filePath, options = {}) {
             let lastByte = null;
             let stopLimit = null;
             let sinceYield = 0;
+            let recordStartOffset = 0;
 
             const addLineBytes = (buffer, start, end) => {
                 const length = end - start;
@@ -421,8 +674,10 @@ async function verifyFileStream(filePath, options = {}) {
             };
 
             for await (const chunk of stream) {
+                fileHash.update(chunk);
                 scannedBytes += chunk.length;
                 lastByte = chunk[chunk.length - 1];
+                const chunkBase = scannedBytes - chunk.length;
                 /* Drain the captured range after a parsing limit so the
                  * descriptor stays open for the final snapshot check. */
                 if (stopLimit) continue;
@@ -433,9 +688,10 @@ async function verifyFileStream(filePath, options = {}) {
                     if (!addLineBytes(chunk, start, end)) break;
                     if (newline < 0) break;
 
-                    const consumed = consumeRecord(lineParts, lineBytes);
+                    const consumed = consumeRecord(lineParts, lineBytes, recordStartOffset);
                     lineParts = [];
                     lineBytes = 0;
+                    recordStartOffset = chunkBase + newline + 1;
                     if (!consumed.ok) {
                         stopLimit = consumed.limit;
                         break;
@@ -454,7 +710,7 @@ async function verifyFileStream(filePath, options = {}) {
             if (!stopLimit && lineBytes > 0) {
                 if (lineBytes > maxRecordBytes) stopLimit = 'record_bytes';
                 else {
-                    const consumed = consumeRecord(lineParts, lineBytes);
+                    const consumed = consumeRecord(lineParts, lineBytes, recordStartOffset);
                     if (!consumed.ok) stopLimit = consumed.limit;
                     else if (consumed.countable) {
                         sinceYield += 1;
@@ -504,6 +760,17 @@ async function verifyFileStream(filePath, options = {}) {
             valid: true, status, brokenAt: null, total, legacyPrefix,
             issues, issueCount, issuesTruncated, scannedBytes,
             fileBytes: Number(before.size),
+            sha256: fileHash.digest('hex'),
+            lastSeq: expectedSeq === null ? 0 : expectedSeq - 1,
+            lastHash: expectedPrev === null ? ZERO_HASH : expectedPrev,
+            /* Identity of the exact descriptor snapshot these results were
+             * authenticated against; readers must not attach this trust to
+             * any later file version. */
+            snapshot: {
+                id: sha256Hex([before.dev, before.ino, before.size,
+                    before.mtimeNs, before.ctimeNs].join(':')),
+                bytes: Number(before.size),
+            },
         };
     } catch (error) {
         if (error.code === 'ENOENT' && descriptor === undefined)
@@ -550,6 +817,7 @@ function appendChainedRecord(filePath, payload) {
     const normalized = JSON.parse(JSON.stringify(payload));
     if (!isRecordObject(normalized) || hasChainFields(normalized))
         throw new Error('audit payload must serialize to an object without chain fields');
+    if (hasUnsafeNumber(normalized)) throw new Error(UNSAFE_INTEGER_ISSUE);
     const resolved = require('path').resolve(filePath);
     const descriptor = fs.openSync(resolved, 'a+', 0o600);
     try {
@@ -596,5 +864,6 @@ module.exports = {
     stableStringify,
     chainHashFor,
     payloadHashFor,
+    hasUnsafeNumber,
     ZERO_HASH,
 };

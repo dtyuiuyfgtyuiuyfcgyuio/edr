@@ -64,7 +64,8 @@ public:
             return true;
         }
         HANDLE probe = CreateFileA(EDR_USERMODE_PATH,
-                                   GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                   GENERIC_READ | GENERIC_WRITE,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                                    OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (probe == INVALID_HANDLE_VALUE) {
             m_health.RecordSourceError();
@@ -128,7 +129,8 @@ private:
             if (handle == nullptr) {
                 handle = CreateFileA(EDR_USERMODE_PATH,
                                      GENERIC_READ | GENERIC_WRITE,
-                                     0, nullptr, OPEN_EXISTING,
+                                     FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                     nullptr, OPEN_EXISTING,
                                      FILE_FLAG_OVERLAPPED, nullptr);
                 if (handle == INVALID_HANDLE_VALUE) {
                     m_health.RecordSourceError();
@@ -136,6 +138,7 @@ private:
                     WaitForSingleObject(m_stopEvent, 30000);
                     continue;
                 }
+                m_health.ResetKernelStats();
                 m_health.MarkSourceAvailable();
             }
 
@@ -243,13 +246,15 @@ private:
                     uint32_t tlvLen) {
         Event ev;
         bool malformed = false;
+        std::optional<EDR_DRIVER_LOSS_COUNTERS> loss;
 
-        if (!ParseDriverEvent(hdr, tlv, tlvLen, ev, malformed)) {
+        if (!ParseDriverEvent(hdr, tlv, tlvLen, ev, malformed, &loss)) {
             m_health.RecordParseError();
             return; /* malformed TLV tail: drop this event */
         }
 
         ObserveDriverStatsHealth(m_health, hdr.type, hdr.reserved);
+        if (loss) m_health.ObserveKernelLossCounters(*loss);
 
         if (hdr.type == EDR_EVT_PROCESS_START &&
             (hdr.flags & EDR_FLAG_COMMAND_LINE_ABSENT) != 0) {

@@ -104,6 +104,22 @@ bool ResolveProcessContext(DWORD pid, uint64_t eventTime100ns,
     return true;
 }
 
+bool ResolveProcessImagePathForInstance(DWORD pid, uint64_t eventTime100ns,
+                                        uint64_t expectedCreateTime100ns,
+                                        std::string& image) {
+    image.clear();
+    if (expectedCreateTime100ns == 0) return false;
+
+    uint64_t observedCreateTime100ns = 0;
+    if (!ResolveProcessContext(pid, eventTime100ns, image,
+                               observedCreateTime100ns) ||
+        observedCreateTime100ns != expectedCreateTime100ns) {
+        image.clear();
+        return false;
+    }
+    return true;
+}
+
 std::string ImageBaseName(const std::string& imagePath) {
     if (imagePath.empty()) return {};
 

@@ -110,7 +110,7 @@ test('HTTP audit and all incident routes share two slots and refuse scans withou
     assert.deepEqual(controlled.calls.map(call => call.kind).sort(), ['audit', 'incidents']);
     assert.deepEqual(controlled.calls.find(call => call.kind === 'audit').args, [
         path.join(runtime.dataDir, 'incidents.jsonl'),
-        { maxFileBytes: 268435456, maxRecordBytes: 65536, maxRecords: 200000 },
+        { maxFileBytes: 268435456, maxRecordBytes: 8 * 1024 * 1024, maxRecords: 200000 },
     ]);
     assert.deepEqual(controlled.calls.find(call => call.kind === 'incidents').args, [runtime.dataDir]);
     for (const route of [...routes, '/api/incidents?active=99']) assertBusy(await runtime.send(route));

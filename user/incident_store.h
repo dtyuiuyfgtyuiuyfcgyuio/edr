@@ -1,18 +1,15 @@
 /*
  * incident_store.h - Durable sink for correlated incidents (incidents.jsonl).
  *
- * The CorrelationEngine folds alerts into incidents and hands finished ones to
- * a callback. Without this store that callback could only log to stderr, so an
- * incident vanished the moment the process exited and nothing downstream (the
- * Web console) could ever show the kill chain.
+ * The CorrelationEngine sends typed lifecycle transitions to this store.
+ * Without it an incident vanished the moment the process exited and nothing
+ * downstream (the Web console) could ever show the kill chain.
  *
- * The store owns exactly one file: one JSON object per line, one line per
- * *state change* of an incident. Two record kinds are written:
- *   {"kind":"incident", ...IncidentToJson shape...}  a closed incident
- *   {"kind":"open", ...}                             first sighting
- * The open record lets a console show a chain that is still unfolding, and the
- * closed record supersedes it; replaying the file in order rebuilds the latest
- * state of every incident without any in-memory index on disk.
+ * The store owns a manifest and append-only segments: one JSON object per line, one line per
+ * *state change* of an incident. Records use `open`, `update`, `merged`, and
+ * `incident` kinds. A merged terminal includes `reason` and `merged_into`; a
+ * closed terminal uses `incident` with its close `reason`. The console replays
+ * each identity in order, including the victim-to-survivor relation.
  *
  * Conventions mirror the Alerter: append-only, line-buffered JSON, flushed on
  * every write so a crash loses at most the record in flight, write failures are
@@ -26,6 +23,7 @@
  */
 #ifndef EDR_INCIDENT_STORE_H
 #define EDR_INCIDENT_STORE_H
+#include "audit_ledger_segments.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -55,6 +53,21 @@ public:
         uint64_t writeFailures = 0;
         uint64_t dropped = 0;
         uint64_t chainSequence = 0;
+        bool segmented = false;
+        uint64_t segmentSequence = 0;
+        uint64_t segmentRecords = 0;
+        uint64_t segmentBytes = 0;
+        uint64_t segmentRecordLimit = 0;
+        uint64_t segmentByteLimit = 0;
+        uint64_t totalBytes = 0;
+        uint64_t quotaBytes = 0;
+        uint64_t manifestBytes = 0;
+        bool quotaWarning = false;
+        bool manifestWarning = false;
+        std::string storageState = "unavailable";
+        uint64_t sealedSegments = 0;
+        uint64_t archivedSegments = 0;
+        std::string coverageStatus = "complete";
         std::string lastError;
     };
 
@@ -73,33 +86,41 @@ public:
     ~IncidentStore();
     void Close();
 
+    /* Per-segment rotation byte budget. maxRecords remains the record limit;
+     * both apply on the next Open(). */
+    void SetSegmentByteLimit(uint64_t maxBytes);
+    void SetMaxRetainedSegments(size_t maxRetained);
+    void SetStorageLimits(size_t maxRetainedSegments, uint64_t maxTotalBytes);
+    bool RetainHotSegments(size_t maxRetained, std::string& error);
+
     bool Enabled() const { return !m_path.empty(); }
     const std::string& Path() const { return m_path; }
 
-    /* Record an incident that is still accumulating alerts. */
+    /* Compatibility entrypoints for callers that only know open/closed. */
     void OnIncidentOpened(const Incident& incident);
-
-    /* Record a closed (or rolled-up) incident. This is the record a console
-     * should prefer when both are present for one incident id. */
     void OnIncidentClosed(const Incident& incident);
+    void OnIncidentLifecycle(const IncidentLifecycleEvent& event);
 
-    /* Records written by this object instance. maxRecords is a per-instance
-     * append cap; reopening with a new instance verifies the full existing
-     * chain and starts a fresh per-instance allowance. */
+    /* Records written by this object instance. maxRecords is the per-segment
+     * rotation threshold; rotation never resets the global chain sequence. */
     size_t RecordCount() const;
-    /* True once a per-instance cap has actually dropped at least one record. */
+    /* Compatibility health field. Normal segment rotation never truncates. */
     bool Truncated() const;
     /* Returns one mutex-protected snapshot for health reporting. */
     WriteStatus GetWriteStatus() const;
 
 private:
-    void Write(const std::string& kind, const Incident& incident);
-    bool OpenWithRestrictedAcl();
+    void Write(const std::string& kind, const Incident& incident,
+               const std::string& reason = {},
+               const std::string& mergedInto = {});
+    bool OpenWithRestrictedAcl(const std::string& path);
     void CloseAclHandle();
+    AuditLedgerSegments m_segments;
 
     std::string m_path;
     bool m_redact;
     size_t m_maxRecords;
+    uint64_t m_maxBytes = 64u * 1024u * 1024u;
     size_t m_recordCount = 0;
     bool m_truncated = false;
     bool m_reportedTruncation = false;
@@ -124,7 +145,9 @@ private:
  * "kind" member; the remaining members come from IncidentToJson. Exposed for
  * unit tests so the wire shape can be asserted without touching the disk. */
 std::string IncidentRecordToJsonLine(const std::string& kind,
-                                     const Incident& incident, bool redact);
+                                     const Incident& incident, bool redact,
+                                     const std::string& reason = {},
+                                     const std::string& mergedInto = {});
 
 } // namespace edr
 

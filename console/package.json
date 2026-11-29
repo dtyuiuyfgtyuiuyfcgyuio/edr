@@ -9,6 +9,7 @@
     "test": "node --test"
   },
   "dependencies": {
+    "csv-stringify": "6.9.0",
     "express": "^4.21.0",
     "ws": "^8.21.1"
   },

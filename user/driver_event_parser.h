@@ -10,6 +10,7 @@
 #define EDR_DRIVER_EVENT_PARSER_H
 
 #include <cstdint>
+#include <optional>
 
 #include "edr_event.h"
 #include "event_bus.h"
@@ -21,7 +22,8 @@ namespace edr {
  * all known TLV fields. Returns false on a structurally malformed TLV tail. */
 bool ParseDriverEvent(const struct ::EDR_EVENT_HEADER& hdr,
                       const uint8_t* tlv, uint32_t tlvLen, Event& ev,
-                      bool& malformed);
+                      bool& malformed,
+                      std::optional<EDR_DRIVER_LOSS_COUNTERS>* loss = nullptr);
 
 } // namespace edr
 

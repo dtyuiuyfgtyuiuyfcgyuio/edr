@@ -4,16 +4,19 @@
 
 ## 构建
 
-先构建当前 Release `edr.exe`，再用单独构建树以 `EDR_DRIVER_FEATURES=ALL` 构建 `edrdrv`。驱动须先签名；脚本接收签名 SYS 与公开 CER，不接收或打包 PFX、私钥。安装器当前未做发布代码签名。
+先通过 `scripts\ci_windows.ps1` 取得 Release 构建清单，保留独立驱动构建目录中的原始 SYS。用 `scripts\sign_driver.ps1` 指定 SignTool、两个构建目录、构建清单、当前用户证书存储里的受信测试签名指纹和新输出目录。打包接收签名副本、公开 CER 与 `driver-signing.json`，重新验证签名前后摘要、证书和构建来源。安装器当前未做发布代码签名。
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\build_installer.ps1 `
   -BuildDir build-release `
+  -DriverBuildDir build-release-driver `
+  -BuildManifest build-release\acceptance-EXAMPLE\build-manifest.json `
   -Version 1.3.2026.1020 `
   -OutputDir dist\1.3.2026.1020 `
   -IsccPath C:\Tools\InnoSetup\ISCC.exe `
   -DriverPath C:\Build\signed\edrdrv.sys `
   -DriverCertificate C:\Build\signed\edr-test-signing.cer `
+  -DriverSigningReceipt C:\Build\signed\driver-signing.json `
   -NodeLicense C:\Tools\node-LICENSE.txt `
   -CrtDirectory 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Redist\MSVC\14.44.35112\x64\Microsoft.VC143.CRT' `
   -BuildVerificationInstaller
@@ -26,10 +29,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\build_inst
 ## 生命周期与权限
 
 - 正常安装限于受保护的 Program Files，数据在 `%ProgramData%\EDRAgent`，只授予 SYSTEM/Administrators。拒绝 UNC、重解析路径、外来数据目录及不属于本安装的同名服务/任务。
-- 复用代理 `--install-service/--uninstall-service` 注册 `edr` 自动启动服务；控制台通过 SYSTEM 启动任务运行。代码和依赖位于 Program Files，任务参数绑定该安装的 launcher 与数据目录。
+- 复用代理 `--install-service/--uninstall-service` 注册 `edr` 自动启动服务，并以独立 `edr_guard.exe --install-service/--uninstall-service` 注册 `EDR-Guard` 服务监控 `edr`；控制台通过 SYSTEM 启动任务运行。每次修复/升级都调用 `edr_guard.exe --configure-recovery` 幂等配置并核验两个服务的 SCM recovery actions；guard 在目标此前运行后异常停止时才参与限频恢复。勾选驱动时，`edrdrv` 独立设为 `system` 启动；`edr` 不依赖它，升级时移除此旧依赖并保留其他服务/组依赖，避免驱动启动失败阻断用户态检测；升级事务失败时恢复既有驱动启动类型与依赖。代码和依赖位于 Program Files，任务参数绑定该安装的 launcher 与数据目录。
 - 控制台 launcher 调用现有 `createRuntime`，指定数据目录、`127.0.0.1:8080` 和随机 ingest/read/admin 密钥。agent 原始告警与 console 导入告警分开；native incident 与 console 读取同一个 `console/incidents.jsonl`。
 - 修复保留用户配置和密钥；添加组件只迁移必要设置。已有组件须保留选中，不隐式卸载。需要删除时使用卸载入口。
-- 安装启动检查控制台带密钥的 HTTP 访问和代理服务状态。系统集成失败返回非零，显示错误，保留文件用于修复/卸载；只尝试撤销本次新建的系统对象。
+- 安装启动检查控制台带密钥的 HTTP 访问、代理服务和 guard 服务状态；先确认代理运行，再启动 guard。升级/卸载先停止 guard，再停止其监控的代理，避免服务恢复与维护操作竞争。系统集成失败返回非零，显示错误，保留文件用于修复/卸载；只尝试撤销本次新建的系统对象。
 - 驱动要求 Authenticode 有效、签名 thumbprint 与构建期值一致，运行中的 Code Integrity 报告 test-signing。没有自动导入证书、修改启动安全或重启；内核仍执行其后续校验。
 - 卸载先停止本安装消费者；驱动忙时拒绝继续。程序文件移除，配置/密钥/账本保留。卸载不修改证书信任或启动设置。
 

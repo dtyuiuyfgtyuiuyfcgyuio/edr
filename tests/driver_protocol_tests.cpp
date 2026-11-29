@@ -23,6 +23,7 @@
 #include "edr_policy_engine.h"
 #include "event_bus.h"
 #include "policy_validate.h"
+#include "policy_queue_sync.h"
 #include "response_policy.h"
 
 namespace {
@@ -437,6 +438,37 @@ static void TestParseDriverBlockEvent(void)
 
 /* ---- ParseDriverEvent: NET_CONNECT event round-trips the TLV fields ---- */
 
+static void TestRenameDestinationIsOptional(void)
+{
+    struct ::EDR_EVENT_HEADER hdr = {};
+    hdr.magic = EDR_EVENT_MAGIC;
+    hdr.version = EDR_EVENT_VERSION;
+    hdr.type = EDR_EVT_FILE_RENAME;
+    std::vector<uint8_t> bytes;
+    const auto add = [&](uint16_t tag, const std::wstring& name) {
+        const EDR_TLV_HEADER tlv{tag, static_cast<uint16_t>(name.size() * sizeof(wchar_t))};
+        const auto* header = reinterpret_cast<const uint8_t*>(&tlv);
+        const auto* body = reinterpret_cast<const uint8_t*>(name.data());
+        bytes.insert(bytes.end(), header, header + sizeof(tlv));
+        bytes.insert(bytes.end(), body, body + tlv.len);
+    };
+    add(EDR_TAG_FILE_PATH, L"C:\\old\\source.txt");
+    add(EDR_TAG_OLD_FILE_PATH, L"C:\\old\\source.txt");
+    const auto check = [&](bool haveDestination) {
+        edr::Event event;
+        bool malformed = false;
+        CHECK(edr::ParseDriverEvent(hdr, bytes.data(), static_cast<uint32_t>(bytes.size()), event, malformed));
+        CHECK(!malformed && event.fields.at(edr::field::kFilePath) == "C:\\old\\source.txt");
+        CHECK(event.fields.at(edr::field::kOldFilePath) == "C:\\old\\source.txt");
+        const auto target = event.fields.find(edr::field::kNewFilePath);
+        CHECK((target != event.fields.end()) == haveDestination);
+        if (haveDestination) CHECK(target->second == "C:\\new\\target.txt");
+    };
+    check(false); // Old driver and unresolved destination have no destination TLV.
+    add(EDR_TAG_NEW_FILE_PATH, L"C:\\new\\target.txt");
+    check(true);
+}
+
 static void TestParseDriverNetConnectEvent(void)
 {
     struct ::EDR_EVENT_HEADER hdr = {};
@@ -478,6 +510,30 @@ static void TestParseDriverNetConnectEvent(void)
           ev.fields[edr::field::kDstPort] == "8443");
     /* No RULE_INDEX tag on a permitted-connect telemetry event. */
     CHECK(ev.fields.count(edr::field::kRuleIndex) == 0);
+}
+
+static void TestDriverLossCounters(void)
+{
+    EDR_EVENT_HEADER hdr = {};
+    hdr.type = EDR_EVT_STATS;
+    hdr.reserved = 33;
+    const EDR_TLV_HEADER tag = {EDR_TAG_DRIVER_LOSS_COUNTERS, sizeof(EDR_DRIVER_LOSS_COUNTERS)};
+    const EDR_DRIVER_LOSS_COUNTERS counters = {12, 42};
+    uint8_t bytes[sizeof(tag) + sizeof(counters) + 1] = {};
+    std::memcpy(bytes, &tag, sizeof(tag));
+    std::memcpy(bytes + sizeof(tag), &counters, sizeof(counters));
+    edr::Event ev;
+    bool malformed = false;
+    std::optional<EDR_DRIVER_LOSS_COUNTERS> stats;
+    CHECK(edr::ParseDriverEvent(hdr, bytes, sizeof(bytes) - 1, ev, malformed, &stats));
+    CHECK(stats && stats->corrupt_slots == 12 && stats->policy_pin_failures == 42);
+    CHECK(ev.fields.at(edr::field::kDroppedEvents) == "33");
+    CHECK(edr::ParseDriverEvent(hdr, nullptr, 0, ev, malformed, &stats));
+    CHECK(!stats);
+    CHECK(!edr::ParseDriverEvent(hdr, bytes, sizeof(bytes), ev, malformed, &stats));
+    CHECK(malformed && !stats);
+    CHECK(!edr::ParseDriverEvent(hdr, bytes, sizeof(bytes) - 2, ev, malformed, &stats));
+    CHECK(malformed && !stats);
 }
 
 /* ---- BuildDriverPolicy: config -> packed table round-trip ---- */
@@ -546,6 +602,53 @@ static void TestBuildDriverPolicy(void)
     CHECK(!edr::BuildDriverPolicy(cfg, 0u).error.empty());
 }
 
+static void TestPolicyQueueConfigMaskGenerationSync(void)
+{
+    EDR_QUEUE_CONFIG_STATE q = {};
+    EdrQueueConfigInit(&q, EDR_ENABLE_PROCESS | EDR_ENABLE_REGISTRY);
+    CHECK(q.ConfigMask == (EDR_ENABLE_PROCESS | EDR_ENABLE_REGISTRY));
+    CHECK(q.Generation == 1u);
+    CHECK(q.CommitSequence == 1u);
+    CHECK(EdrQueueConfigIsEnabled(&q, EDR_ENABLE_PROCESS) == 1);
+    CHECK(EdrQueueConfigIsEnabled(&q, EDR_ENABLE_BLOCK) == 0);
+
+    /* Commit sequence 2 enables FILE + BLOCK on generation 10. */
+    const unsigned int maskGen10 =
+        EDR_ENABLE_PROCESS | EDR_ENABLE_REGISTRY | EDR_ENABLE_FILE | EDR_ENABLE_BLOCK;
+    CHECK(EdrQueueConfigCommit(&q, 2u, 10u, maskGen10) == 1);
+    CHECK(q.CommitSequence == 2u);
+    CHECK(q.Generation == 10u);
+    CHECK(q.ConfigMask == maskGen10);
+    CHECK(EdrQueueConfigIsEnabled(&q, EDR_ENABLE_BLOCK) == 1);
+
+    /* Commit sequence 3 disables BLOCK and enables NET on generation 11. */
+    const unsigned int maskGen11 =
+        EDR_ENABLE_PROCESS | EDR_ENABLE_REGISTRY | EDR_ENABLE_NET;
+    CHECK(EdrQueueConfigCommit(&q, 3u, 11u, maskGen11) == 1);
+    CHECK(q.CommitSequence == 3u);
+    CHECK(q.Generation == 11u);
+    CHECK(q.ConfigMask == maskGen11);
+    CHECK(EdrQueueConfigIsEnabled(&q, EDR_ENABLE_BLOCK) == 0);
+    CHECK(EdrQueueConfigIsEnabled(&q, EDR_ENABLE_NET) == 1);
+
+    /* Late/interleaved mirror from writer of sequence 2 must be rejected so
+     * stale mask cannot overwrite committed generation 11. */
+    CHECK(EdrQueueConfigCommit(&q, 2u, 10u, maskGen10) == 0);
+    CHECK(q.CommitSequence == 3u);
+    CHECK(q.Generation == 11u);
+    CHECK(q.ConfigMask == maskGen11);
+    CHECK(EdrQueueConfigIsEnabled(&q, EDR_ENABLE_BLOCK) == 0);
+
+    /* Invalid commit arguments (zero generation, zero commit seq, unknown mask bits)
+     * must leave the committed state unchanged. */
+    CHECK(EdrQueueConfigCommit(&q, 4u, 0u, maskGen10) == 0);
+    CHECK(EdrQueueConfigCommit(&q, 0u, 12u, maskGen10) == 0);
+    CHECK(EdrQueueConfigCommit(&q, 4u, 12u, 0x80u) == 0);
+    CHECK(q.CommitSequence == 3u);
+    CHECK(q.Generation == 11u);
+    CHECK(q.ConfigMask == maskGen11);
+}
+
 } // namespace
 
 int main()
@@ -571,8 +674,11 @@ int main()
     TestPolicyVersionConstants();
     TestKillProcessIoctlContract();
     TestParseDriverBlockEvent();
+    TestRenameDestinationIsOptional();
     TestParseDriverNetConnectEvent();
+    TestDriverLossCounters();
     TestBuildDriverPolicy();
+    TestPolicyQueueConfigMaskGenerationSync();
 
     if (gFailures == 0) {
         std::printf("driver_protocol_tests: ALL PASS\n");

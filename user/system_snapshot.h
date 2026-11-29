@@ -31,7 +31,8 @@ std::string BuildSystemSnapshotManifest(const std::string& requestId,
                                         const std::string& snapshotPath,
                                         const std::string& treePath,
                                         const std::string& alertPath,
-                                        const std::string& evidencePath);
+                                        const std::string& evidencePath,
+                                        const std::string& responsePath = {});
 
 /* Write a snapshot report to a UTF-8 file path. Returns true on success. */
 bool WriteSystemSnapshotFile(const std::string& path, std::string& error,

@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "scope": "EventBus -> NtlmValidationDetector -> RuleEngine -> Alerter -> Reporter",
+  "input_kind": "synthetic edr::Event values using Security 4776 fields",
+  "source_collector_included": false,
+  "source_event_acceptance_claimed": false,
+  "metrics": [
+    "event_bus_attempted_accepted_rejected_consumed_dropped_overflow_pending_high_watermark",
+    "push_latency_p50_p95_max_ms",
+    "push_to_alerter_persist_latency_p50_p95_max_ms",
+    "reporter_queue_dropped_delivery_attempts_failures",
+    "process_cpu_percent_peak_working_set_bytes_peak_private_bytes"
+  ],
+  "scenarios": {
+    "quick": {
+      "duration_seconds": 2,
+      "events_per_second": 100,
+      "reporter_cache_limit": 1000,
+      "expect_event_bus_drops": false,
+      "expect_reporter_drops": false,
+      "expect_delivery_failure": false
+    },
+    "baseline": {
+      "duration_seconds": 1800,
+      "events_per_second": 100,
+      "reporter_cache_limit": 1000,
+      "expect_event_bus_drops": false,
+      "expect_reporter_drops": false,
+      "expect_delivery_failure": false
+    },
+    "overload": {
+      "duration_seconds": 300,
+      "events_per_second": 10000,
+      "reporter_cache_limit": 1000,
+      "expect_event_bus_drops": null,
+      "expect_reporter_drops": null,
+      "expect_delivery_failure": false
+    },
+    "disconnect": {
+      "duration_seconds": 30,
+      "events_per_second": 100,
+      "reporter_cache_limit": 8,
+      "expect_event_bus_drops": false,
+      "expect_reporter_drops": true,
+      "expect_delivery_failure": true
+    }
+  }
+}

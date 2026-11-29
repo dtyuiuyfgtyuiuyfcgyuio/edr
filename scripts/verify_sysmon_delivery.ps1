@@ -45,8 +45,50 @@ function Get-LogClearSnapshot {
 function Get-ChannelSnapshot {
     try {
         $item = Get-WinEvent -ListLog 'Microsoft-Windows-Sysmon/Operational' -ErrorAction Stop
-        return [pscustomobject]@{ ok=$true; log_name=$item.LogName; enabled=$item.IsEnabled; record_count=$item.RecordCount; last_write_utc=$(if($item.LastWriteTime){$item.LastWriteTime.ToUniversalTime().ToString('o')}else{$null}); mode=$item.LogMode; maximum_size_bytes=$item.MaximumSizeInBytes; error=$null }
+        if (-not $item.LogFilePath) { throw 'Sysmon log file identity is unavailable' }
+        $file = Get-Item -LiteralPath ([Environment]::ExpandEnvironmentVariables($item.LogFilePath)) -Force -ErrorAction Stop
+        if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Sysmon log file is not a regular file' }
+        return [pscustomobject]@{ ok=$true; log_name=$item.LogName; enabled=$item.IsEnabled; record_count=$item.RecordCount; oldest_record=$item.OldestRecordNumber; file_created_utc=$file.CreationTimeUtc.ToString('o'); last_write_utc=$(if($item.LastWriteTime){$item.LastWriteTime.ToUniversalTime().ToString('o')}else{$null}); mode=$item.LogMode; maximum_size_bytes=$item.MaximumSizeInBytes; error=$null }
     } catch { return [pscustomobject]@{ ok=$false; log_name='Microsoft-Windows-Sysmon/Operational'; enabled=$false; error=$_.Exception.Message } }
+}
+function Test-SysmonGeneration {
+    param([object[]]$Channels, [object[]]$ClearEvidence)
+    foreach ($entry in @($ClearEvidence)) {
+        if (-not $entry.ok -or $entry.truncated) {
+            return [pscustomobject]@{ok=$false;reason='log_clear_evidence_unavailable'}
+        }
+        foreach ($record in @($entry.events)) {
+            if ($record.log -ne 'System' -or [int]$record.event_id -ne 104) { continue }
+            try {
+                $xml = [xml]$record.native_xml
+                # System/Channel names the log carrying event 104. The
+                # cleared target is a separate UserData/EventData field.
+                $nodes = @($xml.SelectNodes("//*[local-name()='UserData']//*[local-name()='Channel'] | //*[local-name()='EventData']/*[local-name()='Data' and @Name='Channel']"))
+                if ($nodes.Count -ne 1 -or -not $nodes[0].InnerText) {
+                    return [pscustomobject]@{ok=$false;reason='log_clear_channel_ambiguous'}
+                }
+                if ($nodes[0].InnerText -in @('Microsoft-Windows-Sysmon/Operational','System')) {
+                    return [pscustomobject]@{ok=$false;reason='channel_generation_changed'}
+                }
+            } catch { return [pscustomobject]@{ok=$false;reason='log_clear_xml_unreadable'} }
+        }
+    }
+    $previous = $null
+    foreach ($channel in @($Channels)) {
+        if (-not $channel.ok -or -not $channel.enabled -or $null -eq $channel.record_count -or
+            -not $channel.file_created_utc -or ([long]$channel.record_count -gt 0 -and $null -eq $channel.oldest_record)) {
+            return [pscustomobject]@{ok=$false;reason='channel_generation_unavailable'}
+        }
+        if ($previous -and ($channel.file_created_utc -cne $previous.file_created_utc -or
+            ([long]$previous.record_count -gt 0 -and ([long]$channel.record_count -eq 0 -or
+                [decimal]$channel.oldest_record -lt [decimal]$previous.oldest_record -or
+                ([decimal]$channel.oldest_record + [decimal]$channel.record_count) -lt
+                    ([decimal]$previous.oldest_record + [decimal]$previous.record_count))))) {
+            return [pscustomobject]@{ok=$false;reason='channel_generation_changed'}
+        }
+        $previous = $channel
+    }
+    return [pscustomobject]@{ok=$true;reason='no_generation_change_observed'}
 }
 function Get-ProcessSnapshot {
     try {
@@ -83,16 +125,16 @@ function Get-SysmonRecordOverlap {
     }
     $callbackById = @{}
     foreach ($record in @($CallbackRecords)) {
-        if ($record.action -eq 'deliver' -and [int]$record.event_id -eq 9 -and $null -ne $record.record_id) {
-            $callbackById[[string]$record.record_id] = $record
+        if ($record.action -eq 'deliver' -and [int]$record.event_id -eq 9 -and $record.record_id_exact -is [string]) {
+            $callbackById[$record.record_id_exact] = $record
         }
     }
     $productionById = @{}
     foreach ($record in @($ProductionTrace)) {
         if ($record.component -eq 'edr-sysmon' -and $record.stage -eq 'bus' -and
             $record.success -eq $true -and [int]$record.event_id -eq 9 -and
-            $null -ne $record.record_id) {
-            $productionById[[string]$record.record_id] = $record
+            $record.record_id_exact -is [string]) {
+            $productionById[$record.record_id_exact] = $record
         }
     }
     $common = @()
@@ -270,11 +312,28 @@ try {
         })
     }
     $overlap = Get-SysmonRecordOverlap -NativeRecords $overlapNativeRecords -CallbackRecords $callbackRecords -ProductionTrace $productionTrace -TriggerPid $(if($triggerProcess){[uint32]$triggerProcess.Id}else{[uint32]0})
+    $persistedAlertIds = @{}
+    $alertPath = Join-Path $artifactDirectory 'alerts.jsonl'
+    if (Test-Path -LiteralPath $alertPath -PathType Leaf) {
+        try {
+            foreach ($line in (Get-Content -LiteralPath $alertPath -Encoding UTF8 -ErrorAction Stop)) {
+                $alert = ConvertFrom-Json -InputObject $line -ErrorAction Stop
+                if ($alert.rule -ceq 'EDR-544' -and $alert.fields.sysmon_event_id -ceq '9' -and
+                    $alert.fields.sysmon_channel -ceq 'Microsoft-Windows-Sysmon/Operational' -and
+                    $alert.fields.sysmon_record_id -is [string] -and $alert.fields.sysmon_record_id -cmatch '^[1-9][0-9]{0,19}$') {
+                    $persistedAlertIds[$alert.fields.sysmon_record_id] = $true
+                }
+            }
+        } catch { $runError = 'alert_evidence_invalid: ' + $_.Exception.Message }
+    }
+    $matchedAlertIds = @($overlap.common_record_ids | ForEach-Object { [string]$_ } |
+        Where-Object { $persistedAlertIds.ContainsKey($_) })
     $triggerProcessMatches = @(); if ($triggerProcess) { $triggerProcessMatches = $overlapNativeRecords }
     $logClearReadOk = @($logClearBefore | Where-Object { -not $_.ok -or $_.truncated }).Count -eq 0 -and @($logClearAfter | Where-Object { -not $_.ok -or $_.truncated }).Count -eq 0
-    $queryOk = $before.ok -and $after.ok -and $triggerBaseline.ok -and $channelBefore.ok -and $channelBefore.enabled -and $channel.ok -and $channel.enabled -and $channelAfter.ok -and $channelAfter.enabled -and -not $after.truncated -and $logClearReadOk -and -not $runError
+    $generation = Test-SysmonGeneration -Channels @($channelBefore,$channel,$channelAfter) -ClearEvidence $logClearAfter
+    $queryOk = $before.ok -and $after.ok -and $triggerBaseline.ok -and $channelBefore.ok -and $channelBefore.enabled -and $channel.ok -and $channel.enabled -and $channelAfter.ok -and $channelAfter.enabled -and -not $after.truncated -and $logClearReadOk -and $generation.ok -and -not $runError
     $triggerOk = (-not $trigger) -or ($triggerProcess -and -not $triggerTimedOut -and $triggerExitCode -eq 0 -and -not $runError -and $triggerProcessMatches.Count -gt 0)
-    if ($ready -and -not $runError -and $probeExitCode -eq 0 -and $queryOk -and $triggerOk -and $overlap.matched -and $probeSummary -and $probeSummary.collection_ok -and $probeSummary.rule_ok) { $result = 'completed' }
+    if ($ready -and -not $runError -and $probeExitCode -eq 0 -and $queryOk -and $triggerOk -and $matchedAlertIds.Count -gt 0 -and $probeSummary -and $probeSummary.collection_ok -and $probeSummary.rule_ok) { $result = 'completed' }
     elseif (-not $queryOk -or ($trigger -and -not $triggerProcess)) { $result = 'inconclusive' }
     $summary = [pscustomobject]@{
         result=$result; started_utc=$startedUtc.ToString('o'); ready=$ready; readiness_error=$readinessError; ready_utc=$(if($probeWindowStart){$probeWindowStart.ToString('o')}else{$null}); probe_window_end_utc=$(if($probeWindowEnd){$probeWindowEnd.ToString('o')}else{$null});
@@ -283,6 +342,8 @@ try {
         trigger_end_utc=$(if($triggerEndUtc){$triggerEndUtc.ToString('o')}else{$null}); trigger_exit_code=$triggerExitCode; trigger_exit_code_available=$triggerExitStatus.available; trigger_exit_code_error=$triggerExitStatus.error; trigger_timed_out=$triggerTimedOut;
         trigger_stdout_path=$(if($trigger){$triggerStdoutPath}else{$null}); trigger_stderr_path=$(if($trigger){$triggerStderrPath}else{$null});
         sysmon_channel_before=$channelBefore; sysmon_channel_at_ready=$channel; sysmon_channel_after=$channelAfter; log_clear_events_before=$logClearBefore; log_clear_events_during=$logClearAfter; processes_at_ready=$processesReady; processes_after=Get-ProcessSnapshot; event_id_9_before=$before; event_id_9_before_trigger=$triggerBefore; event_id_9_after=$after; new_event_id_9=$newEvent9; push_native_event9_overlap=$overlap; production_trace_bus_event9=@($productionTrace | Where-Object { $_.stage -eq 'bus' -and $_.event_id -eq 9 }); probe_summary=$probeSummary;
+        persisted_edr544_record_ids=$matchedAlertIds
+        sysmon_generation=$generation
         evidence_files=@('artifacts/ready.json','artifacts/health.json','artifacts/events.jsonl','artifacts/callback.jsonl','artifacts/alerts.jsonl','artifacts/stats.json','artifacts/summary.json','probe.stdout.txt','probe.stderr.txt','trigger.stdout.txt','trigger.stderr.txt')
     }
     $summary | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $runnerPath -Encoding UTF8
@@ -313,3 +374,4 @@ try {
 }
 Write-Output ($summary | ConvertTo-Json -Depth 10 -Compress)
 if ($result -ne 'completed') { exit 1 }
+exit 0

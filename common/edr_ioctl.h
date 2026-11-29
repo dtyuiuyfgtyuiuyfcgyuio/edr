@@ -47,7 +47,7 @@ extern "C" {
 #define IOCTL_EDR_FETCH_EVENT \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_EDR_SET_POLICY \
-    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_WRITE_ACCESS)
 
 /*
  * IOCTL_EDR_KILL_PROCESS (C+ response plane):
@@ -61,6 +61,23 @@ extern "C" {
  */
 #define IOCTL_EDR_KILL_PROCESS \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+
+/* Register the calling SYSTEM process as protected. No caller-supplied PID is
+ * accepted: the driver references PsGetCurrentProcess() directly. */
+#define IOCTL_EDR_REGISTER_PROTECTED_PROCESS \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x803, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+#define IOCTL_EDR_QUERY_PROTECTION \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x804, METHOD_BUFFERED, FILE_READ_ACCESS)
+
+#pragma pack(push, 1)
+typedef struct _EDR_PROTECTION_STATUS_V1 {
+    UINT32 version;
+    UINT32 size;
+    UINT32 callback_registered;
+    UINT32 current_process_protected;
+} EDR_PROTECTION_STATUS_V1;
+#pragma pack(pop)
+#define EDR_PROTECTION_STATUS_VERSION 1u
 
 /* PID is fixed width on the wire; HANDLE is only an internal kernel type. */
 #define EDR_KILL_PROCESS_REQUEST_SIZE 4u

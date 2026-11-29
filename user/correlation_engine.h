@@ -19,13 +19,14 @@
  * Each incident keeps the distinct ATT&CK tactics observed, ordered by first
  * sighting, which is the kill-chain stage sequence. Incidents are bounded and
  * time-expiring; an incident that has been quiet for longer than the window
- * is closed and only kept if it reached alerting severity.
+ * is closed. The legacy roll-up callback is filtered by the configured
+ * minimum alert count; lifecycle consumers still receive every transition.
  *
  * This is a *pure correlator*: it never calls the rule engine, never touches
  * the response channel, and never blocks. It annotates events with the
- * incident identity so downstream consumers can group by it, and it hands
- * completed incidents to a callback so the Agent can emit a single
- * roll-up alert per incident.
+ * incident identity so downstream consumers can group by it. The lifecycle
+ * callback receives every durable state transition; the legacy callback emits
+ * significance-filtered terminal roll-ups.
  *
  * Thread-safety: no internal synchronization. Only the single EventBus
  * consumer thread calls Observe (see main.cpp); the callback is invoked from
@@ -34,6 +35,7 @@
 #ifndef EDR_CORRELATION_ENGINE_H
 #define EDR_CORRELATION_ENGINE_H
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -70,6 +72,21 @@ struct Incident {
     std::vector<std::string> rules;
     std::vector<std::string> tactics;
     std::vector<IncidentStage> stages;
+    std::vector<std::string> alertRefs;
+};
+
+enum class IncidentLifecycleKind {
+    Open,
+    Update,
+    Merged,
+    Closed,
+};
+
+struct IncidentLifecycleEvent {
+    IncidentLifecycleKind kind = IncidentLifecycleKind::Update;
+    Incident incident;
+    std::string reason;
+    std::string mergedInto;
 };
 
 /* Correlation result for one observed alert. The engine returns this rather
@@ -78,6 +95,7 @@ struct Incident {
  * these fields if it wants them on the wire. */
 struct CorrelationAnnotation {
     std::string incidentId;
+    std::string alertReference;
     std::string stage;      /* first tactic of the alert, empty when unmapped */
     std::string tactics;    /* comma-separated incident tactic list */
     int score = 0;
@@ -88,6 +106,8 @@ struct CorrelationAnnotation {
 class CorrelationEngine {
 public:
     using IncidentCallback = std::function<void(const Incident&)>;
+    using LifecycleCallback =
+        std::function<void(const IncidentLifecycleEvent&)>;
     using RunIdFn = std::function<std::string()>;
 
     CorrelationEngine(bool enabled, uint32_t windowSeconds,
@@ -103,8 +123,16 @@ public:
      * is bounded by stateCapacity. */
     CorrelationAnnotation Observe(const Alert& alert);
 
+    /* Legacy roll-up callback. Called only for terminal incidents that meet
+     * minAlertsToClose; lifecycle records use SetLifecycleCallback instead. */
     void SetIncidentCallback(IncidentCallback callback) {
         m_callback = std::move(callback);
+    }
+
+    /* Emits the durable incident state stream: open, update, merged, closed.
+     * Merge and terminal events carry their reason/target identity explicitly. */
+    void SetLifecycleCallback(LifecycleCallback callback) {
+        m_lifecycleCallback = std::move(callback);
     }
 
     /* Invoked the first time an incident is created, before any of its later
@@ -121,10 +149,16 @@ public:
     /* Snapshot of open incidents, newest first, for on-demand reporting. */
     std::vector<Incident> Snapshot(size_t limit) const;
 
-    /* Flush incidents that have been quiet for longer than the window and
-     * invoke the callback for each. Called periodically by the Agent so a
-     * finished incident still produces its roll-up. */
+    /* Event-time maintenance for explicit event timestamp advancement. */
     void FlushExpired(uint64_t now100ns);
+
+    /* Consumer tick maintenance uses monotonic arrival time, keeping idle
+     * wall-clock passage separate from event timestamps and replay ordering. */
+    void FlushIdle(std::chrono::steady_clock::time_point now =
+                       std::chrono::steady_clock::now());
+
+    /* Close every remaining live incident with the caller-supplied reason. */
+    void FlushAll(const std::string& reason);
 
 private:
     struct EntityIndex {
@@ -135,6 +169,7 @@ private:
     struct IncidentState {
         Incident incident;
         std::unordered_map<std::string, size_t> stageIndex; /* tactic -> stages[] */
+        std::chrono::steady_clock::time_point lastArrival{};
     };
 
     struct ProcessAlias {
@@ -148,7 +183,12 @@ private:
     void PurgeExpired(uint64_t now100ns);
     void EvictOldestAlias();
     void EvictOldest();
-    void Emit(const IncidentState& state);
+    void Emit(const Incident& incident);
+    void EmitLifecycle(IncidentLifecycleKind kind, const Incident& incident,
+                       const std::string& reason = {},
+                       const std::string& mergedInto = {});
+    void CloseAndRetire(const std::string& incidentId,
+                        const std::string& reason);
     void Retire(const std::string& incidentId);
 
     /* Fold `sourceId` into `targetId` and retire the source. An alert that
@@ -165,13 +205,16 @@ private:
 
     bool m_enabled;
     uint64_t m_window100ns;
+    std::chrono::steady_clock::duration m_arrivalWindow;
     size_t m_stateCapacity;
     uint32_t m_minAlertsToClose;
     uint64_t m_sequence = 0;
     uint64_t m_latestTime100ns = 0;
     std::string m_runId;
+    uint64_t m_alertSequence = 0;
     std::string m_localEndpointId;
     IncidentCallback m_callback;
+    LifecycleCallback m_lifecycleCallback;
     IncidentCallback m_openedCallback;
     std::unordered_map<std::string, IncidentState> m_incidents;
     std::unordered_map<std::string, EntityIndex> m_entities;

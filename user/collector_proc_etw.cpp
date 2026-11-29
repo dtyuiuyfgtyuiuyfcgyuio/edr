@@ -25,32 +25,6 @@ static const GUID kProcProvider = {
     {0xA0, 0xC7, 0x2F, 0xAD, 0x1F, 0xD0, 0xE7, 0x16}
 };
 
-/* Small LRU-style cache for PID->full image path to avoid repeated
- * QueryFullProcessImageNameW calls on the same PID within a short window. */
-class ProcImagePathCache {
-public:
-    explicit ProcImagePathCache(size_t maxSize = 256) : m_maxSize(maxSize) {}
-
-    std::string Get(DWORD pid) {
-        auto it = m_cache.find(pid);
-        if (it != m_cache.end()) return it->second;
-        std::string path = ResolveProcessImagePath(pid);
-        if (!path.empty()) {
-            if (m_cache.size() >= m_maxSize) {
-                m_cache.erase(m_cache.begin());
-            }
-            m_cache[pid] = path;
-        }
-        return path;
-    }
-
-    void Erase(DWORD pid) { m_cache.erase(pid); }
-
-private:
-    size_t m_maxSize;
-    std::map<DWORD, std::string> m_cache;
-};
-
 class ProcEtwCollector : public ICollector {
 public:
     explicit ProcEtwCollector(bool fullImage = true, bool userSid = false)
@@ -291,16 +265,15 @@ private:
         std::string cmdline = StringProperty(rec, {L"CommandLine"});
         if (cmdline.empty()) cmdline = ReadProcessCommandLine(pid);
 
-        /* Resolve full image path if enabled. */
+        const uint64_t eventTime100ns =
+            static_cast<uint64_t>(rec->EventHeader.TimeStamp.QuadPart);
+
+        /* Resolve path and creation time from the same live-process handle,
+         * and publish the path only for the exact ETW process instance. */
         std::string imagePath;
-        if (m_fullImage) {
-            imagePath = m_pathCache.Get(pid);
-            if (imagePath.empty()) {
-                /* Fallback: try to construct from basename + System32. */
-                if (!image.empty())
-                    imagePath = "C:\\Windows\\System32\\" + image;
-            }
-        }
+        if (m_fullImage && createTime != 0)
+            ResolveProcessImagePathForInstance(pid, eventTime100ns, createTime,
+                                               imagePath);
         /* Cache the full path for parent resolution. */
         ProcessInfo processInfo{image, imagePath, createTime, processSequence};
         m_pidCache[pid] = processInfo;
@@ -323,7 +296,7 @@ private:
 
         Event ev;
         ev.type = EDR_EVT_PROCESS_START;
-        ev.ts100ns = static_cast<uint64_t>(rec->EventHeader.TimeStamp.QuadPart);
+        ev.ts100ns = eventTime100ns;
         ev.pid = pid;
         ev.ppid = ppid;
         ev.processStartTime100ns = createTime;
@@ -365,7 +338,6 @@ private:
         auto found = m_pidCache.find(pid);
         if (found != m_pidCache.end()) processInfo = found->second;
         m_pidCache.erase(pid);
-        m_pathCache.Erase(pid);
 
         Event ev;
         ev.type = EDR_EVT_PROCESS_STOP;
@@ -403,7 +375,6 @@ private:
     TRACEHANDLE m_sessionHandle = 0;
     TRACEHANDLE m_traceHandle = 0;
     std::map<DWORD, ProcessInfo> m_pidCache;
-    ProcImagePathCache m_pathCache;
     std::wstring m_sessionName;
 };
 

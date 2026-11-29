@@ -62,6 +62,8 @@
 #include "canary_detector.h"
 #include "collector_hook_scan.h"
 #include "hook_persistence_detector.h"
+#include "firewall_tamper_detector.h"
+#include "scheduled_task_detector.h"
 #include "task_abuse_detector.h"
 #include "masquerade_detector.h"
 #include "ppid_spoof_detector.h"
@@ -175,6 +177,7 @@
 #include "eventlog_tamper_detector.h"
 #include "ssh_abuse_detector.h"
 #include "health_heartbeat.h"
+#include "response_health_components.h"
 #include "dispatch_timing.h"
 #include "dispatch_timing_scope.h"
 #include "driver_load_detector.h"
@@ -229,7 +232,10 @@
 #include "process_tree_builder.h"
 #include "security_baseline.h"
 #include "system_snapshot.h"
+#include "preaction_snapshot.h"
 #include "triage_pack.h"
+#include "guard_service.h"
+#include "self_protection_client.h"
 #include "ioc_sweep.h"
 #include "edr_event.h"
 #include "event_bus.h"
@@ -312,6 +318,8 @@ public:
     ProcessTreeBuilder* processTree = nullptr;
     CanaryDetector* canary = nullptr;
     HookPersistenceDetector* hookPersist = nullptr;
+    FirewallTamperDetector* firewallTamper = nullptr;
+    ScheduledTaskDetector* scheduledTask = nullptr;
     TaskAbuseDetector* taskAbuse = nullptr;
     MasqueradeDetector* masquerade = nullptr;
     PpidSpoofDetector* ppidSpoof = nullptr;
@@ -422,6 +430,10 @@ public:
     EventlogTamperDetector* eventlogTamper = nullptr;
     SshAbuseDetector* sshAbuse = nullptr;
 
+    void OnTick(uint64_t, std::chrono::steady_clock::time_point idleWatermark) override {
+        if (correlation) correlation->FlushIdle(idleWatermark);
+    }
+
     void OnEvent(const Event& event) override {
         DispatchTimingScope duration(timing, event.type);
         if (DeliverReportOnlyEvent(event, reporter, redact, rules)) return;
@@ -498,6 +510,10 @@ public:
             canary && canary->Inspects(event.type);
         const bool enrichWithHookPersist =
             hookPersist && hookPersist->Inspects(event.type);
+        const bool enrichWithFirewallTamper =
+            firewallTamper && firewallTamper->Inspects(event.type);
+        const bool enrichWithScheduledTask =
+            scheduledTask && scheduledTask->Inspects(event.type);
         const bool enrichWithTaskAbuse =
             taskAbuse && taskAbuse->Inspects(event.type);
         const bool enrichWithMasquerade =
@@ -796,6 +812,7 @@ public:
             enrichWithUsbExfil || enrichWithFirewallRule ||
             enrichWithShareChange || enrichWithLocalAccount ||
               enrichWithCanary || enrichWithHookPersist ||
+              enrichWithFirewallTamper || enrichWithScheduledTask ||
               enrichWithTaskAbuse || enrichWithMasquerade ||
                enrichWithPpidSpoof || enrichWithNetDiscovery ||
                enrichWithPrivateKey || enrichWithAccessibilityHijack ||
@@ -958,6 +975,10 @@ public:
                 canary->Enrich(enriched);
             if (enrichWithHookPersist)
                 hookPersist->Enrich(enriched);
+            if (enrichWithFirewallTamper)
+                firewallTamper->Enrich(enriched);
+            if (enrichWithScheduledTask)
+                scheduledTask->Enrich(enriched);
             if (enrichWithTaskAbuse)
                 taskAbuse->Enrich(enriched);
             if (enrichWithMasquerade)
@@ -1949,6 +1970,8 @@ static void InjectCorrelationSelftestEvents(EventBus& bus, const Config& cfg) {
     }
 }
 
+static SelfProtectionClient* g_serviceSelfProtection = nullptr;
+
 class Agent {
 public:
     int Run(Config& cfg, const std::function<void()>& onReady = {}) {
@@ -1968,9 +1991,29 @@ public:
         if (!m_rulesCliPath.empty()) {
             cfg.rulesPath = m_rulesCliPath;
         }
+        if (cfg.autoResponseEnable && cfg.autoResponseIsolateBeforeTerminate) {
+            if (!cfg.autoResponseTreeTermination || !cfg.responseChannelEnable ||
+                !cfg.responseEnableProcessTermination || !cfg.enableHostIsolation ||
+                !HostIsolationController::ValidateIsolationParameters(
+                    cfg.hostIsolationManagementIp, cfg.hostIsolationAllowedPorts, err)) {
+                std::fprintf(stderr, "[edr] auto_response.isolate_before_terminate requires "
+                    "tree_termination, a real termination channel, host isolation and "
+                    "a valid management policy: %s\n", err.c_str());
+                return 2;
+            }
+        }
+        if (!m_bus.Configure(cfg.eventBusCapacity,
+                             static_cast<size_t>(cfg.eventBusMaxBytes),
+                             static_cast<size_t>(cfg.eventBusMaxEventBytes))) {
+            std::fprintf(stderr,
+                         "[edr] event bus limits cannot change after startup\n");
+            return 2;
+        }
 
         if (cfg.responseChannelEnable) {
             m_responseServer = std::make_unique<ResponseServer>();
+            m_responseServer->SetAuditStorageLimits(cfg.auditMaxRetainedSegments,
+                                                    cfg.auditMaxTotalBytes);
             if (!m_responseServer->Start(cfg.responsePipeName,
                     cfg.responseCommandKeyFile, cfg.responseAuditPath,
                     cfg.responseEnableProcessTermination, err,
@@ -1979,7 +2022,10 @@ public:
                     cfg.responseMaxTreeSize,
                     cfg.responseEnableDeleteFile,
                     cfg.responseEnableProcessSuspend,
-                    cfg.responseEnableProcessResume)) {
+                    cfg.responseEnableProcessResume,
+                    cfg.auditSegmentMaxRecords != 0
+                        ? cfg.auditSegmentMaxRecords : 100000,
+                    cfg.auditSegmentMaxBytes)) {
                 std::fprintf(stderr,
                     "[edr] response channel enabled but startup failed: %s\n",
                     err.c_str());
@@ -1996,6 +2042,13 @@ public:
         /* Host isolation controller initialization. */
         if (cfg.enableHostIsolation) {
             m_hostIsolation = std::make_unique<HostIsolationController>();
+            const auto isolationState = m_hostIsolation->GetStatus();
+            if (!isolationState.known) {
+                std::fprintf(stderr, "[edr] host isolation state unknown: %s\n",
+                    isolationState.error.c_str());
+            } else if (isolationState.isolated) {
+                std::fprintf(stderr, "[edr] persistent host isolation detected\n");
+            }
             if (m_responseServer) {
                 HostIsolationController* isolation = m_hostIsolation.get();
                 const std::string configuredManagementIp = cfg.hostIsolationManagementIp;
@@ -2014,25 +2067,15 @@ public:
                         return result;
                     }
                     std::string error;
-                    if (enable) {
-                        if (isolation->EnableIsolation(managementIp,
-                                allowedPorts, error)) {
-                            result.success = true;
-                            result.status = "isolated";
-                        } else {
-                            result.success = false;
-                            result.status = "enable_failed";
-                            result.error = error;
-                        }
+                    const auto change = enable ? isolation->EnableIsolation(managementIp, allowedPorts, error)
+                                               : isolation->DisableIsolation(error);
+                    result.success = change == HostIsolationChange::Confirmed;
+                    if (result.success) {
+                        result.status = enable ? "isolated" : "restored";
                     } else {
-                        if (isolation->DisableIsolation(error)) {
-                            result.success = true;
-                            result.status = "restored";
-                        } else {
-                            result.success = false;
-                            result.status = "disable_failed";
-                            result.error = error;
-                        }
+                        result.status = change == HostIsolationChange::Unknown ? "outcome_unknown" :
+                            enable ? "enable_failed" : "disable_failed";
+                        result.error = std::move(error);
                     }
                     return result;
                 });
@@ -2064,6 +2107,12 @@ public:
 
         m_alerter = std::make_unique<Alerter>(cfg.alertsPath, cfg.redact,
                                               cfg.eventLog);
+        m_alerter->SetStorageLimits(cfg.auditMaxRetainedSegments,
+                                    cfg.auditMaxTotalBytes);
+        m_alerter->SetSegmentLimits(
+            cfg.auditSegmentMaxRecords != 0 ? cfg.auditSegmentMaxRecords
+                                            : 100000,
+            cfg.auditSegmentMaxBytes);
         if (!m_alerter->Open()) {
             std::fprintf(stderr, "[edr] cannot open %s; alert persistence unavailable\n",
                          cfg.alertsPath.c_str());
@@ -2167,60 +2216,46 @@ public:
                     cfg.autoResponseSuspendBeforeTerminate,
                     cfg.autoResponseMaxTreeDepth,
                     cfg.autoResponseIsolateBeforeTerminate,
-                    AutoResponder::IsolationFn{},
+                    cfg.autoResponseIsolateBeforeTerminate
+                        ? AutoResponder::IsolationFn(
+                            [isolation = m_hostIsolation.get(),
+                             managementIp = cfg.hostIsolationManagementIp,
+                             allowedPorts = cfg.hostIsolationAllowedPorts](std::string& error) {
+                                return isolation->EnableIsolation(managementIp, allowedPorts, error);
+                            })
+                        : AutoResponder::IsolationFn{},
                     cfg.autoResponseCaptureSnapshot ?
                         [snapshotDir = cfg.autoResponseSnapshotDir,
                          maxDepth = cfg.processTreeMaxDepth, this](
                             const Alert& alert, const std::string& requestId,
                             std::string& evidencePath) -> bool {
-                            std::wstring baseDir = snapshotDir.empty()
-                                ? Utf8ToWide("C:\\ProgramData\\EDR\\evidence")
-                                : Utf8ToWide(snapshotDir);
-                            if (baseDir.empty()) return false;
-                            std::wstring requestWide = Utf8ToWide(requestId);
-                            if (requestWide.empty()) return false;
-                            std::wstring dir = baseDir + L"\\" + requestWide;
-                            if (!CreateDirectoryW(baseDir.c_str(), nullptr) &&
-                                GetLastError() != ERROR_ALREADY_EXISTS) {
-                                return false;
-                            }
-                            if (!CreateDirectoryW(dir.c_str(), nullptr) &&
-                                GetLastError() != ERROR_ALREADY_EXISTS) {
-                                return false;
-                            }
-                            std::string snapshotTextPath = WideToUtf8((dir + L"\\snapshot.txt").c_str());
+                            evidencePath.clear();
+                            const std::string basePath = snapshotDir.empty()
+                                ? "C:\\ProgramData\\EDR\\evidence" : snapshotDir;
+                            edr::PreactionSnapshotBundlePaths paths;
                             std::string error;
+                            if (!edr::BuildPreactionSnapshotBundlePaths(
+                                    basePath, requestId, paths, error)) return false;
                             edr::SnapshotOptions options;
                             options.processTreeDepth = maxDepth;
-                            if (!edr::WriteSystemSnapshotFile(snapshotTextPath, error, options)) {
+                            edr::PreactionSnapshotBundlePayloads payloads;
+                            payloads.snapshotText = edr::BuildSystemSnapshotText(options);
+                            payloads.processTreeJson = m_processTree && alert.event && alert.event->pid > 0
+                                ? m_processTree->GetProcessTreeJson(alert.event->pid, maxDepth) : "{}";
+                            payloads.alertJson = AlertToJsonLine(alert, false);
+                            payloads.responseJson = "{\"requestId\":\"" + jsonlite::escape(requestId) +
+                                "\",\"ruleId\":\"" + jsonlite::escape(alert.ruleId) +
+                                "\",\"action\":\"" + jsonlite::escape(alert.action) +
+                                "\",\"severity\":\"" + jsonlite::escape(alert.severity) + "\"}";
+                            payloads.manifestJson = edr::BuildSystemSnapshotManifest(
+                                requestId, alert.ruleId, alert.severity, alert.action,
+                                paths.snapshotPath, paths.processTreePath, paths.alertPath,
+                                paths.snapshotPath, paths.responsePath);
+                            if (!edr::WritePreactionSnapshotBundle(paths, payloads, error)) {
+                                std::fprintf(stderr, "[edr] pre-action snapshot failed: %s\n", error.c_str());
                                 return false;
                             }
-                            std::string treePath = WideToUtf8((dir + L"\\process_tree.json").c_str());
-                            std::ofstream treeOut(treePath, std::ios::binary);
-                            if (!treeOut) return false;
-                            if (m_processTree && alert.event && alert.event->pid > 0) {
-                                treeOut << m_processTree->GetProcessTreeJson(alert.event->pid, maxDepth);
-                            } else {
-                                treeOut << "{}";
-                            }
-                            std::string alertPath = WideToUtf8((dir + L"\\alert.json").c_str());
-                            std::ofstream alertOut(alertPath, std::ios::binary);
-                            if (!alertOut) return false;
-                            alertOut << AlertToJsonLine(alert, false);
-                            std::string responsePath = WideToUtf8((dir + L"\\response.json").c_str());
-                            std::ofstream responseOut(responsePath, std::ios::binary);
-                            if (!responseOut) return false;
-                            responseOut << "{\"requestId\":\"" << jsonlite::escape(requestId) << "\",";
-                            responseOut << "\"ruleId\":\"" << jsonlite::escape(alert.ruleId) << "\",";
-                            responseOut << "\"action\":\"" << jsonlite::escape(alert.action) << "\",";
-                            responseOut << "\"severity\":\"" << jsonlite::escape(alert.severity) << "\"}";
-                            std::string manifestPath = WideToUtf8((dir + L"\\manifest.json").c_str());
-                            std::ofstream manifest(manifestPath, std::ios::binary);
-                            if (!manifest) return false;
-                            manifest << edr::BuildSystemSnapshotManifest(
-                                requestId, alert.ruleId, alert.severity, alert.action,
-                                snapshotTextPath, treePath, alertPath, snapshotTextPath);
-                            evidencePath = snapshotTextPath;
+                            evidencePath = paths.snapshotPath;
                             return true;
                         } : AutoResponder::SnapshotWriterFn{},
                     cfg.autoResponseParentWhitelist);
@@ -2243,6 +2278,7 @@ public:
         }
 
         m_rules.SetAlertCallback([this](const Alert& alert) {
+            std::optional<Alert> correlatedAlert;
             /* Correlate before dispatching so the roll-up sees this alert and
              * the incident id is available to any consumer that wants it. The
              * correlator is a pure observer: it never triggers a response.
@@ -2253,6 +2289,10 @@ public:
                 const CorrelationAnnotation annotation =
                     m_correlation->Observe(alert);
                 if (!annotation.incidentId.empty()) {
+                    if (!annotation.alertReference.empty()) {
+                        correlatedAlert = alert;
+                        correlatedAlert->incidentAlertRef = annotation.alertReference;
+                    }
                     std::fprintf(stderr,
                         "[edr] %s %s -> %s (stage=%s, alerts=%u)\n",
                         alert.severity.c_str(), alert.ruleId.c_str(),
@@ -2263,13 +2303,14 @@ public:
                         m_rollup->Publish(annotation, *alert.event);
                 }
             }
-            m_alerter->OnAlert(alert);
+            const Alert& dispatched = correlatedAlert ? *correlatedAlert : alert;
+            m_alerter->OnAlert(dispatched);
             if (m_reporter) {
-                m_reporter->Enqueue(AlertToJsonLine(alert, m_redact));
+                m_reporter->Enqueue(AlertToJsonLine(dispatched, m_redact));
             }
             if (m_syslogForwarder) {
                 m_syslogForwarder->Enqueue(alert.severity, alert.ruleId,
-                                           AlertToJsonLine(alert, m_redact));
+                                           AlertToJsonLine(dispatched, m_redact));
             }
             /* Webhook is fed from Alerter::SetSink (OnAlert tail) so rule
              * alerts and responder follow-ups are mirrored exactly once. */
@@ -2652,6 +2693,18 @@ public:
             m_dispatch.hookPersist = m_hookPersist.get();
             std::fprintf(stderr, "[edr] hook persistence detector ready\n");
         }
+        if (cfg.firewallTamperEnable) {
+            m_firewallTamper = std::make_unique<FirewallTamperDetector>(
+                true, cfg.firewallTamperWindowSeconds, cfg.firewallTamperStateCapacity);
+            m_dispatch.firewallTamper = m_firewallTamper.get();
+            std::fprintf(stderr, "[edr] firewall tamper detector ready\n");
+        }
+        if (cfg.scheduledTaskEnable) {
+            m_scheduledTask = std::make_unique<ScheduledTaskDetector>(
+                true, cfg.scheduledTaskWindowSeconds, cfg.scheduledTaskStateCapacity);
+            m_dispatch.scheduledTask = m_scheduledTask.get();
+            std::fprintf(stderr, "[edr] scheduled task detector ready\n");
+        }
         if (cfg.taskAbuseEnable) {
             TaskAbuseDetector::Settings settings;
             settings.enabled = true;
@@ -2923,9 +2976,16 @@ public:
              * analyst actually wants, so losing them at process exit would
              * waste the correlator's whole output. A write failure is loud but
              * never disables detection. */
+            const size_t incidentSegmentRecords =
+                cfg.auditSegmentMaxRecords != 0
+                    ? static_cast<size_t>(cfg.auditSegmentMaxRecords)
+                    : cfg.correlationMaxRecords;
             m_incidentStore = std::make_unique<IncidentStore>(
                 cfg.correlationIncidentPath, cfg.redact,
-                cfg.correlationMaxRecords);
+                incidentSegmentRecords);
+            m_incidentStore->SetSegmentByteLimit(cfg.auditSegmentMaxBytes);
+            m_incidentStore->SetStorageLimits(cfg.auditMaxRetainedSegments,
+                                              cfg.auditMaxTotalBytes);
             const bool storeOpen = m_incidentStore->Open();
             if (m_incidentStore->Enabled() && !storeOpen) {
                 std::fprintf(stderr,
@@ -2937,20 +2997,17 @@ public:
             /* The callback runs on the EventBus consumer thread, so it must
              * stay cheap: serialize and append, no blocking work. */
             IncidentStore* store = m_incidentStore.get();
-            m_correlation->SetIncidentCallback([store](const Incident& incident) {
+            m_correlation->SetIncidentCallback([](const Incident& incident) {
                 std::fprintf(stderr,
                     "[edr] incident %s closed: severity=%s score=%d alerts=%u stages=%zu\n",
                     incident.id.c_str(), incident.severity.c_str(),
                     incident.score,
                     static_cast<unsigned>(incident.alertCount),
                     incident.stages.size());
-                if (store != nullptr) {
-                    store->OnIncidentClosed(incident);
-                }
             });
-            m_correlation->SetIncidentOpenedCallback([store](const Incident& incident) {
+            m_correlation->SetLifecycleCallback([store](const IncidentLifecycleEvent& event) {
                 if (store != nullptr) {
-                    store->OnIncidentOpened(incident);
+                    store->OnIncidentLifecycle(event);
                 }
             });
             m_dispatch.correlation = m_correlation.get();
@@ -3821,6 +3878,15 @@ public:
                 static_cast<unsigned>(cfg.healthDispatchSlowWarnUs),
                 static_cast<unsigned>(cfg.healthDispatchWarnCooldownSeconds));
         }
+        /* Publish the complete dispatch graph before the consumer or any
+         * collector starts. A later plain-pointer write would race OnEvent. */
+        if (cfg.enableProcessTreeEnrich) {
+            m_processTree = std::make_unique<ProcessTreeBuilder>();
+            m_dispatch.processTree = m_processTree.get();
+            std::fprintf(stderr, "[edr] process tree builder ready (max_depth=%lu, prune_age=%llu ms)\n",
+                (unsigned long)cfg.processTreeMaxDepth,
+                (unsigned long long)cfg.processTreePruneAgeMs);
+        }
         m_bus.Start(&m_dispatch);
 
         if (cfg.selftest) {
@@ -3833,6 +3899,11 @@ public:
             }
             Sleep(200); /* allow sink callbacks to flush */
             m_bus.Stop();
+            const bool processTreeObserved = m_processTree && m_processTree->HasProcess(4242);
+            std::fprintf(stderr, "[edr] selftest process_tree_observed=%d\n",
+                         processTreeObserved ? 1 : 0);
+            if (m_correlation) m_correlation->FlushAll("shutdown");
+            if (m_incidentStore) m_incidentStore->Close();
             if (m_behaviorBaseline && !cfg.behaviorBaselinePath.empty() &&
                 !m_behaviorBaseline->Save())
                 std::fprintf(stderr, "[edr] behavior baseline save failed: %s\n",
@@ -3848,7 +3919,7 @@ public:
             m_hostIsolation.reset();
             std::fprintf(stderr, "[edr] selftest done; check %s\n",
                          cfg.alertsPath.c_str());
-            return 0;
+            return !cfg.enableProcessTreeEnrich || processTreeObserved ? 0 : 2;
         }
 
         bool iMonitorStarted = cfg.enableIMonitor &&
@@ -4017,7 +4088,37 @@ if (cfg.enablePrivilegeEsc)
                 "started=" + std::to_string(m_collectors.size()),
                 m_reporter.get(), m_eventReporter.get(), [this] {
                     std::vector<HealthComponent> components;
+                    if (g_serviceSelfProtection) {
+                        const auto status = g_serviceSelfProtection->Snapshot();
+                        HealthComponent protection;
+                        protection.name = "self_protection";
+                        protection.state = status.healthy ? "available" : "unavailable";
+                        protection.countersAvailable = true;
+                        protection.counters = {{"last_error_win32", status.error},
+                            {"attempted", status.attempted ? 1u : 0u},
+                            {"callback_registered", status.callback_registered ? 1u : 0u},
+                            {"current_process_protected", status.current_process_protected ? 1u : 0u}};
+                        components.push_back(std::move(protection));
+                    }
                     components.push_back(SampleDispatchTimingHealth(m_dispatchTiming.get()));
+                    if (m_autoResponder) {
+                        components.push_back(MakeAutoResponderHealthComponent(
+                            m_autoResponder->GetHealthStatus()));
+                    } else {
+                        HealthComponent component;
+                        component.name = "auto_response";
+                        component.state = "disabled";
+                        components.push_back(std::move(component));
+                    }
+                    if (m_responseServer) {
+                        components.push_back(MakeResponseServerHealthComponent(
+                            m_responseServer->HealthSnapshot()));
+                    } else {
+                        HealthComponent component;
+                        component.name = "response_server";
+                        component.state = "disabled";
+                        components.push_back(std::move(component));
+                    }
                     if (m_ntlmValidation) {
                         const auto stats = m_ntlmValidation->GetStats();
                         HealthComponent ntlm;
@@ -4050,10 +4151,21 @@ if (cfg.enablePrivilegeEsc)
                     alerts.state = "unavailable";
                     if (m_alerter) {
                         const auto status = m_alerter->GetWriteStatus();
-                        alerts.state = status.writable ? "writable" : "unavailable";
+                        alerts.state = status.writable
+                            ? status.storageState == "warning" ? "warning" : "writable"
+                            : status.storageState;
                         alerts.countersAvailable = true;
                         alerts.counters = {{"write_failures", status.writeFailures},
-                                           {"chain_sequence", status.chainSequence}};
+                                           {"chain_sequence", status.chainSequence},
+                                           {"segment_sequence", status.segmentSequence},
+                                           {"segment_records", status.segmentRecords},
+                                           {"segment_bytes", status.segmentBytes},
+                                           {"segment_record_limit", status.segmentRecordLimit},
+                                           {"segment_byte_limit", status.segmentByteLimit},
+                                           {"sealed_segments", status.sealedSegments},
+                                           {"storage_total_bytes", status.totalBytes},
+                                           {"storage_quota_bytes", status.quotaBytes},
+                                           {"manifest_bytes", status.manifestBytes}};
                     }
                     components.push_back(std::move(alerts));
                     HealthComponent incidents;
@@ -4063,13 +4175,22 @@ if (cfg.enablePrivilegeEsc)
                         const auto status = m_incidentStore->GetWriteStatus();
                         incidents.state = !status.enabled ? "disabled" :
                             status.truncated ? "truncated" :
-                            status.writable ? "writable" :
-                            status.open && status.lastError == "per-instance incident record limit reached"
-                                ? "capacity_reached" : "unavailable";
+                            status.writable
+                                ? status.storageState == "warning" ? "warning" : "writable"
+                                : status.storageState;
                         incidents.countersAvailable = true;
                         incidents.counters = {{"write_failures", status.writeFailures},
                                               {"dropped", status.dropped},
-                                              {"chain_sequence", status.chainSequence}};
+                                              {"chain_sequence", status.chainSequence},
+                                              {"segment_sequence", status.segmentSequence},
+                                              {"segment_records", status.segmentRecords},
+                                              {"segment_bytes", status.segmentBytes},
+                                              {"segment_record_limit", status.segmentRecordLimit},
+                                              {"segment_byte_limit", status.segmentByteLimit},
+                                              {"sealed_segments", status.sealedSegments},
+                                              {"storage_total_bytes", status.totalBytes},
+                                              {"storage_quota_bytes", status.quotaBytes},
+                                              {"manifest_bytes", status.manifestBytes}};
                     }
                     components.push_back(std::move(incidents));
                     return components;
@@ -4084,15 +4205,6 @@ if (cfg.enablePrivilegeEsc)
             }
         } else {
             std::fprintf(stderr, "[edr-health] {\"sampling\":\"disabled\",\"last_sample_ts\":null}\n");
-        }
-
-        // Initialize process tree builder
-        if (cfg.enableProcessTreeEnrich) {
-            m_processTree = std::make_unique<ProcessTreeBuilder>();
-            m_dispatch.processTree = m_processTree.get();
-            std::fprintf(stderr, "[edr] process tree builder ready (max_depth=%lu, prune_age=%llu ms)\n",
-                (unsigned long)cfg.processTreeMaxDepth,
-                (unsigned long long)cfg.processTreePruneAgeMs);
         }
 
         if (onReady) onReady();
@@ -4134,7 +4246,7 @@ if (cfg.enablePrivilegeEsc)
          * final manual flush closes every chain that is still open and gives
          * the store its last records before the file handle goes away. */
         if (m_correlation) {
-            m_correlation->FlushExpired(Now100ns());
+            m_correlation->FlushAll("shutdown");
         }
         if (m_incidentStore) m_incidentStore->Close();
         if (m_autoResponder) m_autoResponder->Stop(); /* drain + join */
@@ -4220,6 +4332,8 @@ std::unique_ptr<MemoryScannerDetector> m_memoryScanner;
 std::unique_ptr<DriverLoadDetector> m_driverLoad;
 std::unique_ptr<CanaryDetector> m_canary;
 std::unique_ptr<HookPersistenceDetector> m_hookPersist;
+std::unique_ptr<FirewallTamperDetector> m_firewallTamper;
+std::unique_ptr<ScheduledTaskDetector> m_scheduledTask;
 std::unique_ptr<TaskAbuseDetector> m_taskAbuse;
 std::unique_ptr<MasqueradeDetector> m_masquerade;
 std::unique_ptr<PpidSpoofDetector> m_ppidSpoof;
@@ -4459,6 +4573,12 @@ static VOID WINAPI ServiceMain(DWORD argc, LPWSTR* argv) {
         return;
     }
     ReportServiceStatus(SERVICE_START_PENDING, NO_ERROR, 0, 30000);
+    SelfProtectionClient selfProtection;
+    g_serviceSelfProtection = &selfProtection;
+    if (!selfProtection.Start()) {
+        LogServiceEvent(EVENTLOG_WARNING_TYPE, 1004,
+                        L"EDR driver self-protection worker could not start");
+    }
     LogServiceEvent(EVENTLOG_INFORMATION_TYPE, 1001,
                     L"EDR Agent service starting");
 
@@ -4469,6 +4589,9 @@ static VOID WINAPI ServiceMain(DWORD argc, LPWSTR* argv) {
             ReportServiceStatus(SERVICE_RUNNING);
         }
     });
+
+    selfProtection.Stop();
+    g_serviceSelfProtection = nullptr;
 
     if (rc == 0) {
         LogServiceEvent(EVENTLOG_INFORMATION_TYPE, 1002,
@@ -4563,7 +4686,7 @@ static bool InstallService(const edr::Options& options) {
     }
 
     SC_HANDLE svc = CreateServiceW(manager, edr::kServiceName, L"EDR Agent",
-        SERVICE_CHANGE_CONFIG | SERVICE_QUERY_STATUS,
+        SERVICE_CHANGE_CONFIG | SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | SERVICE_START | DELETE,
         SERVICE_WIN32_OWN_PROCESS,
         SERVICE_AUTO_START, SERVICE_ERROR_NORMAL,
         command.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr);
@@ -4587,30 +4710,17 @@ static bool InstallService(const edr::Options& options) {
             GetLastError());
     }
 
-    SC_ACTION recoveryActions[] = {
-        { SC_ACTION_RESTART, 5000 },
-        { SC_ACTION_RESTART, 15000 },
-        { SC_ACTION_NONE, 0 }
-    };
-    SERVICE_FAILURE_ACTIONSW failureActions = {};
-    failureActions.dwResetPeriod = 86400;
-    failureActions.cActions =
-        static_cast<DWORD>(std::size(recoveryActions));
-    failureActions.lpsaActions = recoveryActions;
-    if (!ChangeServiceConfig2W(
-            svc, SERVICE_CONFIG_FAILURE_ACTIONS, &failureActions)) {
-        std::fprintf(stderr,
-            "[edr] warning: cannot set service recovery actions: %lu\n",
-            GetLastError());
-    }
-
-    SERVICE_FAILURE_ACTIONS_FLAG failureFlag = {};
-    failureFlag.fFailureActionsOnNonCrashFailures = TRUE;
-    if (!ChangeServiceConfig2W(
-            svc, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, &failureFlag)) {
-        std::fprintf(stderr,
-            "[edr] warning: cannot enable service recovery policy: %lu\n",
-            GetLastError());
+    DWORD recoveryError = ERROR_SUCCESS;
+    if (!edr::guard::ConfigureRecoveryPolicy(svc, &recoveryError)) {
+        std::fprintf(stderr, "[edr] service recovery policy failed: %lu\n",
+                     recoveryError);
+        if (!DeleteService(svc)) {
+            std::fprintf(stderr, "[edr] cannot roll back service creation: %lu\n",
+                         GetLastError());
+        }
+        CloseServiceHandle(svc);
+        CloseServiceHandle(manager);
+        return false;
     }
 
     CloseServiceHandle(svc);

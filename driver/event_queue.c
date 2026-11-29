@@ -20,6 +20,7 @@
  *     the cancel routine; the loser must not touch the IRP.
  */
 #include "edrdrv.h"
+#include "policy_queue_sync.h"
 
 static DRIVER_CANCEL EdrFetchCancel;
 
@@ -73,6 +74,8 @@ static VOID EdrRingDrainLocked(_Inout_ EDR_QUEUE* Q,
             /* Corrupt slot: drop defensively. */
             Q->Head = (Q->Head + 1) % EDR_QUEUE_CAPACITY;
             Q->Count--;
+            Q->CorruptSlots++;
+            Q->StatsPending = 1;
             continue;
         }
         if (used + evLen > OutCap) {
@@ -126,7 +129,15 @@ NTSTATUS EdrQueueInit(_In_ EDR_QUEUE* Q)
     if (Q->Slots == NULL) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    Q->ConfigMask = EDR_ENABLE_PROCESS | EDR_ENABLE_REGISTRY; /* boot mask */
+    {
+        EDR_QUEUE_CONFIG_STATE bootConfig;
+        EdrQueueConfigInit(&bootConfig,
+                           EDR_ENABLE_PROCESS | EDR_ENABLE_REGISTRY);
+        Q->ConfigMask = bootConfig.ConfigMask;
+        Q->ConfigGeneration = bootConfig.Generation;
+        Q->ConfigCommitSeq = bootConfig.CommitSequence;
+    }
+    Q->StatsPending = 1; /* initial counter capabilities and zero sample */
     return STATUS_SUCCESS;
 }
 
@@ -152,6 +163,29 @@ BOOLEAN EdrQueueIsEnabled(_In_ EDR_QUEUE* Q, _In_ ULONG MaskBit)
     enabled = (Q->ConfigMask & MaskBit) != 0;
     KeReleaseSpinLock(&Q->Lock, irql);
     return enabled;
+}
+
+VOID EdrQueueSyncConfigMask(_Inout_ EDR_QUEUE* Q,
+                            _In_ ULONG CommitSeq,
+                            _In_ ULONG Generation,
+                            _In_ ULONG EnableMask)
+{
+    KIRQL irql;
+    EDR_QUEUE_CONFIG_STATE state;
+
+    if (Q == NULL) {
+        return;
+    }
+    KeAcquireSpinLock(&Q->Lock, &irql);
+    state.ConfigMask = Q->ConfigMask;
+    state.Generation = Q->ConfigGeneration;
+    state.CommitSequence = Q->ConfigCommitSeq;
+    if (EdrQueueConfigCommit(&state, CommitSeq, Generation, EnableMask) != 0) {
+        Q->ConfigMask = state.ConfigMask;
+        Q->ConfigGeneration = state.Generation;
+        Q->ConfigCommitSeq = state.CommitSequence;
+    }
+    KeReleaseSpinLock(&Q->Lock, irql);
 }
 
 /*
@@ -191,18 +225,28 @@ VOID EdrQueuePush(_In_ EDR_QUEUE* Q, _In_ const EDR_EVENT_HEADER* Header,
 
     EdrRingInsertLocked(Q, stackBuf, total);
 
-    if (Q->StatsPending && Q->Count < EDR_QUEUE_CAPACITY) {
-        EDR_EVENT_HEADER stats;
+    {
+        ULONG policyFailures = EdrPolicyGetPinFailures();
+        if ((Q->StatsPending || policyFailures != Q->ReportedPolicyPinFailures) &&
+            Q->Count < EDR_QUEUE_CAPACITY) {
+            EDR_EVENT_HEADER stats = {0};
+            EDR_TLV_HEADER tag = {EDR_TAG_DRIVER_LOSS_COUNTERS, sizeof(EDR_DRIVER_LOSS_COUNTERS)};
+            EDR_DRIVER_LOSS_COUNTERS counters = {Q->CorruptSlots, policyFailures};
+            UCHAR bytes[sizeof(stats) + sizeof(tag) + sizeof(counters)];
 
-        memset(&stats, 0, sizeof(stats));
-        stats.magic = EDR_EVENT_MAGIC;
-        stats.version = (unsigned short)EDR_EVENT_VERSION;
-        stats.type = (unsigned short)EDR_EVT_STATS;
-        stats.length = sizeof(EDR_EVENT_HEADER);
-        KeQuerySystemTime((PLARGE_INTEGER)&stats.ts_100ns);
-        stats.reserved = (ULONG)InterlockedCompareExchange(&Q->Dropped, 0, 0);
-        EdrRingInsertLocked(Q, &stats, sizeof(stats));
-        Q->StatsPending = 0;
+            stats.magic = EDR_EVENT_MAGIC;
+            stats.version = (unsigned short)EDR_EVENT_VERSION;
+            stats.type = (unsigned short)EDR_EVT_STATS;
+            stats.length = sizeof(bytes);
+            KeQuerySystemTime((PLARGE_INTEGER)&stats.ts_100ns);
+            stats.reserved = (ULONG)InterlockedCompareExchange(&Q->Dropped, 0, 0);
+            memcpy(bytes, &stats, sizeof(stats));
+            memcpy(bytes + sizeof(stats), &tag, sizeof(tag));
+            memcpy(bytes + sizeof(stats) + sizeof(tag), &counters, sizeof(counters));
+            EdrRingInsertLocked(Q, bytes, sizeof(bytes));
+            Q->ReportedPolicyPinFailures = policyFailures;
+            Q->StatsPending = 0;
+        }
     }
 
     ctx = EdrDetachPendingLocked(Q);

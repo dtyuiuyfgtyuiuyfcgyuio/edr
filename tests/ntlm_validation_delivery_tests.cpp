@@ -1,4 +1,5 @@
 #include <windows.h>
+#include "audit_ledger_test_cleanup.h"
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -69,7 +70,7 @@ struct Delivery : ISink {
 static void TestDelivery(const char* rules, bool enabled) {
     const std::string path = "ntlm-delivery-" + std::to_string(GetCurrentProcessId()) +
         (enabled ? "-on.jsonl" : "-off.jsonl");
-    struct Cleanup { std::string path; ~Cleanup() { DeleteFileA(path.c_str()); } } cleanup{path};
+    struct Cleanup { std::string path; ~Cleanup() { RemoveAuditLedgerTestFiles(path); } } cleanup{path};
     Delivery sink(rules, path, enabled);
     EventBus bus(64);
     bus.Start(&sink);

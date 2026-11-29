@@ -5,36 +5,21 @@ namespace EdrTray;
 
 internal sealed class EdrApiClient : IDisposable
 {
-    private readonly HttpClient httpClient = new()
-    {
-        Timeout = TimeSpan.FromSeconds(6)
-    };
+    private readonly HttpClient httpClient;
 
     public EdrApiClient(string baseUrl, string apiKey)
     {
         Configure(baseUrl, apiKey);
+        httpClient = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+        { Timeout = TimeSpan.FromSeconds(6) };
     }
 
-    public Uri BaseAddress { get; private set; } = new("http://localhost:8080/");
+    public Uri BaseAddress { get; private set; } = new("http://127.0.0.1:8080/");
     public string ApiKey { get; private set; } = string.Empty;
 
     public void Configure(string baseUrl, string apiKey)
     {
-        if (!Uri.TryCreate(baseUrl.Trim(), UriKind.Absolute, out var uri) ||
-            (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) ||
-            !string.IsNullOrEmpty(uri.UserInfo))
-        {
-            throw new ArgumentException("控制台地址必须是有效的 HTTP 或 HTTPS 地址。", nameof(baseUrl));
-        }
-
-        var builder = new UriBuilder(uri)
-        {
-            Query = string.Empty,
-            Fragment = string.Empty,
-            Path = uri.AbsolutePath.TrimEnd('/') + "/"
-        };
-
-        BaseAddress = builder.Uri;
+        BaseAddress = ConsoleAddressPolicy.CreateBaseAddress(baseUrl);
         ApiKey = apiKey.Trim();
     }
 

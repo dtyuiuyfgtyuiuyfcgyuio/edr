@@ -12,9 +12,11 @@
  * Control-file lifetime: every successful CREATE owns one long-lived
  * lifetime, marked on the FILE_OBJECT (driver-owned FsContext sentinel) and
  * counted in OpenCount. IRP_MJ_CLEANUP releases it exactly once; CLOSE
- * never does. OpenCountZeroEvent is signaled iff the count is zero.
+ * never does. Teardown closes admission, clears OpenCountZeroEvent, then
+ * checks the count before waiting for the final cleanup signal.
  */
 #include "edrdrv.h"
+#include "lifecycle_cleanup.h"
 
 #include <wdmsec.h> /* IoCreateDeviceSecure (link wdmsec.lib) */
 
@@ -22,6 +24,15 @@ static const WCHAR EdrSddl[] =
     L"D:P(A;;GA;;;SY)(A;;GA;;;BA)";
 
 #define EDR_FILE_SENTINEL ((PVOID)(ULONG_PTR)0xEDD1CE71)
+
+static EDR_LIFECYCLE_WORD EdrOpenCountCompareExchange(
+    volatile EDR_LIFECYCLE_WORD* Target,
+    EDR_LIFECYCLE_WORD Exchange,
+    EDR_LIFECYCLE_WORD Comparand)
+{
+    return (EDR_LIFECYCLE_WORD)InterlockedCompareExchange(
+        (volatile LONG*)Target, (LONG)Exchange, (LONG)Comparand);
+}
 
 NTSTATUS EdrCreateDevice(_In_ PDRIVER_OBJECT DriverObject,
                          _Outptr_ PEDR_DEVICE_EXTENSION* Ext)
@@ -99,30 +110,26 @@ BOOLEAN EdrIsDevicePublished(VOID)
 /*
  * Open-lifetime acquire. Called by IRP_MJ_CREATE after the IRP passed the
  * RUNNING/published/quiescing gate, while holding the RemoveLock short-lived
- * acquisition. Marks the file object and increments OpenCount; clears
- * OpenCountZeroEvent on the zero-to-one transition. Returns FALSE if the
- * caller must not complete CREATE successfully (never happens here, but the
- * contract is explicit).
+ * acquisition. Marks the file object and increments OpenCount unless the
+ * atomic teardown gate has closed. Returns failure when admission is closed.
  */
-static BOOLEAN EdrDeviceOpenLifetimeAcquireLocked(
-    _In_ PEDR_DEVICE_EXTENSION Ext, _In_ PFILE_OBJECT FileObject)
-{
-    if (FileObject->FsContext == EDR_FILE_SENTINEL) {
-        return TRUE; /* already counted (defense; CREATE runs once) */
-    }
-    if (InterlockedIncrement(&Ext->OpenCount) == 1) {
-        KeClearEvent(&Ext->OpenCountZeroEvent);
-    }
-    FileObject->FsContext = EDR_FILE_SENTINEL;
-    return TRUE;
-}
-
 NTSTATUS EdrDeviceOpenLifetimeAcquire(_In_ PEDR_DEVICE_EXTENSION Ext,
                                       _In_ PFILE_OBJECT FileObject)
 {
-    if (!EdrDeviceOpenLifetimeAcquireLocked(Ext, FileObject)) {
+    int acquireResult;
+
+    if (FileObject->FsContext == EDR_FILE_SENTINEL) {
+        return STATUS_SUCCESS;
+    }
+    acquireResult = EdrOpenLifetimeTryAcquire(&Ext->OpenCount,
+                                               EdrOpenCountCompareExchange);
+    if (acquireResult == 0) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if (acquireResult < 0) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
+    FileObject->FsContext = EDR_FILE_SENTINEL;
     return STATUS_SUCCESS;
 }
 
@@ -133,9 +140,25 @@ VOID EdrDeviceOpenLifetimeRelease(_In_ PEDR_DEVICE_EXTENSION Ext,
         return; /* no lifetime owned by this file object */
     }
     FileObject->FsContext = NULL;
-    if (InterlockedDecrement(&Ext->OpenCount) == 0) {
-        KeSetEvent(&Ext->OpenCountZeroEvent, IO_NO_INCREMENT, FALSE);
+    {
+        unsigned int remainingCount;
+        if (EdrOpenLifetimeRelease(&Ext->OpenCount,
+                                   EdrOpenCountCompareExchange,
+                                   &remainingCount) && remainingCount == 0) {
+            KeSetEvent(&Ext->OpenCountZeroEvent, IO_NO_INCREMENT, FALSE);
+        }
     }
+}
+
+VOID EdrDeviceOpenLifetimeClose(_In_ PEDR_DEVICE_EXTENSION Ext)
+{
+    EdrOpenLifetimeClose(&Ext->OpenCount, EdrOpenCountCompareExchange);
+}
+
+ULONG EdrDeviceOpenLifetimeCount(_In_ PEDR_DEVICE_EXTENSION Ext)
+{
+    return (ULONG)EdrOpenLifetimeCount(&Ext->OpenCount,
+                                       EdrOpenCountCompareExchange);
 }
 
 VOID EdrDeleteDevice(_In_ PDRIVER_OBJECT DriverObject)

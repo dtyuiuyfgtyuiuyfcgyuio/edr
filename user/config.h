@@ -12,6 +12,18 @@
 namespace edr {
 
 struct Config {
+    /* EventBus limits. Entry count and retained bytes are both enforced; an
+     * event larger than max_event_bytes is rejected rather than truncated. */
+    size_t eventBusCapacity = 8192;
+    uint64_t eventBusMaxBytes = 64ull * 1024ull * 1024ull;
+    uint64_t eventBusMaxEventBytes = 4ull * 1024ull * 1024ull;
+    /* Per-segment rotation budgets for the native alert/incident/response
+     * audit ledgers. max_records=0 keeps each ledger's existing default
+     * (incidents use correlation.max_records); max_bytes applies uniformly. */
+    uint64_t auditSegmentMaxRecords = 0;
+    uint64_t auditSegmentMaxBytes = 64ull * 1024ull * 1024ull;
+    uint64_t auditMaxRetainedSegments = 1;
+    uint64_t auditMaxTotalBytes = 4ull * 1024ull * 1024ull * 1024ull;
     /* Opt-in Event Log replay; default retains future-only subscriptions. */
     bool eventLogReplayEnable = false;
     std::string eventLogReplayCheckpointDirectory;
@@ -100,6 +112,16 @@ struct Config {
     uint32_t hookPersistenceMinScore = 55;
     uint32_t hookPersistenceDedupWindowSeconds = 300;
     size_t hookPersistenceStateCapacity = 1024;
+    /* Firewall tamper detector (T1562.004; opt-in). */
+    bool firewallTamperEnable = false;
+    uint32_t firewallTamperWindowSeconds = 300;
+    size_t firewallTamperStateCapacity = 128;
+
+    /* Scheduled task detector (T1053.005; opt-in). */
+    bool scheduledTaskEnable = false;
+    uint32_t scheduledTaskWindowSeconds = 300;
+    size_t scheduledTaskStateCapacity = 128;
+
     /* Scheduled task abuse detector (T1053.005; opt-in). */
     bool taskAbuseEnable = false;
     uint32_t taskAbuseMinScore = 55;

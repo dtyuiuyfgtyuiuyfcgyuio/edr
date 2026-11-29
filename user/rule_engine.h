@@ -46,6 +46,7 @@ struct Alert {
     const Event* event; /* valid only during dispatch */
     std::vector<std::string> mitreAttack;
     std::vector<std::string> mitreTactic;
+    std::string incidentAlertRef;
 };
 
 class RuleEngine : public ISink {

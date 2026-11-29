@@ -10,7 +10,7 @@
  *
  * The binary is located via the EDR_BIN environment variable (CTest passes
  * it through set_tests_properties ENVIRONMENT). Without EDR_BIN the test
- * skips, mirroring how CTest-only suites stay green on checkout. */
+ * skips in local runs. Field acceptance requires the test to execute. */
 
 const assert = require('node:assert/strict');
 const childProcess = require('node:child_process');
@@ -30,6 +30,14 @@ const PIPE_POLL_INTERVAL_MS = 250;
 const PROBE_TIMEOUT_MS = 1500;
 const REQUEST_TIMEOUT_MS = 8000;
 const KILL_GRACE_MS = 3000;
+
+function skipResponseTest(context, reason) {
+    if (process.env.EDR_REQUIRE_NATIVE_RESPONSE === '1')
+        assert.fail(reason);
+    context.skip(reason);
+    if (require.main === module && process.env.EDR_RESPONSE_CTEST === '1')
+        process.exitCode = 77;
+}
 
 /* Bounded stdout/stderr capture: keeps at most ~64 KiB per stream (the
  * tail, which is where startup errors and late diagnostics land). */
@@ -170,7 +178,7 @@ async function waitForResponseChannel(t, client, child, stderrTail) {
          * SYSTEM/Administrators members, so this is the environment (an
          * unelevated runner or a sandbox blocking local pipes), not the
          * product. Name the observed error and skip. */
-        t.skip(`response pipe is up but unreachable in this environment ` +
+        skipResponseTest(t, `response pipe is up but unreachable in this environment ` +
             `(the pipe DACL admits only elevated SYSTEM/Administrator ` +
             `clients); last connection error: ${lastError}`);
         return null;
@@ -182,7 +190,7 @@ async function waitForResponseChannel(t, client, child, stderrTail) {
 test('native response channel triage actions against a real edr.exe agent', { timeout: 180000 }, async t => {
     const edrBin = process.env.EDR_BIN;
     if (!edrBin) {
-        t.skip('edr.exe binary not provided (set EDR_BIN to run this integration test)');
+        skipResponseTest(t, 'edr.exe binary not provided (set EDR_BIN to run this integration test)');
         return;
     }
     assert.ok(fs.existsSync(edrBin), `EDR_BIN does not exist: ${edrBin}`);

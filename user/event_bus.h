@@ -55,6 +55,7 @@ constexpr const char* kSessionId = "session_id";
 constexpr const char* kExitStatus = "exit_status";
 constexpr const char* kPreAuthType = "pre_auth_type";
 constexpr const char* kOldFilePath = "old_file_path";
+constexpr const char* kNewFilePath = "new_file_path";
 constexpr const char* kDstIp = "dst_ip";
 constexpr const char* kDstPort = "dst_port";
 constexpr const char* kSrcIp = "src_ip";
@@ -388,6 +389,7 @@ constexpr const char* kLogonSuccessScore = "logon_success_score";
 constexpr const char* kLogonSuccessFailures = "logon_success_failures";
 constexpr const char* kLogonSuccessWindowSeconds = "logon_success_window_seconds";
 constexpr const char* kLogonBruteScore = "logon_brute_score";
+constexpr const char* kLogonBruteWindowThreshold = "logon_brute_window_threshold";
 constexpr const char* kLogonBruteFailures = "logon_brute_failures";
 constexpr const char* kLogonBruteTargetUser = "logon_brute_target_user";
 constexpr const char* kLogonBruteSrcIp = "logon_brute_src_ip";
@@ -707,6 +709,9 @@ constexpr const char* kUsbExfilSamples = "usb_exfil_samples";
 constexpr const char* kFirewallRuleScore = "firewall_rule_score";
 constexpr const char* kFirewallRuleSignals = "firewall_rule_signals";
 constexpr const char* kFirewallRuleVerdict = "firewall_rule_verdict";
+/* Firewall rule tamper detector (T1562.004) */
+constexpr const char* kFirewallTamperScore = "firewall_tamper_score";
+constexpr const char* kFirewallTamperVerdict = "firewall_tamper_verdict";
 /* Share change detector (T1021.002 / T1070.005) */
 constexpr const char* kShareChangeScore = "share_change_score";
 constexpr const char* kShareChangeSignals = "share_change_signals";
@@ -732,6 +737,10 @@ constexpr const char* kTaskAbuseScore = "task_abuse_score";
 constexpr const char* kTaskAbuseVerdict = "task_abuse_verdict";
 constexpr const char* kTaskAbuseSignals = "task_abuse_signals";
 constexpr const char* kTaskAbuseTask = "task_abuse_task";
+/* Scheduled task detector (T1053.005) */
+constexpr const char* kScheduledTaskScore = "scheduled_task_score";
+constexpr const char* kScheduledTaskSignals = "scheduled_task_signals";
+constexpr const char* kScheduledTaskVerdict = "scheduled_task_verdict";
 /* Filename masquerading detector (T1036) */
 constexpr const char* kMasqueradeScore = "masquerade_score";
 constexpr const char* kMasqueradeVerdict = "masquerade_verdict";
@@ -1354,6 +1363,10 @@ class ISink {
 public:
     virtual ~ISink() = default;
     virtual void OnEvent(const Event& ev) = 0;
+    /* Serialized with OnEvent. idleWatermark never advances past the oldest
+     * queued arrival, so a slow consumer cannot expire evidence awaiting it. */
+    virtual void OnTick(uint64_t /*now100ns*/,
+                        std::chrono::steady_clock::time_point /*idleWatermark*/) {}
 };
 
 class SemanticDeduplicator {
@@ -1366,18 +1379,33 @@ private:
     std::unordered_map<std::string, uint64_t> m_seen;
 };
 
+/* Approximate retained bytes for one event: the Event object itself plus the
+ * capacity of every owned string and map entry. Capacity is intentional: it
+ * bounds the memory the queue is actually holding, not just the live text. */
+size_t EventSizeBytes(const Event& ev) noexcept;
+
 /* A coherent local delivery sample. consumed includes semantic duplicates;
- * dropped is overflowDropped + consumerFailed + abandoned. Pending excludes
- * the one in-flight event. Backlog age uses monotonic enqueue time, not ETW
- * or replay timestamps. All counters are cumulative over this bus lifetime. */
+ * dropped is overflowDropped + byteEvicted + oversizedDropped + consumerFailed
+ * + abandoned. Pending excludes the one in-flight event. Backlog age uses
+ * monotonic enqueue time, not ETW or replay timestamps. All counters are
+ * cumulative over this bus lifetime. */
 struct EventBusStats {
     size_t capacity = 0;
     size_t pending = 0;
     size_t highWatermark = 0;
     size_t inFlight = 0;
+    /* Byte budget view of the same queue. zero byteCapacity means unlimited
+     * (legacy entry-count-only behavior). */
+    size_t byteCapacity = 0;
+    size_t maxEventBytes = 0;
+    size_t pendingBytes = 0;
+    size_t highWatermarkBytes = 0;
     uint64_t dropped = 0;
     uint64_t overflowDropped = 0;
+    uint64_t byteEvicted = 0;
+    uint64_t oversizedDropped = 0;
     uint64_t consumerFailed = 0;
+    uint64_t maintenanceFailed = 0;
     uint64_t abandoned = 0;
     uint64_t consumed = 0;
     uint64_t deduplicated = 0;
@@ -1386,12 +1414,22 @@ struct EventBusStats {
 
 class EventBus {
 public:
-    explicit EventBus(size_t capacity = 8192);
+    static constexpr size_t kDefaultCapacity = 8192;
+    static constexpr size_t kDefaultByteCapacity = 64ull * 1024ull * 1024ull;
+    static constexpr size_t kDefaultMaxEventBytes = 4ull * 1024ull * 1024ull;
+
+    explicit EventBus(size_t capacity = kDefaultCapacity);
+    EventBus(size_t capacity, size_t byteCapacity, size_t maxEventBytes);
     ~EventBus();
 
     EventBus(const EventBus&) = delete;
     EventBus& operator=(const EventBus&) = delete;
 
+    /* Apply limits before Start/Push. Fails without changing anything once the
+     * consumer is running or events are still queued. maxEventBytes == 0 and
+     * byteCapacity == 0 both mean "no byte limit"; a nonzero maxEventBytes is
+     * raised to byteCapacity when it would otherwise exceed it. */
+    bool Configure(size_t capacity, size_t byteCapacity, size_t maxEventBytes);
     void Start(ISink* sink);
     void Stop();
     bool Push(const Event& ev);
@@ -1403,11 +1441,15 @@ private:
     void ConsumerLoop();
 
     size_t m_capacity;
+    size_t m_byteCapacity;
+    size_t m_maxEventBytes;
+    size_t m_pendingBytes = 0;
     ISink* m_sink = nullptr;
     mutable std::mutex m_mutex;
     std::condition_variable m_cv;
     struct QueuedEvent {
         Event event;
+        size_t bytes = 0;
         std::chrono::steady_clock::time_point enqueued;
     };
     std::deque<QueuedEvent> m_queue;

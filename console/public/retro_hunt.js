@@ -122,6 +122,7 @@
                 statCard('IOCs', String(hunt.ioc_count ?? 0)) +
                 statCard('Scanned lines', String(hunt.scanned_lines ?? 0)) +
                 statCard('Scanned', mibText(hunt.scanned_bytes)) +
+                statCard('Read', Number.isSafeInteger(hunt.read_bytes) ? mibText(hunt.read_bytes) : 'unknown') +
                 statCard('Matched lines', String(hunt.matched_lines ?? 0), hunt.matched_lines ? 'sev-high' : '') +
                 statCard('Matches', String(hunt.match_count ?? 0), hunt.match_count ? 'sev-high' : '') +
                 statCard('Malformed lines', String(hunt.malformed_lines ?? 0));
@@ -129,7 +130,9 @@
         const hint = element('retroHuntDetailHint');
         if (hint) {
             const parts = [hunt.hunt_id ? `hunt ${hunt.hunt_id}` : '', hunt.started_at ? `started ${hunt.started_at}` : '',
-                hunt.finished_at ? `finished ${hunt.finished_at}` : '', `status: ${stopReasonText(hunt)}`];
+                hunt.finished_at ? `finished ${hunt.finished_at}` : '', `status: ${stopReasonText(hunt)}`,
+                Array.isArray(hunt.segments) ? `segments: ${hunt.segments.map(s => s.file).join(', ')}` : '',
+                hunt.completeness ? `window: ${hunt.completeness.status}` : 'window: unknown'];
             hint.textContent = parts.filter(Boolean).join(' · ');
         }
     }

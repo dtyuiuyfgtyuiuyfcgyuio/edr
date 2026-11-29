@@ -178,6 +178,7 @@ tbody tr:hover td { background: #1c2128; }
         <div id="playbookSteps" style="margin-top:10px"></div>
         <div class="muted" style="font-size:12px;margin-top:8px">Results refresh <code>Response history</code> (<code>GET /api/response/audit</code>) and <code>Alerts</code>. On <code>failure</code> / <code>outcome_unknown</code> / <code>uncertain</code> please reconcile manually in Response history; no automatic retry.</div>
     </div>
+    <div class="muted" style="font-size:12px;margin-bottom:6px"><span id="alertsLedgerTrust" class="muted">Chain not verified</span></div>
     <div class="table-wrap"><table>
         <thead><tr><th><input type="checkbox" id="selectAll" onclick="toggleSelectAll(this)"></th><th>Time</th><th>Rule</th><th>Severity</th><th>Status</th><th>Priority</th><th>Assignee</th><th>Type</th><th>Process / Output</th><th class="optional-col">MITRE</th><th class="optional-col">Source</th></tr></thead>
         <tbody id="alerts"><tr><td colspan="11" class="muted">No alerts</td></tr></tbody>
@@ -511,7 +512,7 @@ tbody tr:hover td { background: #1c2128; }
 
 <main id="evidenceView" class="view">
     <div class="notice">Forensic evidence — read-only. Evidence bundles are created by auto-response; this view only displays listed bundles and their manifests/files. No trigger actions here.</div>
-    <div class="muted" style="font-size:12px;margin-bottom:10px">Backend dependencies（三路由契约，均 auth read, <code>X-API-Key: readKey</code> memory only via <code>request()</code> / <code>sessionStorage edr_read_api_key</code>）：<code>GET /api/evidence</code> 拉列表（query: requestId/rule/severity/since/until），<code>GET /api/evidence/:id/manifest</code> 拉 manifest 展示 schema/文件清单，<code>GET /api/evidence/:id/file?file=&lt;allowlist&gt;</code> 下载单文件（allowlist: snapshot.txt/process_tree.json/alert.json/response.json/manifest.json，fetch+X-API-Key blob 下载，复用 exportCoverageCsv 模式）；失败显示 unavailable 文案不自动重试；禁止任何触发动作。</div>
+    <div class="muted" style="font-size:12px;margin-bottom:10px">Backend dependencies（三路由契约，均 auth read, <code>X-API-Key: readKey</code> memory only via <code>request()</code> / <code>sessionStorage edr_read_api_key</code>）：<code>GET /api/evidence</code> 拉列表（query: requestId/rule/severity/since/until/limit/offset；响应 complete/total/window/manifestSummary/sources），<code>GET /api/evidence/:id/manifest</code> 拉 manifest 展示 schema/文件清单，<code>GET /api/evidence/:id/file?file=&lt;allowlist&gt;</code> 下载单文件（allowlist: snapshot.txt/process_tree.json/alert.json/response.json/manifest.json，fetch+X-API-Key blob 下载，复用 exportCoverageCsv 模式）；失败显示 unavailable 文案不自动重试；禁止任何触发动作。</div>
     <div class="filters">
         <input id="evidenceRequestId" class="input" placeholder="Request ID" onkeydown="if(event.key==='Enter')loadEvidence()">
         <input id="evidenceRule" class="input" placeholder="Rule" onkeydown="if(event.key==='Enter')loadEvidence()">
@@ -522,14 +523,14 @@ tbody tr:hover td { background: #1c2128; }
         <span id="evidenceSummary" class="muted"></span>
     </div>
     <div class="table-wrap"><table>
-        <thead><tr><th>Time</th><th>Request ID</th><th>Rule</th><th>Severity</th><th>Evidence path</th><th>Actions</th></tr></thead>
-        <tbody id="evidenceList"><tr><td colspan="6" class="muted">No evidence — click Refresh</td></tr></tbody>
+        <thead><tr><th>Time</th><th>Request ID</th><th>Rule</th><th>Severity</th><th>Evidence path</th><th>Metadata source / manifest</th><th>Actions</th></tr></thead>
+        <tbody id="evidenceList"><tr><td colspan="7" class="muted">No evidence — click Refresh</td></tr></tbody>
     </table></div>
     <div class="filters">
         <button class="btn" id="evidencePrev" onclick="evidencePage(-1)">Prev</button>
         <span id="evidencePageInfo" class="muted">Page 1 / 1</span>
         <button class="btn" id="evidenceNext" onclick="evidencePage(1)">Next</button>
-        <span class="muted" style="font-size:12px">(read-only, server-side pagination 100/page if backend supports; otherwise client view)</span>
+        <span class="muted" style="font-size:12px">(read-only, server-side pagination; partial results are limited to the reported scan window)</span>
     </div>
     <section class="panel" id="evidenceDetail" style="margin-top:14px; display:none">
         <h2>Manifest <span id="evidenceDetailHint" class="muted" style="font-size:12px;font-weight:400"></span></h2>
@@ -656,7 +657,7 @@ function updateDeleteFileFormState(){
     const locked=fingerprint && uncertainResponseTargets.has(fingerprint);
     const hasReason=reasonEl ? reasonEl.value.trim().length>0 : false;
     const hasConfirm=confirmEl ? confirmEl.checked : false;
-    const canEnable=hasValidSha && hasReason && hasConfirm && !locked && !deleteFileInFlight;
+    const canEnable=hasValidSha && hasReason && hasConfirm && !locked && !deleteFileInFlight && canUseAlertEvidence();
     if(reasonEl) reasonEl.disabled=!hasValidSha || Boolean(locked);
     if(confirmEl) confirmEl.disabled=!hasValidSha || Boolean(locked);
     if(btn) btn.disabled=!canEnable;
@@ -683,6 +684,7 @@ async function submitDeleteFile(){
     const confirmEl=document.getElementById('deleteFileConfirm');
     const resultEl=document.getElementById('deleteFileResult');
     if(!pathEl || !shaEl || !reasonEl || !confirmEl || !resultEl) return;
+    if(!canUseAlertEvidence()){ resultEl.textContent='Alert evidence is unverified; refresh verified history before submitting'; resultEl.style.color='#f85149'; return; }
     const sha=(shaEl.value||'').trim().toLowerCase();
     const fpath=(pathEl.value||'').trim();
     const reason=(reasonEl.value||'').trim();
@@ -730,8 +732,12 @@ async function submitDeleteFile(){
 // 2) GET /api/evidence/:id/manifest -> manifest.json 内容 {schema, files:[], ...}  只读展示 schema/文件清单
 // 3) GET /api/evidence/:id/file?file=<allowlist> -> file blob  allowlist: snapshot.txt/process_tree.json/alert.json/response.json/manifest.json  fetch+X-API-Key blob 下载（复用 exportCoverageCsv 模式）
 let evidenceItems = [];
-let evidenceTotal = 0;
+let evidenceTotal = null;
 let evidenceOffset = 0;
+let evidenceComplete = true;
+let evidenceWindow = null;
+let evidenceManifestSummary = null;
+let evidenceSources = null;
 const EVIDENCE_PAGE_SIZE = 100;
 let evidenceSelectedId = '';
 const EVIDENCE_ALLOWLIST = ['snapshot.txt','process_tree.json','alert.json','response.json','manifest.json'];
@@ -754,8 +760,11 @@ function renderEvidenceList(){
     const summary = document.getElementById('evidenceSummary');
     if(!body) return;
     if(!evidenceItems.length){
-        body.innerHTML = '<tr><td colspan="6" class="muted">No evidence</td></tr>';
-        if(summary) summary.textContent = evidenceTotal ? `${evidenceTotal} total` : 'No evidence';
+        const outsideWindow = !evidenceComplete && evidenceWindow?.offsetInWindow === false;
+        body.innerHTML = outsideWindow
+            ? '<tr><td colspan="7" class="muted">Requested offset is outside the scanned window. Return to an earlier page or refresh.</td></tr>'
+            : '<tr><td colspan="7" class="muted">No evidence in this page</td></tr>';
+        if(summary) summary.textContent = evidenceSummaryText(outsideWindow);
         renderEvidencePageInfo();
         return;
     }
@@ -767,39 +776,81 @@ function renderEvidenceList(){
         const t = ts ? new Date(ts).toLocaleString() : '';
         const epath = item.evidence_path || item.evidencePath || item.auto_response_evidence_path || item.path || '';
         const displayId = rid || epath;
+        const metadataSource = item.metadataSource || 'unknown';
+        const manifestStatus = item.manifestStatus || 'unknown';
         return `<tr>
             <td class="muted">${escapeHtml(t)}</td>
             <td class="rule">${escapeHtml(rid)}</td>
             <td>${escapeHtml(rule)}</td>
             <td class="sev-${escapeHtml(sev)}">${escapeHtml(sev)}</td>
             <td class="muted" title="${escapeHtml(epath)}">${escapeHtml(epath)}</td>
+            <td class="muted">Metadata: ${escapeHtml(metadataSource)}; manifest: ${escapeHtml(manifestStatus)}</td>
             <td><button class="btn btn-secondary" style="padding:4px 8px;font-size:12px" onclick="loadEvidenceManifest('${escapeHtml(displayId).replace(/'/g, '&#39;')}')">View manifest</button></td>
         </tr>`;
     }).join('');
-    if(summary) summary.textContent = `${evidenceTotal || evidenceItems.length} evidence bundle(s)`;
+    if(summary) summary.textContent = evidenceSummaryText(false);
     renderEvidencePageInfo();
+}
+function evidenceSummaryText(outsideWindow){
+    const states = evidenceManifestSummary?.states || {};
+    const stateText = Object.entries(states).map(([name, count]) => `${name}: ${count}`).join(', ');
+    if(!evidenceComplete){
+        const reason = evidenceWindow?.reason;
+        let scan = 'bounded enumeration window';
+        if(reason === 'directory_budget'){
+            const scanned = evidenceWindow.directoriesScanned;
+            const maximum = evidenceWindow.maxDirectories;
+            if(Number.isFinite(scanned) && Number.isFinite(maximum)) scan = `Directory budget reached: ${scanned} of ${maximum} directories scanned`;
+            else scan = 'Directory budget reached';
+        }else if(reason === 'entry_budget'){
+            const scanned = evidenceWindow.entriesScanned;
+            const maximum = evidenceWindow.maxEntries;
+            if(Number.isFinite(scanned) && Number.isFinite(maximum)) scan = `Entry budget reached: ${scanned} of ${maximum} entries scanned`;
+            else scan = 'Entry budget reached';
+        }else if(reason === 'byte_budget'){
+            const scanned = evidenceWindow.manifestBytesRead;
+            const maximum = evidenceWindow.maxBytes;
+            if(Number.isFinite(scanned) && Number.isFinite(maximum)) scan = `Manifest byte budget reached: ${scanned} of ${maximum} bytes read`;
+            else scan = 'Manifest byte budget reached';
+        }
+        if(evidenceWindow?.includesAlertCacheRows === true) scan += '; window includes alert-cache rows';
+        const sources = [evidenceSources?.evidence?.kind, evidenceSources?.alerts?.kind].filter(Boolean).join(' + ');
+        return `Partial scan window — ${scan}; total unknown${outsideWindow ? '; requested page outside window' : ''}${stateText ? `; manifests: ${stateText}` : ''}${sources ? `; sources: ${sources}` : ''}`;
+    }
+    const count = Number.isFinite(evidenceTotal) ? evidenceTotal : evidenceItems.length;
+    return `${count} evidence bundle(s)${stateText ? `; manifests: ${stateText}` : ''}`;
 }
 function renderEvidencePageInfo(){
     const info = document.getElementById('evidencePageInfo');
     if(!info) return;
-    const pages = Math.max(1, Math.ceil((evidenceTotal || evidenceItems.length || 0) / EVIDENCE_PAGE_SIZE));
-    const current = Math.min(evidenceOffset / EVIDENCE_PAGE_SIZE + 1, pages);
-    info.textContent = `Page ${current} / ${pages} (${evidenceTotal || evidenceItems.length} bundles)`;
+    const current = Math.floor(evidenceOffset / EVIDENCE_PAGE_SIZE) + 1;
+    const outsideWindow = !evidenceComplete && evidenceWindow?.offsetInWindow === false;
+    if(evidenceComplete){
+        const pages = Math.max(1, Math.ceil((evidenceTotal ?? evidenceItems.length ?? 0) / EVIDENCE_PAGE_SIZE));
+        info.textContent = `Page ${current} / ${pages} (${evidenceTotal ?? evidenceItems.length} bundles)`;
+    }else{
+        info.textContent = outsideWindow
+            ? `Page ${current} is outside the scanned window (total unknown)`
+            : `Page ${current} in scanned window (total unknown)`;
+    }
     const prev = document.getElementById('evidencePrev');
     const next = document.getElementById('evidenceNext');
     if(prev) prev.disabled = evidenceOffset <= 0;
-    if(next) next.disabled = evidenceOffset + EVIDENCE_PAGE_SIZE >= (evidenceTotal || evidenceItems.length);
+    if(next) next.disabled = evidenceComplete
+        ? evidenceOffset + EVIDENCE_PAGE_SIZE >= (evidenceTotal ?? evidenceItems.length)
+        : outsideWindow || evidenceItems.length < EVIDENCE_PAGE_SIZE;
 }
 function evidencePage(delta){
     const next = evidenceOffset + delta * EVIDENCE_PAGE_SIZE;
-    if(next < 0 || (evidenceTotal > 0 && next >= evidenceTotal)) return;
+    if(next < 0 || (evidenceComplete && next >= (evidenceTotal ?? evidenceItems.length))) return;
+    if(delta > 0 && !evidenceComplete && evidenceWindow?.offsetInWindow === false) return;
     evidenceOffset = Math.max(0, next);
     loadEvidence();
 }
 async function loadEvidence(){
     const body = document.getElementById('evidenceList');
     const summary = document.getElementById('evidenceSummary');
-    if(body) body.innerHTML = '<tr><td colspan="6" class="muted">Loading...</td></tr>';
+    if(body) body.innerHTML = '<tr><td colspan="7" class="muted">Loading...</td></tr>';
     if(summary) summary.textContent = 'Loading...';
     try{
         // Backend dependency: GET /api/evidence (auth read) — 只读展示，不自动重试
@@ -811,11 +862,32 @@ async function loadEvidence(){
         const data = await res.json().catch(()=>({}));
         const list = Array.isArray(data) ? data : (Array.isArray(data.evidence) ? data.evidence : (Array.isArray(data.items) ? data.items : (Array.isArray(data.data) ? data.data : [])));
         evidenceItems = list.filter(Boolean);
-        evidenceTotal = typeof data.total === 'number' ? data.total : (typeof data.count === 'number' ? data.count : evidenceItems.length);
+        evidenceComplete = data.complete !== false;
+        evidenceTotal = evidenceComplete
+            ? (typeof data.total === 'number' ? data.total : (typeof data.count === 'number' ? data.count : evidenceItems.length))
+            : null;
+        evidenceWindow = evidenceComplete ? null : { ...(data.window || {}), offsetInWindow: data.offsetInWindow ?? data.window?.offsetInWindow ?? true };
+        evidenceManifestSummary = data.manifestSummary || null;
+        evidenceSources = data.sources || null;
         renderEvidenceList();
     }catch(e){
-        if(body) body.innerHTML = `<tr><td colspan="6" class="muted">Evidence unavailable: ${escapeHtml(e.message)}</td></tr>`;
+        evidenceItems = [];
+        evidenceTotal = null;
+        evidenceComplete = true;
+        evidenceWindow = null;
+        evidenceManifestSummary = null;
+        evidenceSources = null;
+        evidenceSelectedId = '';
+        if(body) body.innerHTML = `<tr><td colspan="7" class="muted">Evidence unavailable: ${escapeHtml(e.message)}</td></tr>`;
         if(summary) summary.textContent = `Evidence unavailable: ${e.message}`;
+        const detail = document.getElementById('evidenceDetail');
+        const manifest = document.getElementById('evidenceManifest');
+        const raw = document.getElementById('evidenceManifestRaw');
+        const files = document.getElementById('evidenceFiles');
+        if(detail) detail.style.display = 'none';
+        if(manifest) manifest.textContent = 'No manifest loaded';
+        if(raw) raw.textContent = 'No manifest loaded';
+        if(files) files.innerHTML = '';
         renderEvidencePageInfo();
     }
 }
@@ -1008,6 +1080,33 @@ function applyAlertFilters() {
     refreshAll();
 }
 let selectedAlerts = new Set();
+/* Chain trust of the verified alert snapshot behind the current list. Real
+ * actions stay blocked until the backend reports chain_trust=verified. */
+let alertChainTrust = {status:'unknown'};
+function ledgerTrustText(trust, completeness) {
+    const status = trust?.status || 'unknown';
+    let text = status === 'verified' ? 'Chain verified' :
+        status === 'legacy' ? 'Legacy history — unverified' :
+        status === 'mixed' ? 'Mixed history — legacy prefix or encoding unverified' :
+        status === 'missing' ? 'Missing ledger — not verified' : 'Chain not verified';
+    if (completeness?.status === 'truncated') text += '; partial history';
+    return text;
+}
+function setAlertLedgerTrust(payload) {
+    alertChainTrust = payload?.chain_trust || {status:'unknown'};
+    const label = document.getElementById('alertsLedgerTrust');
+    if(label)label.textContent=ledgerTrustText(alertChainTrust,payload?.completeness);
+    const selectAll=document.getElementById('selectAll');
+    if(!canUseAlertEvidence()) {
+        selectedAlerts.clear();
+        if(selectAll)selectAll.checked=false;
+        updateBulkBar();
+        updateDeleteFileFormState();
+    }
+}
+function canUseAlertEvidence() {
+    return alertChainTrust.status === 'verified';
+}
 function renderAlerts(items) {
     const body = document.getElementById('alerts');
     if (!items.length) { body.innerHTML = '<tr><td colspan="11" class="muted">No alerts</td></tr>'; return; }
@@ -1280,11 +1379,19 @@ async function refreshStats() {
 async function refreshAll() {
     try {
         const [alertResponse, statsResponse] = await Promise.all([request(alertQueryUrl()), request('/api/stats')]);
-        if (alertResponse.status === 401 || statsResponse.status === 401) { setStatus('read auth required', false); return; }
+        if (alertResponse.status === 401 || statsResponse.status === 401) {
+            alerts=[];alertsTotal=0;
+            setAlertLedgerTrust(null);filterAlerts();renderAlertsPageInfo();
+            const statsEl401 = document.getElementById('stats');
+            if (statsEl401) statsEl401.innerHTML = '';
+            setStatus('read auth required', false);
+            return;
+        }
         if (!alertResponse.ok || !statsResponse.ok) throw new Error('request failed');
         const alertPayload = await alertResponse.json();
         alerts = alertPayload.alerts;
         alertsTotal = alertPayload.total || 0;
+        setAlertLedgerTrust(alertPayload);
         renderAlertsPageInfo();
         const stats = await statsResponse.json();
         const knownAssignees = new Set();
@@ -1305,7 +1412,15 @@ async function refreshAll() {
         filterAlerts(); updateStats(stats); setStatus(`connected (${stats.open} open)`, true);
         refreshOverview();
         try{ updateDeleteFileFormState(); }catch(_){}
-    } catch (_) { setStatus('disconnected', false); }
+    } catch (_) {
+        alerts=[];alertsTotal=0;
+        setAlertLedgerTrust(null);filterAlerts();renderAlertsPageInfo();
+        /* Stale stats must never survive a failed refresh: counters shown
+         * next to "no evidence" invite wrong operator decisions. */
+        const statsEl = document.getElementById('stats');
+        if (statsEl) statsEl.innerHTML = '';
+        setStatus('refresh unavailable', false);
+    }
 }
 
 function alertQueryUrl() {
@@ -1556,7 +1671,12 @@ async function loadProcesses() {
         if (!response.ok) throw new Error('process request failed');
         const tree = await response.json();
         const count = JSON.stringify(tree).match(/"processKey"/g)?.length || 0;
-        document.getElementById('processCount').textContent = `${count} process instances`;
+        const inventory = tree.find(node => node?.inventory)?.inventory;
+        const inventoryLabel = inventory && Number.isSafeInteger(inventory.retained) &&
+            Number.isSafeInteger(inventory.evicted) && typeof inventory.truncated === 'boolean'
+            ? `${inventory.retained.toLocaleString('en-US')} retained; ${inventory.evicted.toLocaleString('en-US')} evicted; ${inventory.truncated ? 'truncated' : 'complete'}`
+            : 'inventory metadata unknown';
+        document.getElementById('processCount').textContent = `${count} process instances; ${inventoryLabel}`;
         document.getElementById('processTree').innerHTML = tree.length ? treeHtml(tree) : '<span class="muted">No process events</span>';
         document.querySelectorAll('[data-process-key]').forEach(row => row.addEventListener('click', () => loadTimeline(row.dataset.processKey)));
     } catch (_) { document.getElementById('processTree').textContent = 'Unable to load process tree'; }
@@ -1773,7 +1893,11 @@ async function loadResponseAudit() {
         if (integrity.oversized_count) integrityWarnings.push(`${integrity.oversized_count} oversized record(s)`);
         if (integrity.invalid_utf8_count) integrityWarnings.push(`${integrity.invalid_utf8_count} invalid UTF-8 record(s)`);
         if (integrity.truncated_tail) integrityWarnings.push('the final record may be crash-truncated');
-        count.textContent = `${payload.records.length} shown at offset ${responseAuditOffset} / ${payload.total_within_scan_window} matching records in bounded scan${integrityWarnings.length ? ` — INTEGRITY WARNING: ${integrityWarnings.join('; ')}` : ''}`;
+        const semanticStatus = payload.semantic_trust?.status || 'unknown';
+        const semanticLabel = semanticStatus === 'verified' ? 'Response pairing verified' :
+            semanticStatus === 'advisory' ? 'Legacy response pairing unverified' :
+            `Response pairing ${semanticStatus} — inspect pending/unknown results; do not infer confirmed completion or retry automatically`;
+        count.textContent = `${payload.records.length} shown at offset ${responseAuditOffset} / ${payload.total_within_scan_window} matching records in bounded scan — ${ledgerTrustText(payload.chain_trust,payload.completeness)} — ${semanticLabel}${integrityWarnings.length ? ` — INTEGRITY WARNING: ${integrityWarnings.join('; ')}` : ''}`;
         if (!payload.records.length) {
             body.innerHTML = '<tr><td colspan="7" class="muted">No matching response records</td></tr>';
             return;
@@ -1849,9 +1973,27 @@ async function loadSystemStatus() {
     const statusTarget = document.getElementById('systemStatus');
     target.textContent = 'Loading...';
     try {
-        const response = await request('/api/system/status');
+        const [response, statsResponse] = await Promise.all([
+            request('/api/system/status'),
+            request('/api/stats'),
+        ]);
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || 'system status request failed');
+        const statsData = statsResponse.ok ? await statsResponse.json() : {};
+        const connectionState = Number.isSafeInteger(data.connectedClients) && data.connectedClients >= 0
+            ? `${data.connectedClients} WebSocket clients` : 'unknown';
+        const recoveryEntries = statsData.recovery && typeof statsData.recovery === 'object' &&
+            !Array.isArray(statsData.recovery) ? Object.entries(statsData.recovery) : [];
+        const recoveryState = recoveryEntries.length ? recoveryEntries.map(([ledger, state]) =>
+            `${escapeHtml(ledger)}: ${escapeHtml(typeof state?.state === 'string' ? state.state : 'unknown')}`).join(', ') : 'unknown';
+        const ingestEntries = statsData.ingest_storage && typeof statsData.ingest_storage === 'object' &&
+            !Array.isArray(statsData.ingest_storage) ? Object.entries(statsData.ingest_storage) : [];
+        const ingestState = ingestEntries.length ? ingestEntries.map(([ledger, state]) => {
+            const status = typeof state?.state === 'string' ? state.state : 'unknown';
+            const errorCode = typeof state?.error_code === 'string' && state.error_code
+                ? ` (${escapeHtml(state.error_code)})` : '';
+            return `${escapeHtml(ledger)}: ${escapeHtml(status)}${errorCode}`;
+        }).join(', ') : 'unknown';
         target.innerHTML = `
             <div class="field"><label>Uptime</label><div>${formatUptime(data.uptime)}</div></div>
             <div class="field"><label>Memory (RSS)</label><div>${formatBytes(data.memory?.rss || 0)}</div></div>
@@ -1860,7 +2002,9 @@ async function loadSystemStatus() {
             <div class="field"><label>Alerts</label><div>${data.alerts?.total || 0} (${data.alerts?.open || 0} open, rate: ${data.alerts?.rate || 'N/A'}/hr)</div></div>
             <div class="field"><label>Events</label><div>${data.events?.total || 0} (last: ${data.events?.lastIngest !== 'N/A' ? new Date(data.events.lastIngest).toLocaleString() : 'N/A'})</div></div>
             <div class="field"><label>Processes</label><div>${data.processes || 0}</div></div>
-            <div class="field"><label>WebSocket clients</label><div>${data.connectedClients || 0}</div></div>`;
+            <div class="field"><label>Connection</label><div>${connectionState}</div></div>
+            <div class="field"><label>History recovery</label><div>${recoveryState}</div></div>
+            <div class="field"><label>Ingest storage</label><div>${ingestState}</div></div>`;
         if (data.topRules && data.topRules.length) {
             rulesTarget.innerHTML = '<table style="width:100%"><thead><tr><th>Rule</th><th>Count</th></tr></thead><tbody>' +
                 data.topRules.map(rule => `<tr><td class="rule">${escapeHtml(rule.rule)}</td><td>${rule.count}</td></tr>`).join('') +
@@ -1990,8 +2134,8 @@ function exportCoverageCsv() {
     link.click();
 }
 function exportCoverageGaps() {
-    // Backend dependency: GET /api/rules/coverage/gaps/export (auth read, X-API-Key: readKey memory only via fetch) — 只读 blob 下载，复用 exportCoverageCsv 的 fetch+X-API-Key→blob→createObjectURL→a[download] 模式；过滤条件复用 coverageQueryString(false) 保持现有过滤栏/分页/WS 不动；禁止任何触发动作
-    const url = `/api/rules/coverage/gaps/export${coverageQueryString(false)}`;
+    // Backend dependency: GET /api/rules/coverage/gaps/export (auth read, X-API-Key: readKey memory only via fetch); request CSV explicitly and preserve the current coverage filters.
+    const url = `/api/rules/coverage/gaps/export${coverageQueryString(true)}`;
     // 同证据/覆盖率导出模式：readKey 时走 fetch blob 以便携带 X-API-Key，否则走锚点下载
     if (readKey) {
         fetch(url, { headers: { 'X-API-Key': readKey } }).then(async r => {
@@ -2188,6 +2332,11 @@ function connectSocket() {
         try {
             const message = JSON.parse(event.data);
             if (message.type === 'alert') {
+                /* A live record has no on-disk verification yet; mark the
+                 * snapshot trust unknown until the next verified refresh. */
+                alertChainTrust = {status:'unknown'};
+                const trustLabel=document.getElementById('alertsLedgerTrust');
+                if(trustLabel)trustLabel.textContent=ledgerTrustText(alertChainTrust,null);
                 if (alertsOffset === 0) {
                     alerts.unshift(message.data);
                     alerts = alerts.slice(0, ALERTS_PAGE_SIZE);

@@ -303,7 +303,8 @@ std::string BuildSystemSnapshotManifest(const std::string& requestId,
                                         const std::string& snapshotPath,
                                         const std::string& treePath,
                                         const std::string& alertPath,
-                                        const std::string& evidencePath) {
+                                        const std::string& evidencePath,
+                                        const std::string& responsePath) {
     std::ostringstream out;
     out << "{\"schema\":\"edr.snapshot.manifest.v1\",";
     out << "\"requestId\":\"" << jsonlite::escape(requestId) << "\",";
@@ -314,7 +315,10 @@ std::string BuildSystemSnapshotManifest(const std::string& requestId,
     out << "\"snapshotPath\":\"" << jsonlite::escape(snapshotPath) << "\",";
     out << "\"treePath\":\"" << jsonlite::escape(treePath) << "\",";
     out << "\"alertPath\":\"" << jsonlite::escape(alertPath) << "\",";
-    out << "\"evidencePath\":\"" << jsonlite::escape(evidencePath) << "\"}";
+    out << "\"evidencePath\":\"" << jsonlite::escape(evidencePath) << "\"";
+    if (!responsePath.empty())
+        out << ",\"responsePath\":\"" << jsonlite::escape(responsePath) << "\"";
+    out << "}";
     return out.str();
 }
 

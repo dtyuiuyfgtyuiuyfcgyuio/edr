@@ -39,6 +39,13 @@ void TestRemovedRule() {
     detector.Enrich(event);
     FW_CHECK(event.fields.at(edr::field::kFirewallTamperScore) == "35");
 }
+void TestDisabledRuleDoesNotCreateAllowFinding() {
+    edr::FirewallTamperDetector detector(true, 300, 128);
+    edr::Event event = Rule("added", "allow", "in", "3389", 1);
+    event.fields[edr::field::kFirewallEnabled] = "false";
+    detector.Enrich(event);
+    FW_CHECK(event.fields.find(edr::field::kFirewallTamperScore) == event.fields.end());
+}
 void TestDisabled() {
     edr::FirewallTamperDetector detector(false, 300, 128);
     edr::Event event = Rule("added", "allow", "in", "any", 1);
@@ -49,5 +56,6 @@ void TestDisabled() {
 void RunFirewallTamperDetectorTests() {
     TestHighRiskAllow();
     TestRemovedRule();
+    TestDisabledRuleDoesNotCreateAllowFinding();
     TestDisabled();
 }

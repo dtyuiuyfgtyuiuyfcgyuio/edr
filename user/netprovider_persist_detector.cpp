@@ -2,6 +2,7 @@
  * netprovider_persist_detector.cpp - See netprovider_persist_detector.h.
  */
 #include "netprovider_persist_detector.h"
+#include "image_path_policy.h"
 
 #include <algorithm>
 #include <cctype>
@@ -81,6 +82,12 @@ bool ContainsDirNeedle(const std::string& data, const std::string& needle) {
 }
 
 bool IsSystemDirectoryPath(const std::string& lower) {
+    if (lower.find("..") != std::string::npos) return false;
+    static const ImagePathRoots kHostRoots = QueryWindowsImageRoots();
+    if (kHostRoots.valid &&
+        ClassifyImagePath(lower, kHostRoots).kind == ImagePathKind::kSystem) {
+        return true;
+    }
     std::string data = lower;
     data.erase(std::remove(data.begin(), data.end(), '%'), data.end());
     return ContainsDirNeedle(data, "windows\\system32") ||

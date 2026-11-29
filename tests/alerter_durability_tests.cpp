@@ -2,6 +2,7 @@
 #include "alerter_durability_tests.h"
 
 #include <windows.h>
+#include "audit_ledger_test_cleanup.h"
 #include <aclapi.h>
 
 #include <cstdio>
@@ -32,11 +33,11 @@ std::string TempLedgerPath(const char* tag) {
     std::string path = std::string(tempDir) + "alerter_durability_" + tag +
         "_" + std::to_string(GetCurrentProcessId()) + "_" +
         std::to_string(++counter) + ".jsonl";
-    DeleteFileA(path.c_str());
+    RemoveAuditLedgerTestFiles(path);
     return path;
 }
 
-void RemoveQuietly(const std::string& path) { DeleteFileA(path.c_str()); }
+void RemoveQuietly(const std::string& path) { RemoveAuditLedgerTestFiles(path); }
 
 void CheckOwnerOnlyProtectedAcl(const std::string& path) {
     HANDLE token = nullptr;
@@ -167,6 +168,58 @@ void RunAlerterDurabilityTests() {
         AD_CHECK(resumed.GetWriteStatus().chainSequence == 2);
     }
     RemoveQuietly(path);
+
+    /* Configured segment budgets apply on the next Open and are observable
+     * through WriteStatus without reading the manifest. */
+    const std::string segmentsPath = TempLedgerPath("segments");
+    {
+        edr::Alerter writer(segmentsPath, false, false);
+        writer.SetSegmentLimits(2, 64ull * 1024ull * 1024ull);
+        AD_CHECK(writer.Open());
+        auto segmentStatus = writer.GetWriteStatus();
+        AD_CHECK(segmentStatus.segmented && segmentStatus.writable);
+        AD_CHECK(segmentStatus.segmentSequence == 1 && segmentStatus.segmentRecords == 0);
+        AD_CHECK(segmentStatus.segmentRecordLimit == 2);
+        AD_CHECK(segmentStatus.segmentByteLimit == 64ull * 1024ull * 1024ull);
+        AD_CHECK(segmentStatus.sealedSegments == 0);
+
+        Fixture first;
+        writer.OnAlert(first.alert);
+        segmentStatus = writer.GetWriteStatus();
+        AD_CHECK(segmentStatus.chainSequence == 1 && segmentStatus.segmentRecords == 1);
+        Fixture second;
+        second.event.pid++;
+        writer.OnAlert(second.alert);
+        segmentStatus = writer.GetWriteStatus();
+        AD_CHECK(segmentStatus.chainSequence == 2 && segmentStatus.segmentRecords == 2);
+        Fixture third;
+        third.event.pid += 2;
+        writer.OnAlert(third.alert);
+        segmentStatus = writer.GetWriteStatus();
+        AD_CHECK(segmentStatus.chainSequence == 3 && segmentStatus.segmentSequence == 3);
+        AD_CHECK(segmentStatus.segmentRecords == 1 && segmentStatus.sealedSegments == 1);
+    }
+    {
+        edr::Alerter resumed(segmentsPath, false, false);
+        resumed.SetSegmentLimits(2, 64ull * 1024ull * 1024ull);
+        AD_CHECK(resumed.Open());
+        auto segmentStatus = resumed.GetWriteStatus();
+        AD_CHECK(segmentStatus.chainSequence == 3 && segmentStatus.segmentSequence == 3);
+        AD_CHECK(segmentStatus.segmentRecords == 1 && segmentStatus.sealedSegments == 1);
+        Fixture fourth;
+        fourth.event.pid += 4;
+        resumed.OnAlert(fourth.alert);
+        segmentStatus = resumed.GetWriteStatus();
+        AD_CHECK(segmentStatus.chainSequence == 4 && segmentStatus.segmentSequence == 3);
+        AD_CHECK(segmentStatus.segmentRecords == 2 && segmentStatus.sealedSegments == 1);
+        Fixture fifth;
+        fifth.event.pid += 5;
+        resumed.OnAlert(fifth.alert);
+        segmentStatus = resumed.GetWriteStatus();
+        AD_CHECK(segmentStatus.chainSequence == 5 && segmentStatus.segmentSequence == 5);
+        AD_CHECK(segmentStatus.segmentRecords == 1 && segmentStatus.sealedSegments == 2);
+    }
+    RemoveQuietly(segmentsPath);
 
     /* Replay remains bounded for a corrupt oversized unterminated line. */
     const std::string oversizedPath = TempLedgerPath("oversized");

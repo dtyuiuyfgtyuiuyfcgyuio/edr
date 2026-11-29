@@ -24,6 +24,9 @@ struct ReporterSpoolOptions {
     /* Deterministic failure-only seam for ACK regressions. A false result
      * latches failure before deletion; true still performs the real ACK. */
     std::function<bool()> beforeAcknowledge;
+    /* Deterministic test seam after Store milestones; production leaves it
+     * empty. A thrown exception aborts Store only before atomic publication. */
+    std::function<void(const char*)> testStoreCheckpoint;
 };
 
 struct ReporterSpoolItem {
@@ -57,13 +60,16 @@ private:
 
     bool FailLocked(const std::string& reason);
     bool PrepareDirectoryLocked();
+    bool CleanupStagingFilesLocked();
     bool VerifyProtectedObject(HANDLE handle, bool setAcl,
                                std::string& error) const;
     bool VerifyChildPath(HANDLE handle, std::string& error) const;
+    bool VerifyChildPath(HANDLE handle, const std::wstring& expectedLeaf,
+                         std::string& error) const;
     bool ReadAndValidate(HANDLE handle, const std::string& filename,
                          ReporterSpoolItem& item, size_t& storageBytes,
                          std::string& error) const;
-    std::wstring ItemPath(const std::string& id) const;
+    std::wstring StagingPath(const std::string& id) const;
     static std::string MakeId(uint64_t sequence);
     static std::string Hash(const std::string& value);
 

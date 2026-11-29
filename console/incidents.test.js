@@ -36,7 +36,6 @@ test('incident replay marks only a nonempty record beyond the scan ceiling incom
     assert.equal(MAX_RECORDS_SCANNED, 200000);
     const lines = [record('known', MAX_RECORDS_SCANNED + 1)];
     for (let index = 1; index < MAX_RECORDS_SCANNED; index += 1) lines.push(record(`noise-${index}`, index));
-    lines.push('');
     const atCeiling = writeLedger(t, lines);
     const complete = loadIncidents(atCeiling.dataDir);
     assert.deepEqual(complete.completeness, { status: 'complete', scanned: MAX_RECORDS_SCANNED, limit: MAX_RECORDS_SCANNED });
@@ -51,6 +50,13 @@ test('incident replay marks only a nonempty record beyond the scan ceiling incom
     assert.equal(incomplete.integrity.status, 'legacy');
     assert.equal(incomplete.integrity.total, MAX_RECORDS_SCANNED + 1);
     assert.equal(findIncident(overCeiling.dataDir, 'known'), null);
+});
+
+test('incident replay rejects a blank physical line instead of returning partial state', t => {
+    const fixture = writeLedger(t, [record('before-blank', 1), '', record('after-blank', 2)]);
+    const loaded = loadIncidents(fixture.dataDir);
+    assert.equal(loaded.integrity.status, 'broken');
+    assert.deepEqual(loaded.incidents, []);
 });
 
 test('all load branches include completeness without changing integrity states', t => {

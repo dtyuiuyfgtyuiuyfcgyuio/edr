@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <utility>
@@ -75,6 +76,44 @@ bool ParseDecimal(const std::string& value, uint64_t& parsed) {
     }
     parsed = result;
     return true;
+}
+
+bool IsValidSpoolId(const std::string& id) {
+    if (id.size() != 53 || id[20] != '-') return false;
+    for (size_t i = 0; i < 20; ++i) {
+        const unsigned char ch = static_cast<unsigned char>(id[i]);
+        if (ch < '0' || ch > '9') return false;
+    }
+    uint64_t sequence = 0;
+    if (!ParseDecimal(id.substr(0, 20), sequence) || sequence == 0) return false;
+    for (size_t i = 21; i < id.size(); ++i) {
+        const unsigned char ch = static_cast<unsigned char>(id[i]);
+        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) return false;
+    }
+    return true;
+}
+
+bool GetStagingId(const std::wstring& filename, std::string& id) {
+    constexpr wchar_t kPrefix[] = L".reporter-";
+    constexpr wchar_t kSuffix[] = L".tmp";
+    constexpr size_t kPrefixLength = sizeof(kPrefix) / sizeof(kPrefix[0]) - 1;
+    constexpr size_t kSuffixLength = sizeof(kSuffix) / sizeof(kSuffix[0]) - 1;
+    constexpr size_t kIdLength = 53;
+    if (filename.size() != kPrefixLength + kIdLength + kSuffixLength ||
+        filename.compare(0, kPrefixLength, kPrefix) != 0 ||
+        filename.compare(filename.size() - kSuffixLength,
+                         kSuffixLength, kSuffix) != 0) {
+        return false;
+    }
+    const size_t begin = kPrefixLength;
+    id.clear();
+    id.reserve(kIdLength);
+    for (size_t i = 0; i < kIdLength; ++i) {
+        const wchar_t ch = filename[begin + i];
+        if (ch > 0x7f) return false;
+        id.push_back(static_cast<char>(ch));
+    }
+    return IsValidSpoolId(id);
 }
 
 bool ReadLine(HANDLE handle, std::string& result, size_t limit) {
@@ -396,14 +435,23 @@ bool ReporterSpool::VerifyChildPath(HANDLE handle, std::string& error) const {
     return true;
 }
 
-std::wstring ReporterSpool::ItemPath(const std::string& id) const {
-    const int count = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
-        id.data(), static_cast<int>(id.size()), nullptr, 0);
-    if (count <= 0) return {};
-    std::wstring wide(static_cast<size_t>(count), L'\0');
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, id.data(),
-            static_cast<int>(id.size()), &wide[0], count) != count) return {};
-    return m_directory + L"\\" + wide + L".spool";
+bool ReporterSpool::VerifyChildPath(HANDLE handle,
+                                    const std::wstring& expectedLeaf,
+                                    std::string& error) const {
+    if (!VerifyChildPath(handle, error)) return false;
+    const std::wstring child = FinalPath(handle);
+    const size_t separator = child.find_last_of(L"\\/");
+    if (child.empty() || separator == std::wstring::npos ||
+        CompareStringOrdinal(child.c_str() + separator + 1, -1,
+            expectedLeaf.c_str(), -1, TRUE) != CSTR_EQUAL) {
+        error = "spool file handle does not resolve to its expected name";
+        return false;
+    }
+    return true;
+}
+
+std::wstring ReporterSpool::StagingPath(const std::string& id) const {
+    return m_directory + L"\\.reporter-" + std::wstring(id.begin(), id.end()) + L".tmp";
 }
 
 bool ReporterSpool::ReadAndValidate(HANDLE handle, const std::string& filename,
@@ -454,21 +502,12 @@ bool ReporterSpool::ReadAndValidate(HANDLE handle, const std::string& filename,
         return false;
     }
     uint64_t sequence = 0, bodyLength = 0;
-    bool validId = id.size() == 53 && id[20] == '-';
-    if (validId) {
-        for (size_t i = 21; i < id.size(); ++i) {
-            const unsigned char ch = static_cast<unsigned char>(id[i]);
-            if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) {
-                validId = false;
-                break;
-            }
-        }
-    }
+    const bool validId = IsValidSpoolId(id);
     if (destinationFingerprint != m_destinationFingerprint) {
         error = "spool destination fingerprint mismatch; record preserved";
         return false;
     }
-    if (!validId || !ParseDecimal(id.substr(0, 20), sequence) || sequence == 0 ||
+    if (!validId || !ParseDecimal(id.substr(0, 20), sequence) ||
         !ParseDecimal(lengthText, bodyLength) || bodyLength > m_options.maxItemBytes ||
         filename != id + ".spool") {
         error = "spool record identity or body length is invalid";
@@ -489,6 +528,86 @@ bool ReporterSpool::ReadAndValidate(HANDLE handle, const std::string& filename,
     return true;
 }
 
+bool ReporterSpool::CleanupStagingFilesLocked() {
+    WIN32_FIND_DATAW entry = {};
+    const std::wstring pattern = m_directory + L"\\.reporter-*.tmp";
+    HANDLE find = FindFirstFileW(pattern.c_str(), &entry);
+    if (find == INVALID_HANDLE_VALUE) {
+        const DWORD code = GetLastError();
+        if (code == ERROR_FILE_NOT_FOUND) return true;
+        return FailLocked(WinError("could not enumerate uncommitted spool files", code));
+    }
+
+    DWORD enumerationError = ERROR_NO_MORE_FILES;
+    BOOL hasEntry = TRUE;
+    while (hasEntry) {
+        std::string id;
+        if (GetStagingId(entry.cFileName, id)) {
+            const std::wstring path = m_directory + L"\\" + entry.cFileName;
+            HANDLE file = CreateFileW(path.c_str(), DELETE | READ_CONTROL | WRITE_DAC,
+                FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT,
+                nullptr);
+            if (file == INVALID_HANDLE_VALUE) {
+                const DWORD code = GetLastError();
+                FindClose(find);
+                return FailLocked(WinError(
+                    "could not open identified spool staging file for cleanup", code));
+            } else {
+                std::string error;
+                BY_HANDLE_FILE_INFORMATION info = {};
+                const bool protectedFile = GetFileInformationByHandle(file, &info) &&
+                    (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY |
+                                               FILE_ATTRIBUTE_REPARSE_POINT)) == 0 &&
+                    VerifyChildPath(file, entry.cFileName, error) &&
+                    VerifyProtectedObject(file, false, error);
+                if (!protectedFile) {
+                    CloseHandle(file);
+                    FindClose(find);
+                    return FailLocked(error.empty()
+                        ? "spool staging item is not an owner-protected regular file"
+                        : error);
+                } else {
+                    FILE_DISPOSITION_INFO disposition = {TRUE};
+                    if (!SetFileInformationByHandle(file, FileDispositionInfo,
+                            &disposition, sizeof(disposition))) {
+                        const DWORD code = GetLastError();
+                        CloseHandle(file);
+                        FindClose(find);
+                        return FailLocked(WinError(
+                            "could not delete identified spool staging file", code));
+                    }
+                    if (!CloseHandle(file)) {
+                        const DWORD code = GetLastError();
+                        FindClose(find);
+                        return FailLocked(WinError(
+                            "could not close deleted spool staging file", code));
+                    }
+                    const DWORD attributes = GetFileAttributesW(path.c_str());
+                    if (attributes != INVALID_FILE_ATTRIBUTES) {
+                        FindClose(find);
+                        return FailLocked(
+                            "spool staging file remains visible after delete request");
+                    }
+                    const DWORD verifyError = GetLastError();
+                    if (verifyError != ERROR_FILE_NOT_FOUND &&
+                        verifyError != ERROR_PATH_NOT_FOUND) {
+                        FindClose(find);
+                        return FailLocked(WinError(
+                            "could not verify spool staging cleanup", verifyError));
+                    }
+                }
+            }
+        }
+
+        hasEntry = FindNextFileW(find, &entry);
+        if (!hasEntry) enumerationError = GetLastError();
+    }
+    FindClose(find);
+    if (enumerationError != ERROR_NO_MORE_FILES)
+        return FailLocked(WinError("uncommitted spool enumeration failed", enumerationError));
+    return true;
+}
+
 bool ReporterSpool::Open(std::vector<ReporterSpoolItem>& recovered) {
     std::lock_guard<std::mutex> lock(m_mutex);
     if (m_opened) return !m_failed;
@@ -496,6 +615,7 @@ bool ReporterSpool::Open(std::vector<ReporterSpoolItem>& recovered) {
     if (m_destinationFingerprint.empty())
         return FailLocked("could not fingerprint Reporter destination");
     if (!PrepareDirectoryLocked()) return false;
+    if (!CleanupStagingFilesLocked()) return false;
 
     WIN32_FIND_DATAW entry = {};
     HANDLE find = FindFirstFileW((m_directory + L"\\*.spool").c_str(), &entry);
@@ -583,8 +703,14 @@ bool ReporterSpool::Store(const std::string& body, ReporterSpoolItem& item) {
     const size_t total = header.size() + body.size();
     if (total > m_options.maxBytes || total > m_options.maxBytes - m_storageBytes)
         return false;
-    const std::wstring path = ItemPath(id);
-    if (path.empty()) return FailLocked("could not form spool record path");
+    const std::wstring stagingPath = StagingPath(id);
+    if (stagingPath.empty()) return FailLocked("could not form spool staging path");
+    const std::wstring finalLeaf(id.begin(), id.end());
+    const std::wstring finalName = finalLeaf + L".spool";
+    std::map<std::string, Entry> stagedEntries;
+    stagedEntries.emplace(id, Entry{INVALID_HANDLE_VALUE, total, body});
+    auto stagedEntry = stagedEntries.extract(stagedEntries.begin());
+    ReporterSpoolItem stagedItem{id, body};
 
     std::string aclError;
     PSECURITY_DESCRIPTOR sd = CreateOwnerOnlyDescriptor(aclError);
@@ -595,34 +721,113 @@ bool ReporterSpool::Store(const std::string& body, ReporterSpoolItem& item) {
     SECURITY_ATTRIBUTES attributes = {};
     attributes.nLength = sizeof(attributes);
     attributes.lpSecurityDescriptor = sd;
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE |
+    HANDLE file = CreateFileW(stagingPath.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE |
             READ_CONTROL | WRITE_DAC, FILE_SHARE_READ, &attributes, CREATE_NEW,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     LocalFree(sd);
     if (file == INVALID_HANDLE_VALUE)
-        return FailLocked(WinError("could not create unique spool record", GetLastError()));
+        return FailLocked(WinError("could not create unique spool staging file", GetLastError()));
+    stagedEntry.mapped().handle = file;
 
     std::string error;
-    BY_HANDLE_FILE_INFORMATION info = {};
-    bool ok = GetFileInformationByHandle(file, &info) &&
-        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0 &&
-        VerifyChildPath(file, error) && VerifyProtectedObject(file, true, error) &&
-        WriteAll(file, header.data(), header.size()) &&
-        WriteAll(file, body.data(), body.size()) && FlushFileBuffers(file);
-    if (!ok) {
-        DWORD code = GetLastError();
-        if (error.empty()) error = WinError("spool record write or FlushFileBuffers failed", code);
+    auto discardUncommitted = [&](const std::string& cause) {
         FILE_DISPOSITION_INFO disposition = {TRUE};
-        SetFileInformationByHandle(file, FileDispositionInfo, &disposition,
-                                   sizeof(disposition));
+        std::string cleanupError;
+        if (!SetFileInformationByHandle(file, FileDispositionInfo, &disposition,
+                                        sizeof(disposition))) {
+            cleanupError = WinError("could not remove uncommitted spool staging file",
+                                    GetLastError());
+        }
+        if (!CloseHandle(file) && cleanupError.empty())
+            cleanupError = WinError("could not close uncommitted spool staging file",
+                                    GetLastError());
+        file = INVALID_HANDLE_VALUE;
+        return FailLocked(cleanupError.empty()
+            ? cause
+            : cause + "; staging cleanup failed: " + cleanupError);
+    };
+    auto checkpoint = [&](const char* stage, bool beforePublish) {
+        if (!m_options.testStoreCheckpoint) return true;
+        try {
+            m_options.testStoreCheckpoint(stage);
+            return true;
+        } catch (...) {
+            if (beforePublish) {
+                error = std::string("spool Store checkpoint failed at ") + stage;
+                return false;
+            }
+            /* A test callback after publication cannot turn a committed item
+             * into a failed Store result. */
+            return true;
+        }
+    };
+
+    BY_HANDLE_FILE_INFORMATION info = {};
+    const std::wstring stagingLeaf = L".reporter-" +
+        std::wstring(id.begin(), id.end()) + L".tmp";
+    if (!GetFileInformationByHandle(file, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY |
+                                  FILE_ATTRIBUTE_REPARSE_POINT)) != 0 ||
+        !VerifyChildPath(file, stagingLeaf, error) ||
+        !VerifyProtectedObject(file, true, error)) {
+        if (error.empty()) error = WinError("could not inspect spool staging file",
+                                             GetLastError());
+        return discardUncommitted(error);
+    }
+    if (!checkpoint("created", true)) return discardUncommitted(error);
+    if (!WriteAll(file, header.data(), header.size()))
+        return discardUncommitted(WinError("spool header write failed", GetLastError()));
+    if (!checkpoint("header_written", true)) return discardUncommitted(error);
+    if (!WriteAll(file, body.data(), body.size()))
+        return discardUncommitted(WinError("spool body write failed", GetLastError()));
+    if (!checkpoint("body_written", true)) return discardUncommitted(error);
+    if (!checkpoint("before_flush", true)) return discardUncommitted(error);
+    if (!FlushFileBuffers(file))
+        return discardUncommitted(WinError("spool FlushFileBuffers failed", GetLastError()));
+    if (!checkpoint("after_flush", true)) return discardUncommitted(error);
+    if (!checkpoint("before_publish", true)) return discardUncommitted(error);
+
+    const std::wstring parentPath = FinalPath(m_directoryHandle);
+    if (parentPath.empty())
+        return discardUncommitted(WinError("could not resolve spool publication directory",
+                                           GetLastError()));
+    const std::wstring finalPath = parentPath + L"\\" + finalName;
+    const size_t renameBytes = finalPath.size() * sizeof(wchar_t);
+    if (renameBytes > std::numeric_limits<DWORD>::max() - sizeof(FILE_RENAME_INFO))
+        return discardUncommitted("spool final name exceeds Windows rename limit");
+    std::vector<unsigned char> renameStorage(sizeof(FILE_RENAME_INFO) + renameBytes);
+    auto* renameInfo = reinterpret_cast<FILE_RENAME_INFO*>(renameStorage.data());
+    renameInfo->ReplaceIfExists = FALSE;
+    renameInfo->RootDirectory = nullptr;
+    renameInfo->FileNameLength = static_cast<DWORD>(renameBytes);
+    std::memcpy(renameInfo->FileName, finalPath.data(), renameBytes);
+    const DWORD renameInfoBytes = static_cast<DWORD>(
+        FIELD_OFFSET(FILE_RENAME_INFO, FileName) + renameBytes);
+    if (!SetFileInformationByHandle(file, FileRenameInfo, renameInfo,
+                                    renameInfoBytes)) {
+        return discardUncommitted(WinError("could not atomically publish spool record",
+                                           GetLastError()));
+    }
+
+    if (!VerifyChildPath(file, finalName, error) ||
+        !VerifyProtectedObject(file, false, error)) {
+        if (error.empty()) error = "published spool record failed identity verification";
         CloseHandle(file);
+        file = INVALID_HANDLE_VALUE;
         return FailLocked(error);
     }
-    item.id = id;
-    item.body = body;
-    m_entries.emplace(id, Entry{file, total, body});
+
+    auto inserted = m_entries.insert(std::move(stagedEntry));
+    if (!inserted.inserted) {
+        CloseHandle(file);
+        file = INVALID_HANDLE_VALUE;
+        return FailLocked("published spool record identity already exists in memory");
+    }
+    file = INVALID_HANDLE_VALUE; // The map now owns the published record handle.
     m_storageBytes += total;
     ++m_nextSequence;
+    item = std::move(stagedItem);
+    checkpoint("after_publish", false);
     return true;
 }
 

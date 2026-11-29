@@ -1,11 +1,14 @@
 param(
-    [ValidateSet('Preflight','Install','Uninstall')][string]$Action = 'Install',
+    [ValidateSet('Preflight','Install','Uninstall','Commit','Rollback','Recover','PrepareMaintenanceReboot')][string]$Action = 'Install',
     [string]$AppDir, [string]$DataDir,
     [switch]$Console, [switch]$Driver, [switch]$StartServices,
-    [switch]$StageOnly, [string]$DriverFile, [string]$DriverThumbprint,
-    [string]$ResultFile
+    [switch]$StageOnly, [string]$DriverFile, [string]$DriverThumbprint, [string]$DriverManifestFile,
+    [string]$ResultFile,
+    [ValidatePattern('^[a-fA-F0-9]{32,64}$')][string]$TransactionId
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'maintenance.ps1')
+$script:MaintenanceSetupSource = $PSCommandPath
 
 function Assert-EdrLocalPath([string]$Path) {
     if ([string]::IsNullOrWhiteSpace($Path) -or $Path -notmatch '^[A-Za-z]:\\' -or
@@ -161,32 +164,170 @@ function Get-EdrOwnedService([string]$Name, [string]$ExpectedExe) {
     return $svc
 }
 
+function Get-EdrOwnedConsoleTask([string]$ApplicationDir, [string]$StateDir) {
+    try {
+        $task = Get-ScheduledTask -TaskName 'EDR Local Console' -TaskPath '\' -ErrorAction Stop
+    } catch {
+        if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { return $null }
+        throw
+    }
+    if ($task) {
+        $expected = Join-Path $ApplicationDir 'runtime\node.exe'
+        $arguments = '"' + (Join-Path $ApplicationDir 'console\installed-launcher.js') + '" "' + $StateDir + '"'
+        if ($task.Actions.Count -ne 1 -or $task.Actions[0].Execute -ne $expected -or
+            $task.Actions[0].Arguments -ne $arguments) {
+            throw 'Refusing to change an unrelated console task.'
+        }
+    }
+    return $task
+}
+
 function Stop-EdrOwnedComponents([string]$ApplicationDir, [string]$StateDir) {
     $null = Read-EdrMarker $StateDir $ApplicationDir
+    $guard = Get-EdrOwnedService 'EDR-Guard' (Join-Path $ApplicationDir 'edr_guard.exe')
     $svc = Get-EdrOwnedService 'edr' (Join-Path $ApplicationDir 'edr.exe')
+    $task = Get-EdrOwnedConsoleTask $ApplicationDir $StateDir
+    # Stop the supervisor before its target so it cannot race repair or uninstall.
+    if ($guard -and $guard.State -ne 'Stopped') {
+        Stop-Service -Name 'EDR-Guard' -ErrorAction Stop
+        (Get-Service -Name 'EDR-Guard').WaitForStatus('Stopped',[TimeSpan]::FromSeconds(30))
+    }
     if ($svc -and $svc.State -ne 'Stopped') {
         Stop-Service -Name edr -ErrorAction Stop
         (Get-Service -Name edr).WaitForStatus('Stopped',[TimeSpan]::FromSeconds(30))
     }
-    $task = Get-ScheduledTask -TaskName 'EDR Local Console' -ErrorAction SilentlyContinue
-    if ($task) {
-        $expected = Join-Path $ApplicationDir 'runtime\node.exe'
-        if ($task.Actions.Count -ne 1 -or $task.Actions[0].Execute -ne $expected -or
-            $task.Actions[0].Arguments -ne ('"' + (Join-Path $ApplicationDir 'console\installed-launcher.js') + '" "' + $StateDir + '"')) {
-            throw 'Refusing to change an unrelated console task.'
-        }
-        if ($task.State -eq 'Running') {
-            [IO.File]::WriteAllText((Join-Path $StateDir 'console\shutdown.request'), 'stop')
-            $limit = [DateTime]::UtcNow.AddSeconds(15)
-            while ((Get-ScheduledTask -TaskName 'EDR Local Console').State -eq 'Running' -and [DateTime]::UtcNow -lt $limit) { Start-Sleep -Milliseconds 100 }
-            if ((Get-ScheduledTask -TaskName 'EDR Local Console').State -eq 'Running') { Stop-ScheduledTask -TaskName 'EDR Local Console' }
-        }
+    if ($task -and $task.State -eq 'Running') {
+        [IO.File]::WriteAllText((Join-Path $StateDir 'console\shutdown.request'), 'stop')
+        $limit = [DateTime]::UtcNow.AddSeconds(15)
+        while ((Get-EdrOwnedConsoleTask $ApplicationDir $StateDir).State -eq 'Running' -and [DateTime]::UtcNow -lt $limit) { Start-Sleep -Milliseconds 100 }
+        if ((Get-EdrOwnedConsoleTask $ApplicationDir $StateDir).State -eq 'Running') { Stop-ScheduledTask -TaskName 'EDR Local Console' -TaskPath '\' }
     }
 }
 
 function Invoke-EdrSc([string[]]$Arguments) {
     & "$env:SystemRoot\System32\sc.exe" @Arguments | Out-Null
     if ($LASTEXITCODE -ne 0) { throw ('Service configuration failed: ' + ($Arguments -join ' ')) }
+}
+
+# The package builder derives this variant from verified build provenance.
+# Bind it to the actual image before using it to select SCM/unload semantics.
+function Get-EdrDriverContract([string]$ApplicationDir, [string]$ImagePath, [string]$ManifestPath) {
+    if (-not $ImagePath) { $ImagePath = Join-Path $ApplicationDir 'driver\edrdrv.sys' }
+    if (-not $ManifestPath) { $ManifestPath = Join-Path $ApplicationDir 'payload-manifest.json' }
+    $manifest = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $variant = [string]$manifest.driver_variant
+    if ($variant -cnotin @('NONE','WFP','MINIFILTER','ALL')) { throw 'Missing or invalid verified driver variant.' }
+    $entry = @($manifest.files | Where-Object { $_.path -ceq 'driver/edrdrv.sys' })
+    if ($entry.Count -ne 1 -or $entry[0].sha256 -notmatch '^[0-9a-fA-F]{64}$' -or
+        (Get-FileHash -LiteralPath $ImagePath -Algorithm SHA256).Hash -ine $entry[0].sha256) {
+        throw 'Driver image does not match its variant manifest.'
+    }
+    $filter = $variant -in @('MINIFILTER','ALL')
+    return [pscustomobject]@{Variant=$variant; IsFilter=$filter;
+        ServiceType=$(if ($filter) { 'filesys' } else { 'kernel' });
+        TypeValue=$(if ($filter) { 2 } else { 1 });
+        Dependencies=$(if ($filter) { @('FltMgr') } else { @() })}
+}
+
+function Assert-EdrDriverServiceContract($Contract) {
+    $properties = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\edrdrv' -ErrorAction Stop
+    $dependencies = @($properties.DependOnService | Where-Object { $_ })
+    $groups = @($properties.DependOnGroup | Where-Object { $_ })
+    if ([int]$properties.Type -ne $Contract.TypeValue -or $groups.Count -ne 0 -or
+        ($dependencies -join '/') -ine (@($Contract.Dependencies) -join '/')) {
+        throw 'Installed driver SCM type/dependencies differ from the verified variant. Uninstall the existing driver before changing its contract.'
+    }
+}
+
+function Invoke-EdrFilterUnload {
+    & "$env:SystemRoot\System32\fltmc.exe" unload edrdrv | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Driver unload failed; driver files and service have been preserved.' }
+}
+
+function Stop-EdrOwnedDriver([string]$ApplicationDir, $Contract) {
+    $owned = Get-EdrOwnedService 'edrdrv' (Join-Path $ApplicationDir 'driver\edrdrv.sys')
+    if (-not $owned) { return }
+    Assert-EdrDriverServiceContract $Contract
+    if ($owned.State -ne 'Stopped') {
+        if (-not $Contract.IsFilter) { throw 'The loaded WDM driver requires maintenance reboot before replacement or removal.' }
+        Invoke-EdrFilterUnload
+        (Get-Service -Name edrdrv -ErrorAction Stop).WaitForStatus('Stopped',[TimeSpan]::FromSeconds(30))
+        if ((Get-EdrOwnedService 'edrdrv' (Join-Path $ApplicationDir 'driver\edrdrv.sys')).State -ne 'Stopped') {
+            throw 'Driver stop was not confirmed; driver files and service have been preserved.'
+        }
+    }
+}
+
+function Stop-EdrDeploymentForMaintenance([string]$ApplicationDir, [string]$StateDir, $DriverContract) {
+    # Snapshot owned components before mutating any of them. Restore only the
+    # components that were running when maintenance began.
+    $services = [ordered]@{}
+    if ($DriverContract) { $services['edrdrv'] = Join-Path $ApplicationDir 'driver\edrdrv.sys' }
+    $services['edr'] = Join-Path $ApplicationDir 'edr.exe'
+    $services['EDR-Guard'] = Join-Path $ApplicationDir 'edr_guard.exe'
+    $running = @{}
+    foreach ($name in $services.Keys) {
+        $owned = Get-EdrOwnedService $name $services[$name]
+        if ($owned -and $owned.State -notin @('Running','Stopped')) { throw "Wait for service $name to settle before maintenance." }
+        $running[$name] = $owned -and $owned.State -eq 'Running'
+    }
+    if ($DriverContract -and -not $DriverContract.IsFilter -and $running['edrdrv']) {
+        throw 'The loaded WDM driver requires maintenance reboot before replacement or removal.'
+    }
+    $task = Get-EdrOwnedConsoleTask $ApplicationDir $StateDir
+    $consoleRunning = $task -and $task.State -eq 'Running'
+    try {
+        Stop-EdrOwnedComponents $ApplicationDir $StateDir
+        if ($DriverContract) { Stop-EdrOwnedDriver $ApplicationDir $DriverContract }
+    } catch {
+        $stopFailure = $_.Exception.Message
+        $restoreErrors = [Collections.Generic.List[string]]::new()
+        foreach ($name in @('edrdrv','console','edr','EDR-Guard')) {
+            try {
+                if ($name -eq 'console' -and $consoleRunning) {
+                    $currentTask = Get-EdrOwnedConsoleTask $ApplicationDir $StateDir
+                    if (-not $currentTask) { throw 'The original console task is missing.' }
+                    if ($currentTask.State -ne 'Running') {
+                        Start-ScheduledTask -TaskName 'EDR Local Console' -TaskPath '\' -ErrorAction Stop
+                    }
+                } elseif ($running[$name]) {
+                    $currentService = Get-EdrOwnedService $name $services[$name]
+                    if (-not $currentService) { throw 'The original service is missing.' }
+                    if ($currentService.State -ne 'Running') {
+                        Start-Service -Name $name -ErrorAction Stop
+                        (Get-Service -Name $name).WaitForStatus('Running',[TimeSpan]::FromSeconds(30))
+                    }
+                }
+            } catch { $restoreErrors.Add("$name ($($_.Exception.Message))") }
+        }
+        if ($restoreErrors.Count) { throw ($stopFailure + ' Service state restoration failed: ' + ($restoreErrors -join ', ')) }
+        throw
+    }
+}
+
+function Install-EdrAgentService([string]$ApplicationDir, [string]$ConfigPath) {
+    & (Join-Path $ApplicationDir 'edr.exe') --install-service --config $ConfigPath --rules (Join-Path $ApplicationDir 'rules\rules.json')
+    if ($LASTEXITCODE -ne 0) { throw 'Agent service registration failed.' }
+}
+
+function Remove-EdrAgentService([string]$ApplicationDir) {
+    & (Join-Path $ApplicationDir 'edr.exe') --uninstall-service
+    if ($LASTEXITCODE -ne 0) { throw 'Agent service removal failed.' }
+}
+
+function Register-EdrFilterInstances {
+    foreach ($suffix in @('Instances','Parameters\Instances')) {
+        $root = 'HKLM:\SYSTEM\CurrentControlSet\Services\edrdrv\' + $suffix
+        New-Item -Path ($root + '\EDR Instance') -Force | Out-Null
+        New-ItemProperty -Path $root -Name DefaultInstance -Value 'EDR Instance' -Force | Out-Null
+        New-ItemProperty -Path ($root + '\EDR Instance') -Name Altitude -Value '370000' -Force | Out-Null
+        New-ItemProperty -Path ($root + '\EDR Instance') -Name Flags -PropertyType DWord -Value 0 -Force | Out-Null
+    }
+}
+
+function Install-EdrGuardService([string]$ApplicationDir) {
+    & (Join-Path $ApplicationDir 'edr_guard.exe') --install-service
+    if ($LASTEXITCODE -ne 0) { throw 'Guard service registration failed.' }
 }
 
 function Get-EdrAgentDependencies {
@@ -200,7 +341,29 @@ function Get-EdrDependencyArgument([string[]]$Names) {
     return ($Names -join '/')
 }
 
-function Invoke-EdrSetup {
+function Get-EdrDriverStartMode {
+    $value = (Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\edrdrv' -Name Start -ErrorAction Stop).Start
+    switch ([int]$value) {
+        0 { return 'boot' }
+        1 { return 'system' }
+        2 { return 'auto' }
+        3 { return 'demand' }
+        4 { return 'disabled' }
+        default { throw 'The installed EDR driver has an unsupported SCM start type.' }
+    }
+}
+
+function Configure-EdrRecoveryPolicy([string]$ApplicationDir) {
+    & (Join-Path $ApplicationDir 'edr_guard.exe') --configure-recovery
+    if ($LASTEXITCODE -ne 0) { throw 'EDR service recovery policy configuration failed.' }
+}
+
+function Remove-EdrGuardService([string]$ApplicationDir) {
+    & (Join-Path $ApplicationDir 'edr_guard.exe') --uninstall-service
+    if ($LASTEXITCODE -ne 0) { throw 'Guard service removal failed.' }
+}
+
+function Invoke-EdrSetupCore {
     Assert-EdrLocalPath $AppDir
     Assert-EdrLocalPath $DataDir
     if (-not $StageOnly) { Assert-EdrSystemDestination $AppDir }
@@ -209,28 +372,38 @@ function Invoke-EdrSetup {
         if ($previous -and (($previous.console -and -not $Console) -or ($previous.driver -and -not $Driver))) {
             throw 'Keep previously installed components selected for repair. Use uninstall to remove components.'
         }
-        if ($Driver) { Assert-EdrDriverReady $DriverFile $DriverThumbprint }
-        if (-not $StageOnly) { $null = Get-EdrOwnedService 'edrdrv' (Join-Path $AppDir 'driver\edrdrv.sys') }
-        if (-not $StageOnly) { Stop-EdrOwnedComponents $AppDir $DataDir }
+        $incomingContract = $null
+        if ($Driver) {
+            Assert-EdrDriverReady $DriverFile $DriverThumbprint
+            $incomingContract = Get-EdrDriverContract $AppDir $DriverFile $DriverManifestFile
+        }
+        $installedContract = $null
+        if (-not $StageOnly) {
+            $existingDriver = Get-EdrOwnedService 'edrdrv' (Join-Path $AppDir 'driver\edrdrv.sys')
+            if ($existingDriver) {
+                if (-not $Driver) { throw 'Keep the installed driver selected until it is explicitly uninstalled.' }
+                $installedContract = Get-EdrDriverContract $AppDir
+                Assert-EdrDriverServiceContract $installedContract
+                if ($installedContract.Variant -cne $incomingContract.Variant) { throw 'Driver variant changes require uninstall before replacement.' }
+            }
+        }
+        if (-not $StageOnly) {
+            Stop-EdrDeploymentForMaintenance $AppDir $DataDir $installedContract
+        }
         return
     }
     if ($Action -eq 'Uninstall') {
         $state = Read-EdrMarker $DataDir $AppDir
         if (-not $StageOnly) {
-            Stop-EdrOwnedComponents $AppDir $DataDir
-            # Refuse a busy driver before unregistering the remaining components.
-            if ($state.driver) {
-                $driverSvc = Get-EdrOwnedService 'edrdrv' (Join-Path $AppDir 'driver\edrdrv.sys')
-                if ($driverSvc -and $driverSvc.State -ne 'Stopped') {
-                    & "$env:SystemRoot\System32\fltmc.exe" unload edrdrv
-                    if ($LASTEXITCODE -ne 0) { throw 'Driver is busy; stop its consumers and retry uninstall. Driver files have been preserved.' }
-                }
-            }
+            $installedContract = if ($state.driver) { Get-EdrDriverContract $AppDir } else { $null }
+            Stop-EdrDeploymentForMaintenance $AppDir $DataDir $installedContract
             if (Get-EdrOwnedService 'edr' (Join-Path $AppDir 'edr.exe')) {
-                & (Join-Path $AppDir 'edr.exe') --uninstall-service
-                if ($LASTEXITCODE -ne 0) { throw 'Agent service removal failed.' }
+                Remove-EdrAgentService $AppDir
             }
-            if ($state.console) { Unregister-ScheduledTask -TaskName 'EDR Local Console' -Confirm:$false -ErrorAction SilentlyContinue }
+            if (Get-EdrOwnedService 'EDR-Guard' (Join-Path $AppDir 'edr_guard.exe')) {
+                Remove-EdrGuardService $AppDir
+            }
+            if ($state.console -and (Get-EdrOwnedConsoleTask $AppDir $DataDir)) { Unregister-ScheduledTask -TaskName 'EDR Local Console' -TaskPath '\' -Confirm:$false -ErrorAction Stop }
             if ($state.driver) {
                 $driverSvc = Get-EdrOwnedService 'edrdrv' (Join-Path $AppDir 'driver\edrdrv.sys')
                 if ($driverSvc) {
@@ -240,50 +413,87 @@ function Invoke-EdrSetup {
         }
         return # Preserve configuration, credentials and telemetry on uninstall.
     }
+    $driverContract = $null
+    if ($Driver) {
+        $driverContract = Get-EdrDriverContract $AppDir
+        if (-not $StageOnly) {
+            $existingDriver = Get-EdrOwnedService 'edrdrv' (Join-Path $AppDir 'driver\edrdrv.sys')
+            if ($existingDriver) {
+                Assert-EdrDriverServiceContract $driverContract
+                if ($existingDriver.State -ne 'Stopped') { throw 'Driver must be stopped during preflight before installation.' }
+            }
+        }
+    }
+    if ($Console -and -not $StageOnly) { $null = Get-EdrOwnedConsoleTask $AppDir $DataDir }
     Initialize-EdrInstallation $AppDir $DataDir ([bool]$Console) ([bool]$Driver) ([bool]$StageOnly)
     if ($StageOnly) { return }
     $config = Join-Path $DataDir 'config\edr.config.json'
     $newAgent = $false
+    $newGuard = $false
     $newDriver = $false
     $newConsoleTask = $false
     $dependenciesChanged = $false
     $previousDependencies = @()
+    $agentServiceExists = $false
+    $driverStartChanged = $false
+    $previousDriverStartMode = $null
     try {
     if ($Driver) {
         Assert-EdrDriverReady (Join-Path $AppDir 'driver\edrdrv.sys') $DriverThumbprint
         if (-not (Get-EdrOwnedService 'edrdrv' (Join-Path $AppDir 'driver\edrdrv.sys'))) {
-            Invoke-EdrSc -Arguments @('create','edrdrv','type=','filesys','start=','demand','depend=','FltMgr','binPath=',('"' + (Join-Path $AppDir 'driver\edrdrv.sys') + '"'))
+            Invoke-EdrSc -Arguments @('create','edrdrv','type=',$driverContract.ServiceType,'start=','system','depend=',(Get-EdrDependencyArgument $driverContract.Dependencies),'binPath=',('"' + (Join-Path $AppDir 'driver\edrdrv.sys') + '"'))
             $newDriver = $true
-            foreach ($suffix in @('Instances','Parameters\Instances')) {
-                $root = 'HKLM:\SYSTEM\CurrentControlSet\Services\edrdrv\' + $suffix
-                New-Item -Path ($root + '\EDR Instance') -Force | Out-Null
-                New-ItemProperty -Path $root -Name DefaultInstance -Value 'EDR Instance' -Force | Out-Null
-                New-ItemProperty -Path ($root + '\EDR Instance') -Name Altitude -Value '370000' -Force | Out-Null
-                New-ItemProperty -Path ($root + '\EDR Instance') -Name Flags -PropertyType DWord -Value 0 -Force | Out-Null
+            if ($driverContract.IsFilter) {
+                foreach ($suffix in @('Instances','Parameters\Instances')) {
+                    $root = 'HKLM:\SYSTEM\CurrentControlSet\Services\edrdrv\' + $suffix
+                    New-Item -Path ($root + '\EDR Instance') -Force | Out-Null
+                    New-ItemProperty -Path $root -Name DefaultInstance -Value 'EDR Instance' -Force | Out-Null
+                    New-ItemProperty -Path ($root + '\EDR Instance') -Name Altitude -Value '370000' -Force | Out-Null
+                    New-ItemProperty -Path ($root + '\EDR Instance') -Name Flags -PropertyType DWord -Value 0 -Force | Out-Null
+                }
+            }
+        } else {
+            $previousDriverStartMode = Get-EdrDriverStartMode
+            if ($previousDriverStartMode -ne 'system') {
+                Invoke-EdrSc -Arguments @('config','edrdrv','start=','system')
+                $driverStartChanged = $true
             }
         }
     }
-    if (-not (Get-EdrOwnedService 'edr' (Join-Path $AppDir 'edr.exe'))) {
+    $existingAgent = Get-EdrOwnedService 'edr' (Join-Path $AppDir 'edr.exe')
+    if (-not $existingAgent) {
         & (Join-Path $AppDir 'edr.exe') --install-service --config $config --rules (Join-Path $AppDir 'rules\rules.json')
         if ($LASTEXITCODE -ne 0) { throw 'Agent service registration failed.' }
         $newAgent = $true
+    } else {
+        $agentServiceExists = $true
     }
-    if ($Driver) {
+    if (-not (Get-EdrOwnedService 'EDR-Guard' (Join-Path $AppDir 'edr_guard.exe'))) {
+        Install-EdrGuardService $AppDir
+        $newGuard = $true
+    }
+    if ($agentServiceExists) {
         $previousDependencies = @(Get-EdrAgentDependencies)
-        $desiredDependencies = @(@($previousDependencies) + @('edrdrv') | Sort-Object -Unique)
-        Invoke-EdrSc -Arguments @('config','edr','depend=',(Get-EdrDependencyArgument $desiredDependencies))
-        $dependenciesChanged = $true
+        $desiredDependencies = @($previousDependencies | Where-Object { $_ -and $_.TrimStart('+') -ine 'edrdrv' })
+        if (($desiredDependencies -join '/') -cne ($previousDependencies -join '/')) {
+            Invoke-EdrSc -Arguments @('config','edr','depend=',(Get-EdrDependencyArgument $desiredDependencies))
+            $dependenciesChanged = $true
+        }
     }
     if ($Console) {
-        $previousTask = Get-ScheduledTask -TaskName 'EDR Local Console' -ErrorAction SilentlyContinue
+        $previousTask = Get-EdrOwnedConsoleTask $AppDir $DataDir
         $consoleArguments = '"' + (Join-Path $AppDir 'console\installed-launcher.js') + '" "' + $DataDir + '"'
         $taskAction = New-ScheduledTaskAction -Execute (Join-Path $AppDir 'runtime\node.exe') -Argument $consoleArguments -WorkingDirectory (Join-Path $AppDir 'console')
         $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -MultipleInstances IgnoreNew -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-        Register-ScheduledTask -TaskName 'EDR Local Console' -Action $taskAction -Trigger (New-ScheduledTaskTrigger -AtStartup) -User SYSTEM -RunLevel Highest -Settings $settings -Force | Out-Null
+        Register-ScheduledTask -TaskName 'EDR Local Console' -TaskPath '\' -Action $taskAction -Trigger (New-ScheduledTaskTrigger -AtStartup) -User SYSTEM -RunLevel Highest -Settings $settings -Force | Out-Null
         $newConsoleTask = -not $previousTask
     }
     if ($StartServices) {
-        if ($Console) { Start-ScheduledTask -TaskName 'EDR Local Console' }
+        if ($Driver) {
+            Start-Service -Name edrdrv -ErrorAction Stop
+            (Get-Service -Name edrdrv -ErrorAction Stop).WaitForStatus('Running',[TimeSpan]::FromSeconds(30))
+        }
+        if ($Console) { Start-ScheduledTask -TaskName 'EDR Local Console' -TaskPath '\' }
         if ($Console) {
             $keys = Get-Content -LiteralPath (Join-Path $DataDir 'console-keys.json') -Raw -Encoding UTF8 | ConvertFrom-Json
             $ready = $false
@@ -298,25 +508,141 @@ function Invoke-EdrSetup {
         }
         Start-Service -Name edr -ErrorAction Stop
         (Get-Service -Name edr).WaitForStatus('Running',[TimeSpan]::FromSeconds(30))
+        Start-Service -Name 'EDR-Guard' -ErrorAction Stop
+        (Get-Service -Name 'EDR-Guard').WaitForStatus('Running',[TimeSpan]::FromSeconds(30))
     }
+    # Last fallible operation: the CLI rolls both policies back on failure.
+    Configure-EdrRecoveryPolicy $AppDir
     } catch {
         $originalError = $_
-        # Restore a pre-existing service before removing a newly-created dependency.
+        # Stop supervision before undoing deployment state.
+        foreach ($entry in @(@('EDR-Guard','edr_guard.exe'), @('edr','edr.exe'))) {
+            try {
+                $owned = Get-EdrOwnedService $entry[0] (Join-Path $AppDir $entry[1])
+                if ($owned -and $owned.State -ne 'Stopped') {
+                    Stop-Service -Name $entry[0] -ErrorAction Stop
+                    (Get-Service -Name $entry[0]).WaitForStatus('Stopped',[TimeSpan]::FromSeconds(30))
+                }
+            } catch { Write-Warning ('Rollback could not stop ' + $entry[0] + ': ' + $_.Exception.Message) }
+        }
+        $restoredLegacyDriverDependency = $dependenciesChanged -and
+            @($previousDependencies | Where-Object { $_ -and $_.TrimStart('+') -ieq 'edrdrv' }).Count -gt 0
+        # Restore existing service configuration before removing a new driver service.
         if ($dependenciesChanged -and -not $newAgent) {
             Invoke-EdrSc -Arguments @('config','edr','depend=',(Get-EdrDependencyArgument $previousDependencies))
         }
+        if ($driverStartChanged -and -not $newDriver) {
+            Invoke-EdrSc -Arguments @('config','edrdrv','start=',$previousDriverStartMode)
+        }
+        if ($newGuard) { Remove-EdrGuardService $AppDir }
         if ($newAgent) { & (Join-Path $AppDir 'edr.exe') --uninstall-service | Out-Null }
         if ($newConsoleTask) {
-            Stop-ScheduledTask -TaskName 'EDR Local Console' -ErrorAction SilentlyContinue
-            Unregister-ScheduledTask -TaskName 'EDR Local Console' -Confirm:$false -ErrorAction SilentlyContinue
+            Stop-ScheduledTask -TaskName 'EDR Local Console' -TaskPath '\' -ErrorAction SilentlyContinue
+            Unregister-ScheduledTask -TaskName 'EDR Local Console' -TaskPath '\' -Confirm:$false -ErrorAction SilentlyContinue
         }
         if ($newDriver) {
-            $owned = Get-EdrOwnedService 'edrdrv' (Join-Path $AppDir 'driver\edrdrv.sys')
-            if ($owned -and $owned.State -ne 'Stopped') { & "$env:SystemRoot\System32\fltmc.exe" unload edrdrv | Out-Null }
-            if (-not $owned -or $owned.State -eq 'Stopped' -or $LASTEXITCODE -eq 0) { Invoke-EdrSc -Arguments @('delete','edrdrv') }
+            try {
+                Stop-EdrOwnedDriver $AppDir $driverContract
+                Invoke-EdrSc -Arguments @('delete','edrdrv')
+            } catch { throw ($originalError.Exception.Message + ' Driver rollback failed; service preserved: ' + $_.Exception.Message) }
         }
-        throw $originalError
+        $failureMessage = $originalError.Exception.Message
+        if ($restoredLegacyDriverDependency) {
+            $failureMessage += ' The previous edrdrv service dependency was restored; if that driver fails to start, the edr agent may also fail to start.'
+        }
+        throw $failureMessage
     }
+}
+
+function Invoke-EdrSetup {
+    Assert-EdrLocalPath $AppDir
+    Assert-EdrLocalPath $DataDir
+    if (-not $StageOnly) { Assert-EdrSystemDestination $AppDir }
+    $root = Get-EdrMaintenanceRoot $DataDir
+    Assert-EdrLocalPath $root
+    $lockPath = $root + '.lock'
+    New-Item -ItemType Directory -Path (Split-Path -Parent $lockPath) -Force | Out-Null
+    $lock = [IO.FileStream]::new($lockPath,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,
+        [IO.FileShare]::None,4096,[IO.FileOptions]::DeleteOnClose)
+    try {
+        if ($Action -eq 'PrepareMaintenanceReboot') {
+            Start-EdrWdmMaintenanceReboot $AppDir $DataDir
+            try {
+                if (-not $StageOnly) {
+                    Stop-EdrOwnedComponents $AppDir $DataDir
+                    Invoke-EdrSc -Arguments @('config','edrdrv','start=','demand')
+                }
+                $journal = Get-Content -LiteralPath (Join-Path $root 'journal.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+                $journal.phase = 'awaiting_reboot'
+                Write-EdrMaintenanceJournal $root $journal
+            } catch {
+                $failure = $_
+                Restore-EdrMaintenance $AppDir $DataDir
+                throw $failure
+            }
+            return
+        }
+        if ($Action -eq 'Uninstall') {
+            Start-EdrUninstallMaintenance $AppDir $DataDir
+            try { Invoke-EdrSetupCore }
+            catch {
+                $failure = $_
+                Restore-EdrMaintenance $AppDir $DataDir
+                throw $failure
+            }
+            $journal = Get-Content -LiteralPath (Join-Path $root 'journal.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+            $journal.phase = 'committed'
+            Write-EdrMaintenanceJournal $root $journal
+            Remove-EdrMaintenanceSnapshot $root
+            return
+        }
+        if ($Action -in @('Rollback','Recover')) {
+            if ($Action -eq 'Rollback' -and $TransactionId -and (Test-Path -LiteralPath (Join-Path $root 'journal.json'))) {
+                $ownedJournal = Get-Content -LiteralPath (Join-Path $root 'journal.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($ownedJournal.transaction_id -cne $TransactionId) { throw 'Installation rollback transaction ID mismatch.' }
+            }
+            Restore-EdrMaintenance $AppDir $DataDir
+            return
+        }
+        if (-not $TransactionId) { throw 'Installation requires a transaction ID shared by Preflight, Install and Commit.' }
+        if ($Action -eq 'Preflight') {
+            if (-not $DriverManifestFile -or -not (Test-Path -LiteralPath $DriverManifestFile -PathType Leaf)) {
+                throw 'Installation preflight requires the incoming payload manifest.'
+            }
+            Start-EdrMaintenance $AppDir $DataDir $DriverManifestFile
+            $journal = Get-Content -LiteralPath (Join-Path $root 'journal.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+            $journal | Add-Member -NotePropertyName transaction_id -NotePropertyValue $TransactionId
+            $journal.phase = 'stopping'
+            Write-EdrMaintenanceJournal $root $journal
+            try { Invoke-EdrSetupCore }
+            catch {
+                $failure = $_
+                Restore-EdrMaintenance $AppDir $DataDir
+                throw $failure
+            }
+            $journal.phase = 'replacing'
+            Write-EdrMaintenanceJournal $root $journal
+            return
+        }
+        $journal = Get-Content -LiteralPath (Join-Path $root 'journal.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($journal.transaction_id -cne $TransactionId) { throw 'Installation transaction ID mismatch.' }
+        if ($Action -eq 'Commit') {
+            if ($journal.phase -ne 'integrated') { throw 'Installation was not integrated before commit.' }
+            $journal.phase = 'committed'
+            Write-EdrMaintenanceJournal $root $journal
+            Remove-EdrMaintenanceSnapshot $root
+            return
+        }
+        if ($journal.phase -ne 'replacing') { throw 'Installation transaction is not ready for integration.' }
+        try { Invoke-EdrSetupCore }
+        catch {
+            $failure = $_
+            Restore-EdrMaintenance $AppDir $DataDir
+            throw $failure
+        }
+        $journal.phase = 'integrated'
+        Write-EdrMaintenanceJournal $root $journal
+    } finally { $lock.Dispose() }
 }
 
 if ($MyInvocation.InvocationName -ne '.') {

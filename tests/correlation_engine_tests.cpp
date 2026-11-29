@@ -12,6 +12,10 @@
 #include "correlation_engine_tests.h"
 
 #include <cstdint>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <chrono>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
@@ -72,6 +76,31 @@ void TestIncidentIdsRemainDistinctAcrossEngineRestart() {
     CE_CHECK(!original.incidentId.empty());
     CE_CHECK(original.incidentId != nextRun.incidentId);
     CE_CHECK(first.Observe(alert).incidentId == original.incidentId);
+}
+
+void TestAlertReferencesRemainBounded() {
+    edr::CorrelationEngine engine(true, 1800, 256, 2,
+        [] { return std::string(32, 'a'); });
+    edr::Event event = Event(kPid, 100 * kSecond);
+    auto alert = Alert(&event, "EDR-TEST", "high", {"execution"});
+    for (int index = 1; index <= 40; ++index) {
+        event.ts100ns += kSecond;
+        const auto observed = engine.Observe(alert);
+        CE_CHECK(observed.alertCount == static_cast<uint32_t>(index));
+        if (index <= 32) {
+            const auto expected = "ia-" + std::string(32, 'a') + "-" + std::to_string(index);
+            if (observed.alertReference != expected) {
+                throw std::runtime_error("incident alert reference was " + observed.alertReference +
+                    ", expected " + expected);
+            }
+        } else {
+            CE_CHECK(observed.alertReference.empty());
+        }
+    }
+    const auto incidents = engine.Snapshot(1);
+    CE_CHECK(incidents.size() == 1);
+    CE_CHECK(incidents.front().alertRefs.size() == 32);
+    CE_CHECK(edr::IncidentToJson(incidents.front()).find("\"alertRefs\":[\"ia-") != std::string::npos);
 }
 
 void TestRunIdFactoryFailure() {
@@ -620,6 +649,169 @@ void TestMinAlertsGateOnClose() {
     CE_CHECK(engine.IncidentCount() == 0);
 }
 
+void TestLifecycleCallbackOrdersMergeBeforeBridgeUpdate() {
+    std::fprintf(stderr, "[correlation] TestLifecycleCallbackOrdersMergeBeforeBridgeUpdate\n");
+    edr::CorrelationEngine engine(true, 1800, 256, 2);
+    std::vector<edr::IncidentLifecycleEvent> events;
+    engine.SetLifecycleCallback([&](const edr::IncidentLifecycleEvent& event) {
+        events.push_back(event);
+    });
+
+    edr::Event first = Event(9411, 100 * kSecond);
+    first.fields[edr::field::kImage] = "C:\\Temp\\e.exe";
+    first.fields[edr::field::kEndpointId] = "endpoint-local";
+    const auto firstResult = engine.Observe(
+        Alert(&first, "EDR-070", "high", {"Execution"}));
+
+    edr::Event second = Event(9412, 101 * kSecond);
+    second.fields[edr::field::kImage] = "C:\\Temp\\f.exe";
+    second.fields[edr::field::kEndpointId] = "endpoint-local";
+    second.fields[edr::field::kFilePath] = "C:\\Temp\\shared-lifecycle.bin";
+    const auto secondResult = engine.Observe(
+        Alert(&second, "EDR-071", "high", {"Persistence"}));
+
+    edr::Event bridge = Event(9411, 102 * kSecond);
+    bridge.fields[edr::field::kImage] = "C:\\Temp\\f.exe";
+    bridge.fields[edr::field::kEndpointId] = "endpoint-local";
+    bridge.fields[edr::field::kFilePath] = "C:\\Temp\\shared-lifecycle.bin";
+    engine.Observe(Alert(&bridge, "EDR-072", "critical", {"Lateral Movement"}));
+
+    CE_CHECK(firstResult.incidentId != secondResult.incidentId);
+    CE_CHECK(events.size() == 4);
+    CE_CHECK(events[0].kind == edr::IncidentLifecycleKind::Open);
+    CE_CHECK(events[0].incident.id == firstResult.incidentId);
+    CE_CHECK(events[1].kind == edr::IncidentLifecycleKind::Open);
+    CE_CHECK(events[1].incident.id == secondResult.incidentId);
+    CE_CHECK(events[2].kind == edr::IncidentLifecycleKind::Merged);
+    CE_CHECK(events[2].incident.id == secondResult.incidentId);
+    CE_CHECK(events[2].reason == "merged");
+    CE_CHECK(events[2].mergedInto == firstResult.incidentId);
+    CE_CHECK(events[2].incident.alertCount == 1);
+    CE_CHECK(events[3].kind == edr::IncidentLifecycleKind::Update);
+    CE_CHECK(events[3].incident.id == firstResult.incidentId);
+    CE_CHECK(events[3].incident.alertCount == 3);
+}
+
+void TestIdleMaintenanceDoesNotAdvanceEventTimestampWatermark() {
+    std::fprintf(stderr, "[correlation] TestIdleMaintenanceDoesNotAdvanceEventTimestampWatermark\n");
+    edr::CorrelationEngine engine(true, 60, 8, 2);
+    std::vector<edr::IncidentLifecycleEvent> events;
+    engine.SetLifecycleCallback([&](const edr::IncidentLifecycleEvent& event) {
+        events.push_back(event);
+    });
+
+    edr::Event first = Event(9515, 100 * kSecond);
+    const auto opened = engine.Observe(
+        Alert(&first, "EDR-084", "high", {"Execution"}));
+    engine.FlushIdle();
+    edr::Event replayed = Event(9515, 101 * kSecond);
+    const auto updated = engine.Observe(
+        Alert(&replayed, "EDR-085", "high", {"Persistence"}));
+
+    CE_CHECK(opened.incidentId == updated.incidentId);
+    CE_CHECK(updated.alertCount == 2);
+    CE_CHECK(engine.IncidentCount() == 1);
+    CE_CHECK(events.size() == 2);
+    CE_CHECK(events[0].kind == edr::IncidentLifecycleKind::Open);
+    CE_CHECK(events[1].kind == edr::IncidentLifecycleKind::Update);
+}
+
+void TestIdleMaintenanceExpiresByMonotonicArrivalTime() {
+    std::fprintf(stderr, "[correlation] TestIdleMaintenanceExpiresByMonotonicArrivalTime\n");
+    edr::CorrelationEngine engine(true, 60, 8, 3);
+    std::vector<edr::IncidentLifecycleEvent> events;
+    engine.SetLifecycleCallback([&](const edr::IncidentLifecycleEvent& event) {
+        events.push_back(event);
+    });
+
+    edr::Event event = Event(9516, 100 * kSecond);
+    const auto opened = engine.Observe(
+        Alert(&event, "EDR-086", "high", {"Execution"}));
+    const auto observedAt = std::chrono::steady_clock::now();
+    engine.FlushIdle(observedAt + std::chrono::seconds(59));
+    CE_CHECK(engine.IncidentCount() == 1);
+    engine.FlushIdle(observedAt + std::chrono::seconds(61));
+    CE_CHECK(engine.IncidentCount() == 0);
+    CE_CHECK(events.size() == 2);
+    CE_CHECK(events[0].incident.id == opened.incidentId);
+    CE_CHECK(events[1].kind == edr::IncidentLifecycleKind::Closed);
+    CE_CHECK(events[1].incident.id == opened.incidentId);
+    CE_CHECK(events[1].reason == "expired");
+}
+
+void TestTerminalLifecycleDoesNotDependOnRollupThreshold() {
+    std::fprintf(stderr, "[correlation] TestTerminalLifecycleDoesNotDependOnRollupThreshold\n");
+
+    {
+        edr::CorrelationEngine engine(true, 60, 8, 3);
+        std::vector<edr::IncidentLifecycleEvent> events;
+        std::vector<std::string> rollups;
+        engine.SetLifecycleCallback([&](const edr::IncidentLifecycleEvent& event) {
+            events.push_back(event);
+        });
+        engine.SetIncidentCallback([&](const edr::Incident& incident) {
+            rollups.push_back(incident.id);
+        });
+        edr::Event event = Event(9511, 100 * kSecond);
+        const auto result = engine.Observe(
+            Alert(&event, "EDR-080", "high", {"Execution"}));
+        engine.FlushExpired(200 * kSecond);
+        CE_CHECK(engine.IncidentCount() == 0);
+        CE_CHECK(events.size() == 2);
+        CE_CHECK(events.back().kind == edr::IncidentLifecycleKind::Closed);
+        CE_CHECK(events.back().incident.id == result.incidentId);
+        CE_CHECK(events.back().reason == "expired");
+        CE_CHECK(rollups.empty());
+        engine.FlushExpired(300 * kSecond);
+        CE_CHECK(events.size() == 2);
+    }
+
+    {
+        edr::CorrelationEngine engine(true, 1800, 1, 3);
+        std::vector<edr::IncidentLifecycleEvent> events;
+        std::vector<std::string> rollups;
+        engine.SetLifecycleCallback([&](const edr::IncidentLifecycleEvent& event) {
+            events.push_back(event);
+        });
+        engine.SetIncidentCallback([&](const edr::Incident& incident) {
+            rollups.push_back(incident.id);
+        });
+        edr::Event first = Event(9512, 100 * kSecond);
+        const auto firstResult = engine.Observe(
+            Alert(&first, "EDR-081", "high", {"Execution"}));
+        edr::Event second = Event(9513, 101 * kSecond);
+        engine.Observe(Alert(&second, "EDR-082", "high", {"Persistence"}));
+        CE_CHECK(engine.IncidentCount() == 1);
+        CE_CHECK(events.size() == 3);
+        CE_CHECK(events[2].kind == edr::IncidentLifecycleKind::Closed);
+        CE_CHECK(events[2].incident.id == firstResult.incidentId);
+        CE_CHECK(events[2].reason == "evicted");
+        CE_CHECK(rollups.empty());
+    }
+
+    {
+        edr::CorrelationEngine engine(true, 1800, 8, 3);
+        std::vector<edr::IncidentLifecycleEvent> events;
+        std::vector<std::string> rollups;
+        engine.SetLifecycleCallback([&](const edr::IncidentLifecycleEvent& event) {
+            events.push_back(event);
+        });
+        engine.SetIncidentCallback([&](const edr::Incident& incident) {
+            rollups.push_back(incident.id);
+        });
+        edr::Event event = Event(9514, 100 * kSecond);
+        const auto result = engine.Observe(
+            Alert(&event, "EDR-083", "high", {"Execution"}));
+        engine.FlushAll("shutdown");
+        CE_CHECK(engine.IncidentCount() == 0);
+        CE_CHECK(events.size() == 2);
+        CE_CHECK(events.back().kind == edr::IncidentLifecycleKind::Closed);
+        CE_CHECK(events.back().incident.id == result.incidentId);
+        CE_CHECK(events.back().reason == "shutdown");
+        CE_CHECK(rollups.empty());
+    }
+}
+
 /* Snapshot is ordered newest-first so an operator view shows the live
  * incidents at the top. */
 void TestSnapshotOrdering() {
@@ -797,10 +989,10 @@ void TestMergeCoalescesSharedTactic() {
     CE_CHECK(snap.front().score == 75);
 }
 
-/* The absorbed incident must be announced (its roll-up would otherwise
- * disappear silently), and entities must all resolve to the survivor. */
-void TestMergeAnnouncesAbsorbedIncident() {
-    std::fprintf(stderr, "[correlation] TestMergeAnnouncesAbsorbedIncident\n");
+/* The legacy roll-up callback is reserved for qualifying terminal closures;
+ * a merge must not masquerade as a close or emit the survivor as a roll-up. */
+void TestMergeDoesNotUseLegacyCloseCallback() {
+    std::fprintf(stderr, "[correlation] TestMergeDoesNotUseLegacyCloseCallback\n");
     edr::CorrelationEngine engine(true, 1800, 256, 2);
 
     std::vector<std::string> emitted;
@@ -828,12 +1020,8 @@ void TestMergeAnnouncesAbsorbedIncident() {
     bridge.fields[edr::field::kFilePath] = "C:\\Temp\\shared-announcement.bin";
     engine.Observe(Alert(&bridge, "EDR-072", "high", {"Lateral Movement"}));
 
-    /* The survivor was announced once, carrying the absorbed alert count. */
-    bool announcedSurvivor = false;
-    for (const std::string& id : emitted) {
-        if (id == r1.incidentId) announcedSurvivor = true;
-    }
-    CE_CHECK(announcedSurvivor);
+    /* The legacy callback reports actual roll-up closures only. */
+    CE_CHECK(emitted.empty());
     CE_CHECK(engine.IncidentCount() == 1);
 
     /* A brand-new alert on the absorbed chain's old pivot still lands on the
@@ -848,12 +1036,89 @@ void TestMergeAnnouncesAbsorbedIncident() {
     CE_CHECK(r4.incidentId != r2.incidentId);
     CE_CHECK(engine.IncidentCount() == 1);
     CE_CHECK(r4.alertCount == 4);
+    CE_CHECK(emitted.empty());
+
+    engine.FlushExpired(3000 * kSecond);
+    CE_CHECK(emitted.size() == 1);
+    CE_CHECK(emitted.front() == r1.incidentId);
 }
 
 } // namespace
 
+void TestQueuedEvidencePrecedesIdleExpiry() {
+    struct BackloggedSink final : edr::ISink {
+        edr::CorrelationEngine engine{true, 1, 256, 2};
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool entered = false, released = false;
+        std::vector<std::string> ids;
+        void OnTick(uint64_t, std::chrono::steady_clock::time_point watermark) override {
+            engine.FlushIdle(watermark);
+        }
+        void OnEvent(const edr::Event& event) override {
+            const auto result = engine.Observe(Alert(&event, "EDR-001", "high", {"Execution"}));
+            std::unique_lock<std::mutex> lock(mutex);
+            ids.push_back(result.incidentId);
+            if (ids.size() == 1) {
+                entered = true;
+                cv.notify_all();
+                cv.wait(lock, [&] { return released; });
+            }
+        }
+    } sink;
+    edr::EventBus bus(16);
+    bus.Start(&sink);
+    auto first = Event(9551, 100 * kSecond);
+    CE_CHECK(bus.Push(first));
+    bool entered;
+    {
+        std::unique_lock<std::mutex> lock(sink.mutex);
+        entered = sink.cv.wait_for(lock, std::chrono::seconds(5), [&] { return sink.entered; });
+    }
+    auto queued = Event(9551, 100 * kSecond + 1);
+    queued.type = EDR_EVT_FILE_CREATE;
+    const bool pushed = bus.Push(queued);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    {
+        std::lock_guard<std::mutex> lock(sink.mutex);
+        sink.released = true;
+    }
+    sink.cv.notify_all();
+    bus.Stop();
+    CE_CHECK(entered && pushed && sink.ids.size() == 2);
+    CE_CHECK(!sink.ids.front().empty() && sink.ids.front() == sink.ids.back());
+}
+
 void RunCorrelationEngineTests() {
+    TestQueuedEvidencePrecedesIdleExpiry();
+    {
+        edr::CorrelationEngine engine(true, 1800, 256, 2);
+        auto survivor = Event(9561, 101 * kSecond);
+        auto source = Event(9562, 100 * kSecond);
+        source.fields[edr::field::kFilePath] = "C:\\Temp\\earlier-discovery.bin";
+        engine.Observe(Alert(&survivor, "EDR-061", "high", {"Discovery"}));
+        engine.Observe(Alert(&source, "EDR-060", "high", {"Discovery"}));
+        auto bridge = Event(9561, 102 * kSecond);
+        bridge.fields[edr::field::kFilePath] = source.fields[edr::field::kFilePath];
+        engine.Observe(Alert(&bridge, "EDR-062", "high", {"Execution"}));
+        const auto merged = engine.Snapshot(4);
+        CE_CHECK(merged.size() == 1);
+        const auto& firstStage = merged.front().stages.front();
+        CE_CHECK(firstStage.tactic == "Discovery" && firstStage.firstSeen100ns == 100 * kSecond);
+        CE_CHECK(firstStage.ruleId == "EDR-060");
+    }
+    {
+        edr::CorrelationEngine engine(true, 1800, 256, 2);
+        auto newer = Event(9563, 101 * kSecond);
+        auto earlier = Event(9563, 100 * kSecond);
+        engine.Observe(Alert(&newer, "EDR-071", "high", {"Discovery"}));
+        engine.Observe(Alert(&earlier, "EDR-070", "high", {"Discovery"}));
+        const auto stages = engine.Snapshot(1).front().stages;
+        CE_CHECK(stages.front().firstSeen100ns == 100 * kSecond);
+        CE_CHECK(stages.front().ruleId == "EDR-070");
+    }
     TestIncidentIdsRemainDistinctAcrossEngineRestart();
+    TestAlertReferencesRemainBounded();
     TestRunIdFactoryFailure();
     TestSameProcessFolds();
     TestImageBasenameDoesNotFold();
@@ -877,12 +1142,16 @@ void RunCorrelationEngineTests() {
     TestRepeatedTacticNoInflation();
     TestFlushExpiredInvokesCallback();
     TestMinAlertsGateOnClose();
+    TestLifecycleCallbackOrdersMergeBeforeBridgeUpdate();
+    TestTerminalLifecycleDoesNotDependOnRollupThreshold();
+    TestIdleMaintenanceDoesNotAdvanceEventTimestampWatermark();
+    TestIdleMaintenanceExpiresByMonotonicArrivalTime();
     TestSnapshotOrdering();
     TestStateCapacityBounded();
     TestDisabledEngineInert();
     TestIncidentJsonShape();
     TestBridgingAlertMergesIncidents();
     TestMergeCoalescesSharedTactic();
-    TestMergeAnnouncesAbsorbedIncident();
+    TestMergeDoesNotUseLegacyCloseCallback();
     std::fprintf(stderr, "[correlation] all passed\n");
 }

@@ -7288,7 +7288,8 @@
       "condition": "all",
       "mitre_attack": [
         "T1572",
-        "T1090.001"
+        "T1090.001",
+        "T1090.003"
       ],
       "mitre_tactic": [
         "Command and Control"
@@ -9873,10 +9874,10 @@
       "mitre_tactic": [
         "Credential Access"
       ],
-      "comments": "Sustained password guessing against one account: LogonBruteForceDetector (logon_brute_force.enable, off by default) accumulates Security 4625 failures per (src_ip, target_user) inside window_seconds and stamps logon_brute_score = min(100, failures). 25 or more failures against a single account is no longer a mistyped password but a deliberate guessing campaign. EDR-220 fires on any batch; this rule separates the sustained case. Requires enable_security_log=true.",
+      "comments": "Sustained password guessing against one account. LogonBruteForceDetector emits logon_brute_window_threshold=25 when 25 attributed Security 4625 failures fall within the event-time window. Independent of the EDR-220 batch cooldown. Requires logon_brute_force.enable and enable_security_log.",
       "match": {
-        "logon_brute_score": {
-          "regex": "^(?:2[5-9]|[3-9][0-9]|100)$"
+        "logon_brute_window_threshold": {
+          "eq": "25"
         }
       }
     },
@@ -9887,16 +9888,15 @@
       "condition": "all",
       "mitre_attack": [
         "T1110",
-        "T1110.001",
-        "T1110.003"
+        "T1110.001"
       ],
       "mitre_tactic": [
         "Credential Access"
       ],
-      "comments": "Heavy password guessing: 50 or more failed logons for the same (src_ip, target_user) pair within one window, i.e. the failure counter saturated and the source kept going across at least one cooldown cycle. At this volume the account may already be compromised and the password spray boundary (T1110.003) is worth ruling out via EDR-252. Same detector and prerequisites as EDR-462.",
+      "comments": "Heavy single-account password guessing. LogonBruteForceDetector emits logon_brute_window_threshold=50 at 50 attributed Security 4625 failures for the same endpoint, source IP, domain, account and reliable SID namespace within the event-time window. This does not establish cross-account password spraying. Same detector and prerequisites as EDR-462.",
       "match": {
-        "logon_brute_score": {
-          "regex": "^(?:[5-9][0-9]|100)$"
+        "logon_brute_window_threshold": {
+          "eq": "50"
         }
       }
     },
@@ -11261,6 +11261,30 @@
         "sysmon_event_id": {"eq": "9"},
         "operation_type": {"eq": "SYSMON_RAW_ACCESS_READ"},
         "target_path": {"regex": "\\S"}
+      }
+    },
+    {
+      "id": "EDR-545",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": ["T1562.004"],
+      "mitre_tactic": ["Defense Evasion"],
+      "comments": "Windows Firewall rule tampering detected. A high-risk inbound allow rule was added or a blocking rule was removed.",
+      "match": {
+        "firewall_tamper_score": {"regex": "^(?:5[5-9]|[6-9][0-9]|100)$"}
+      }
+    },
+    {
+      "id": "EDR-546",
+      "severity": "medium",
+      "action": "alert",
+      "condition": "all",
+      "mitre_attack": ["T1053.005"],
+      "mitre_tactic": ["Persistence", "Execution"],
+      "comments": "Suspicious scheduled task activity detected. A task referencing suspicious paths was created or quickly deleted.",
+      "match": {
+        "scheduled_task_score": {"regex": "^(?:5[5-9]|[6-9][0-9]|100)$"}
       }
     }
   ]

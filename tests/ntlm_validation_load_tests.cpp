@@ -1,4 +1,5 @@
 #include <windows.h>
+#include "audit_ledger_test_cleanup.h"
 
 #include <algorithm>
 #include <chrono>
@@ -358,7 +359,7 @@ void WriteSummary(const std::string& path, unsigned durationSeconds,
 
 void RunFailureInjection(const std::string& rulePath,
                          const std::string& ledgerPath) {
-    DeleteIfPresent(ledgerPath);
+    RemoveAuditLedgerTestFiles(ledgerPath);
     {
         std::ofstream empty(ledgerPath, std::ios::binary | std::ios::trunc);
         LOAD_CHECK(empty.good());
@@ -411,7 +412,7 @@ void RunLoad(const std::string& rulePath, const std::string& evidenceDirectory,
     const std::string failurePath = JoinPath(evidenceDirectory,
         "ntlm_validation_append_failure.jsonl");
     EnsureDirectory(evidenceDirectory);
-    DeleteIfPresent(ledgerPath);
+    RemoveAuditLedgerTestFiles(ledgerPath);
     DeleteIfPresent(summaryPath);
     DeleteIfPresent(latencyPath);
     DeleteIfPresent(failurePath);

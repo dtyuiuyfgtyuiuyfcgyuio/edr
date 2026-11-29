@@ -1,0 +1,2 @@
+# Historical audit fixtures retain the original native writer bytes and hashes.
+tests/fixtures/alert_chain_v1_*.jsonl -text

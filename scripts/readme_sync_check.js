@@ -75,7 +75,14 @@ function scanRules() {
     .map((id) => /^EDR-(\d+)$/.exec(id))
     .filter(Boolean)
     .map((m) => Number(m[1]));
-  const malformed = ids.filter((id) => !/^EDR-\d+$/.test(id)).sort();
+  /* SF-* SilverFox rules are first-class rule IDs (rule_lint accepts
+   * ^(?:EDR|SF)-\d{3}$); only genuinely malformed IDs are flagged here.
+   * EDR-003-KILL / EDR-314B are documented historical compatibility IDs
+   * (E30-13 rule hygiene follow-up), not drift. */
+  const malformed = ids
+    .filter((id) => !/^(?:EDR|SF)-\d+$/.test(id))
+    .filter((id) => !["EDR-003-KILL", "EDR-314B"].includes(id))
+    .sort();
 
   const tactics = new Map();
   const techniques = new Set();
@@ -207,18 +214,11 @@ function scanDriver() {
   const files = listFiles(path.join(ROOT, "driver"), /\.c$/).map((f) =>
     path.basename(f),
   );
-  let variants = [];
-  try {
-    const bat = read(path.join(ROOT, "driver", "build_driver.bat"));
-    variants = uniq(
-      [...bat.matchAll(/\b(none|minifilter|wfp|all)\b/gi)].map((m) =>
-        m[1].toLowerCase(),
-      ),
-    );
-  } catch {
-    /* 可选 */
-  }
-  return { files, variants: variants.sort() };
+  const cmake = read(path.join(ROOT, "CMakeLists.txt"));
+  const choices = cmake.match(/set_property\(\s*CACHE\s+EDR_DRIVER_FEATURES\s+PROPERTY\s+STRINGS\s+([^)]*)\)/i);
+  if (!choices) throw new Error("CMake does not declare EDR_DRIVER_FEATURES choices");
+  const variants = uniq(choices[1].trim().toLowerCase().split(/\s+/)).sort();
+  return { files, variants };
 }
 
 /* Agent adapter parity is verified by the Python checker using tomllib. */
@@ -443,7 +443,7 @@ function main() {
   );
   const currentBlock = hasBlock ? blockRe.exec(readme)[0] : null;
   /* 比较时忽略"最后核对"日期行，避免每天都判不一致 */
-  const strip = (s) => s.replace(/^最后核对：.*$/m, "").trim();
+  const strip = (s) => s.replace(/\r/g, "").replace(/^最后核对：.*$/m, "").trim();
   const blockStale = !hasBlock || strip(currentBlock) !== strip(snapshot);
 
   if (FIX) {
@@ -570,7 +570,7 @@ function main() {
   );
   checkCount(
     "解析器",
-    re("(\\d+)\\s*\\+?\\s*个?日志s*/s*遥测解析器"),
+    re("(\\d+)\\s*\\+?\\s*个?日志\\s*/\\s*遥测解析器"),
     facts.sources.parsers.length,
   );
   checkCount(

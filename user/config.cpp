@@ -183,6 +183,53 @@ static void ApplyValue(const jsonlite::Value& root, Config& cfg) {
             cfg.eventLogReplayCheckpointDirectory = WideToUtf8(path.c_str());
         }
     }
+    if (const Value* v = root.find("event_bus_capacity")) {
+        cfg.eventBusCapacity = BoundedUInt(*v, "event_bus_capacity", 16, 65536);
+    }
+    if (const Value* v = root.find("event_bus_max_bytes")) {
+        cfg.eventBusMaxBytes = BoundedUInt64(*v, "event_bus_max_bytes",
+            1ull * 1024ull * 1024ull, 4ull * 1024ull * 1024ull * 1024ull);
+    }
+    if (const Value* v = root.find("event_bus_max_event_bytes")) {
+        cfg.eventBusMaxEventBytes = BoundedUInt64(*v, "event_bus_max_event_bytes",
+            64ull * 1024ull, 64ull * 1024ull * 1024ull);
+    }
+    if (cfg.eventBusMaxBytes != 0 &&
+        cfg.eventBusMaxEventBytes > cfg.eventBusMaxBytes) {
+        throw jsonlite::ParseError(
+            "event_bus_max_event_bytes must not exceed event_bus_max_bytes");
+    }
+    if (const Value* v = root.find("audit_segments")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError(
+                "config value 'audit_segments' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "max_records" && item.first != "max_bytes" &&
+                item.first != "max_retained_segments" && item.first != "max_total_bytes")
+                throw jsonlite::ParseError(
+                    "unknown audit_segments value '" + item.first + "'");
+        }
+        if (const Value* value = v->find("max_records")) {
+            const uint64_t records = BoundedUInt64(*value,
+                "audit_segments.max_records", 0, 100000000);
+            if (records != 0 && records < 1000)
+                throw jsonlite::ParseError(
+                    "config value 'audit_segments.max_records' must be 0 "
+                    "(ledger default) or an integer in [1000, 100000000]");
+            cfg.auditSegmentMaxRecords = records;
+        }
+        if (const Value* value = v->find("max_bytes"))
+            cfg.auditSegmentMaxBytes = BoundedUInt64(*value,
+                "audit_segments.max_bytes", 1ull * 1024ull * 1024ull,
+                4ull * 1024ull * 1024ull * 1024ull);
+        if (const Value* value = v->find("max_retained_segments"))
+            cfg.auditMaxRetainedSegments = BoundedUInt64(*value,
+                "audit_segments.max_retained_segments", 1, 1024);
+        if (const Value* value = v->find("max_total_bytes"))
+            cfg.auditMaxTotalBytes = BoundedUInt64(*value,
+                "audit_segments.max_total_bytes", 64ull * 1024ull * 1024ull,
+                1024ull * 1024ull * 1024ull * 1024ull);
+    }
     if (const Value* v = root.find("enable_driver_collector")) {
         cfg.enableDriverCollector = Boolean(*v, "enable_driver_collector");
     }
@@ -1125,6 +1172,50 @@ static void ApplyValue(const jsonlite::Value& root, Config& cfg) {
         if (const Value* capacity = v->find("state_capacity"))
             cfg.hookPersistenceStateCapacity = BoundedUInt(
                 *capacity, "hook_persistence.state_capacity", 16, 65536);
+    }
+    if (const Value* v = root.find("firewall_tamper")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError(
+                "config value 'firewall_tamper' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable" &&
+                item.first != "window_seconds" &&
+                item.first != "state_capacity")
+                throw jsonlite::ParseError(
+                    "unknown firewall_tamper value '" + item.first + "'");
+        }
+        if (const Value* enabled = v->find("enable"))
+            cfg.firewallTamperEnable = Boolean(*enabled, "firewall_tamper.enable");
+        if (const Value* window = v->find("window_seconds")) {
+            cfg.firewallTamperWindowSeconds = BoundedUInt(
+                *window, "firewall_tamper.window_seconds", 1, 86400);
+            std::fprintf(stderr, "[edr-config] note: firewall_tamper.window_seconds is accepted but not consumed (detector is stateless)\n");
+        }
+        if (const Value* capacity = v->find("state_capacity")) {
+            cfg.firewallTamperStateCapacity = BoundedUInt(
+                *capacity, "firewall_tamper.state_capacity", 16, 65536);
+            std::fprintf(stderr, "[edr-config] note: firewall_tamper.state_capacity is accepted but not consumed (detector is stateless)\n");
+        }
+    }
+    if (const Value* v = root.find("scheduled_task")) {
+        if (v->type != jsonlite::Type::Object)
+            throw jsonlite::ParseError(
+                "config value 'scheduled_task' must be an object");
+        for (const auto& item : v->object) {
+            if (item.first != "enable" &&
+                item.first != "window_seconds" &&
+                item.first != "state_capacity")
+                throw jsonlite::ParseError(
+                    "unknown scheduled_task value '" + item.first + "'");
+        }
+        if (const Value* enabled = v->find("enable"))
+            cfg.scheduledTaskEnable = Boolean(*enabled, "scheduled_task.enable");
+        if (const Value* window = v->find("window_seconds"))
+            cfg.scheduledTaskWindowSeconds = BoundedUInt(
+                *window, "scheduled_task.window_seconds", 1, 86400);
+        if (const Value* capacity = v->find("state_capacity"))
+            cfg.scheduledTaskStateCapacity = BoundedUInt(
+                *capacity, "scheduled_task.state_capacity", 16, 65536);
     }
     if (const Value* v = root.find("task_abuse")) {
         if (v->type != jsonlite::Type::Object)

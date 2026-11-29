@@ -7,6 +7,7 @@
 #include <functional>
 #include <string>
 #include <vector>
+#include "host_isolation.h"
 
 namespace edr {
 
@@ -37,8 +38,8 @@ struct ResponseActionRequest {
      * responder should treat the pre-action evidence capture as successful. */
     bool snapshotRequested = false;
     /* Optional isolation callback for combined isolate-then-tree flows.
-     * Returns true on success and fills error on failure. */
-    std::function<bool(std::string& error)> preIsolationCallback;
+     * Unknown means the external change cannot be confirmed; never proceed. */
+    std::function<HostIsolationChange(std::string& error)> preIsolationCallback;
     /* Optional pre-snapshot callback for tree termination. The executor
      * invokes it after identity validation but before process operations. */
     std::function<void(const std::string&, uint32_t)> preSnapshotCallback;

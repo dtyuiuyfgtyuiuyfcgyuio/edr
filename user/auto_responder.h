@@ -35,12 +35,17 @@ int SeverityRank(const std::string& severity);
 
 class AutoResponder {
 public:
+    static constexpr size_t kQueueCapacity = 64;
+    struct HealthStatus {
+        uint64_t queueDropped = 0;
+        size_t queueCapacity = kQueueCapacity;
+    };
     using ExecuteFn =
         std::function<ResponseActionResult(const ResponseActionRequest&)>;
     using DeleteFileExecuteFn =
         std::function<DeleteFileResult(const DeleteFileRequest&)>;
 
-    using IsolationFn = std::function<bool(std::string& error)>;
+    using IsolationFn = std::function<HostIsolationChange(std::string& error)>;
     using SnapshotFn = std::function<bool(const Alert&, std::string& evidencePath)>;
     using SnapshotWriterFn = std::function<bool(const Alert&, const std::string& requestId,
                                                 std::string& evidencePath)>;
@@ -62,6 +67,9 @@ public:
     void Enqueue(const Alert& alert);
     void Stop(); /* drains the queue and joins the worker; idempotent */
     uint64_t DroppedCount() const { return m_dropped.load(); }
+    HealthStatus GetHealthStatus() const {
+        return {m_dropped.load(), kQueueCapacity};
+    }
 
 private:
     struct QueuedAlert {

@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { verifyChain, verifyFile, appendChainedRecord, sha256Hex, stableStringify, chainHashFor, payloadHashFor, ZERO_HASH } = require('./audit_chain');
+const { verifyChain, verifyFile, verifyFileStream, appendChainedRecord, sha256Hex, stableStringify, chainHashFor, payloadHashFor, ZERO_HASH } = require('./audit_chain');
 
 function makeRecord(seq, prev, payload) {
     const pHash = payloadHashFor(payload);
@@ -12,6 +12,63 @@ function makeRecord(seq, prev, payload) {
     return { ...payload, chain_seq: seq, chain_prev: prev, chain_hash: ch };
 }
 function toLine(obj){ return JSON.stringify(obj); }
+
+test('unsafe integer payloads are incompatible even when their rounded hash matches', async t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'edr-audit-integer-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, 'audit.jsonl');
+    for (const integer of [9007199254740992, -9007199254740992, 134376660920188500]) {
+        const record = makeRecord(1, ZERO_HASH, { nested: [{ ts_100ns: integer }] });
+        const raw = `${toLine(record)}\n`;
+        fs.writeFileSync(file, raw);
+        for (const result of [verifyChain(raw), await verifyFileStream(file)]) {
+            assert.equal(result.valid, false, JSON.stringify(result));
+            assert.equal(result.brokenAt, 1);
+            assert(result.issues.some(x => x.includes('unsafe integer')), JSON.stringify(result));
+        }
+        assert.equal(fs.readFileSync(file, 'utf8'), raw);
+    }
+});
+
+test('generic chain hashing leaves chained response outcome requestId checks to semantic trust', async t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'edr-audit-response-id-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, 'audit.jsonl');
+    for (const payload of [
+        { record_type: 'outcome', action: 'terminate', status: 'terminated' },
+        { record_type: 'outcome', action: 'terminate', status: 'terminated', requestId: 'bad id' },
+    ]) {
+        const attempt = makeRecord(1, ZERO_HASH, {
+            record_type: 'attempt', action: 'terminate', requestId: 'response-req-1-123456789abc',
+        });
+        const outcome = makeRecord(2, attempt.chain_hash, payload);
+        const raw = `${toLine(attempt)}\n${toLine(outcome)}\n`;
+        fs.writeFileSync(file, raw);
+        const sync = verifyChain(raw);
+        const streamed = await verifyFileStream(file);
+        for (const result of [sync, streamed]) {
+            assert.equal(result.valid, true, JSON.stringify(result));
+        }
+        const semantic = await verifyFileStream(file, { responseAudit: true });
+        assert.equal(semantic.valid, true, JSON.stringify(semantic));
+        assert.equal(semantic.semantic_trust.status, 'broken', JSON.stringify(semantic));
+        assert.equal(semantic.semantic_trust.brokenAt, 2);
+        assert(semantic.semantic_trust.issues.some(issue => issue.includes('requestId')), JSON.stringify(semantic));
+        assert.equal(verifyChain(raw).valid, true);
+        assert.equal(fs.readFileSync(file, 'utf8'), raw);
+    }
+});
+
+test('console append rejects unsafe integer payloads before writing a ledger', t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'edr-audit-integer-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, 'audit.jsonl');
+    assert.throws(() => appendChainedRecord(file, { nested: [9007199254740992] }), /unsafe integer/);
+    assert.equal(fs.existsSync(file), false);
+    appendChainedRecord(file, { ts_100ns: '18446744073709551615', low: -9007199254740991,
+        high: 9007199254740991 });
+    assert.equal(verifyFile(file).valid, true);
+});
 
 test('valid chain passes', () => {
     const p1={rule:'R1', severity:'high'};
@@ -27,6 +84,45 @@ test('valid chain passes', () => {
     assert.equal(res.total,3);
     assert.equal(res.legacyPrefix,0);
     assert.equal(res.issues.length,0);
+});
+
+test('real blank physical lines fail sync, stream, and segmented verification at their source line', async t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'edr-audit-empty-line-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const first = makeRecord(1, ZERO_HASH, { rule: 'one' });
+    const second = makeRecord(2, first.chain_hash, { rule: 'two' });
+    const text = `${toLine(first)}\n\n${toLine(second)}\n`;
+    const base = path.join(dir, 'audit.jsonl');
+    fs.writeFileSync(base, text);
+
+    const sync = verifyChain(text);
+    const streamed = await verifyFileStream(base);
+
+    const bytes = Buffer.from(text, 'utf8');
+    const manifest = {
+        kind: 'edr-audit-segment-manifest', version: 1, stream: 'alerts',
+        coverage: { status: 'complete', first_seq: '1', first_prev_hash: ZERO_HASH },
+        segments: [{ file: 'segment.jsonl', state: 'sealed', first_seq: '1', last_seq: '2',
+            first_prev_hash: ZERO_HASH, last_hash: second.chain_hash, bytes: String(bytes.length),
+            record_count: '2', legacy_prefix_records: 0, sha256: crypto.createHash('sha256').update(bytes).digest('hex') }],
+        active: { file: 'active.jsonl', state: 'ready', first_seq: '3',
+            first_prev_hash: second.chain_hash, legacy_prefix_records: 0 },
+    };
+    fs.writeFileSync(path.join(dir, 'segment.jsonl'), bytes);
+    fs.writeFileSync(path.join(dir, 'active.jsonl'), '');
+    fs.writeFileSync(`${base}.segments.json`, JSON.stringify(manifest));
+    const segmented = await verifyFileStream(base);
+
+    for (const result of [sync, streamed, segmented]) {
+        assert.equal(result.valid, false, JSON.stringify(result));
+        assert.equal(result.brokenAt, 2, JSON.stringify(result));
+        assert(result.issues.some(issue => issue.includes('line 2: empty physical audit record')),
+            JSON.stringify(result));
+    }
+    assert.equal(verifyChain(`${toLine(first)}\r\n${toLine(second)}\r\n`).valid, true);
+    fs.unlinkSync(`${base}.segments.json`);
+    fs.writeFileSync(base, `${toLine(first)}\r\n${toLine(second)}\r\n`);
+    assert.equal((await verifyFileStream(base)).valid, true);
 });
 
 test('console writer chains records after a legacy prefix and resumes external appends', t => {

@@ -1,0 +1,18 @@
+{
+  "kind": "edr-audit-segment-manifest",
+  "version": 1,
+  "stream": "alerts",
+  "coverage": {
+    "status": "complete",
+    "first_seq": "1",
+    "first_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "segments": [],
+  "active": {
+    "file": "alerts-active.jsonl",
+    "state": "ready",
+    "first_seq": "1",
+    "first_prev_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+    "legacy_prefix_records": 0
+  }
+}

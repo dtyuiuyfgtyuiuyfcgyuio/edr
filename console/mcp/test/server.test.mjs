@@ -5,6 +5,7 @@
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -29,6 +30,51 @@ const READ_KEY = "read-key-for-mcp-test";
 
 // FILETIME for 2026-09-30T12:00:00Z, so `since`/`until` windows are stable.
 const TS_100NS = 134160672000000000n;
+
+async function runStdio(messages, env = {}) {
+  const serverPath = path.join(HERE, "..", "src", "server.mjs");
+  const child = spawn(process.execPath, [serverPath], {
+    cwd: path.join(HERE, ".."),
+    env: { ...process.env, EDR_CONSOLE_URL: "http://127.0.0.1:1", ...env },
+    windowsHide: true,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => { stdout += chunk; });
+  child.stderr.on("data", (chunk) => { stderr += chunk; });
+  child.stdin.end(messages.map((message) => JSON.stringify(message)).join("\n") + "\n");
+
+  const exitCode = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error("MCP server protocol test timed out"));
+    }, 10000);
+    child.on("error", reject);
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve(code);
+    });
+  });
+
+  assert.equal(exitCode, 0, stderr);
+  return stdout.trim().split(/\r?\n/u).map((line) => JSON.parse(line));
+}
+
+function initializeMessage(id = 1) {
+  return {
+    jsonrpc: "2.0",
+    id,
+    method: "initialize",
+    params: {
+      protocolVersion: "2025-06-18",
+      capabilities: {},
+      clientInfo: { name: "mcp-contract-test", version: "1.0.0" },
+    },
+  };
+}
 
 const ALERT_LINES = [
   {
@@ -368,14 +414,24 @@ test("every declared tool has a handler", () => {
   assert.equal(declared.size, TOOLS.length, "duplicate tool name in TOOLS");
 });
 
-test("stdio server speaks JSON-RPC and publishes the read tool set", async () => {
+test("stdio server negotiates the supported protocol and publishes the read tool set", async () => {
   const serverPath = path.join(HERE, "..", "src", "server.mjs");
   const messages = [
-    { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } },
+    {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "mcp-contract-test", version: "1.0.0" },
+      },
+    },
     { jsonrpc: "2.0", method: "notifications/initialized", params: {} },
     { jsonrpc: "2.0", id: 2, method: "tools/list", params: {} },
     { jsonrpc: "2.0", id: 3, method: "ping", params: {} },
     { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "edr_nope", arguments: {} } },
+    { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "edr_search_alerts", arguments: { severity: "sev1" } } },
   ];
 
   const child = spawn(process.execPath, [serverPath], {
@@ -408,17 +464,20 @@ test("stdio server speaks JSON-RPC and publishes the read tool set", async () =>
 
   assert.equal(exitCode, 0, stderr);
   const responses = stdout.trim().split(/\r?\n/u).map((line) => JSON.parse(line));
-  assert.equal(responses.length, 4, `unexpected response count: ${stdout}`);
+  assert.equal(responses.length, 5, `unexpected response count: ${stdout}`);
+  const byId = new Map(responses.map((response) => [response.id, response]));
 
-  assert.equal(responses[0].result.serverInfo.name, "edr-console-investigation");
-  assert.equal(responses[0].result.protocolVersion, "2025-06-18");
-  assert.deepEqual(responses[0].result.capabilities, { tools: { listChanged: false } });
+  assert.ok(byId.has(1), `missing initialize response: ${stdout}`);
+  assert.ok(byId.get(1).result, `initialize failed: ${JSON.stringify(byId.get(1))}`);
+  assert.equal(byId.get(1).result.serverInfo.name, "edr-console-investigation");
+  assert.equal(byId.get(1).result.protocolVersion, "2025-06-18");
+  assert.deepEqual(byId.get(1).result.capabilities, { tools: { listChanged: false } });
 
   assert.deepEqual(
-    responses[1].result.tools.map((tool) => tool.name),
+    byId.get(2).result.tools.map((tool) => tool.name),
     TOOLS.map((tool) => tool.name),
   );
-  for (const tool of responses[1].result.tools) {
+  for (const tool of byId.get(2).result.tools) {
     assert.equal(tool.inputSchema.type, "object");
     assert.equal(tool.inputSchema.additionalProperties, false);
     for (const required of tool.inputSchema.required ?? []) {
@@ -429,6 +488,114 @@ test("stdio server speaks JSON-RPC and publishes the read tool set", async () =>
     }
   }
 
-  assert.deepEqual(responses[2].result, {});
-  assert.equal(responses[3].error.code, -32602, "unknown tool must be rejected");
+  assert.deepEqual(byId.get(3).result, {});
+  assert.equal(byId.get(4).error.code, -32602, "unknown tool must be rejected");
+  assert.equal(byId.get(4).id, 4);
+  assert.equal(byId.get(5).id, 5, "tool failures must retain the request id");
+  assert.equal(byId.get(5).result.isError, true);
+  assert.match(byId.get(5).result.content[0].text, /severity must be one of/u);
+});
+
+test("stdio server does not claim support for an unknown protocol version", async () => {
+  const serverPath = path.join(HERE, "..", "src", "server.mjs");
+  const child = spawn(process.execPath, [serverPath], {
+    cwd: path.join(HERE, ".."),
+    env: { ...process.env, EDR_CONSOLE_URL: "http://127.0.0.1:1" },
+    windowsHide: true,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => { stdout += chunk; });
+  child.stderr.on("data", (chunk) => { stderr += chunk; });
+  child.stdin.end(JSON.stringify({
+    jsonrpc: "2.0",
+    id: 17,
+    method: "initialize",
+    params: { protocolVersion: "2099-01-01", capabilities: {}, clientInfo: { name: "test", version: "1" } },
+  }) + "\n");
+
+  const exitCode = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error("MCP version negotiation test timed out"));
+    }, 10000);
+    child.on("error", reject);
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve(code);
+    });
+  });
+
+  assert.equal(exitCode, 0, stderr);
+  const [response] = stdout.trim().split(/\r?\n/u).map((line) => JSON.parse(line));
+  assert.equal(response.id, 17);
+  assert.equal(response.result.protocolVersion, "2025-11-25");
+  assert.notEqual(response.result.protocolVersion, "2099-01-01");
+});
+
+test("stdio tool errors preserve ids and cap HTTP 401 and 503 details", async (t) => {
+  for (const status of [401, 503]) {
+    const stub = http.createServer((_request, response) => {
+      response.writeHead(status, { "content-type": "application/json" });
+      response.end(JSON.stringify({ error: "fixture detail ".repeat(200) }));
+    });
+    await new Promise((resolve) => stub.listen(0, "127.0.0.1", resolve));
+    t.after(() => new Promise((resolve) => stub.close(resolve)));
+
+    const responses = await runStdio([
+      initializeMessage(),
+      { jsonrpc: "2.0", method: "notifications/initialized" },
+      { jsonrpc: "2.0", id: 51 + status, method: "tools/call", params: { name: "edr_console_status", arguments: {} } },
+    ], {
+      EDR_CONSOLE_URL: `http://127.0.0.1:${stub.address().port}`,
+      EDR_READ_API_KEY: "read-key-for-mcp-test",
+    });
+    const result = responses.find((response) => response.id === 51 + status);
+    assert.ok(result, `missing HTTP ${status} tool response`);
+    assert.equal(result.id, 51 + status);
+    assert.equal(result.result.isError, true);
+    assert.match(result.result.content[0].text, new RegExp(`HTTP ${status}`, "u"));
+    assert.ok(result.result.content[0].text.length <= 1000);
+  }
+});
+
+test("stdio network failures return bounded tool errors with the original id", async () => {
+  const responses = await runStdio([
+    initializeMessage(),
+    { jsonrpc: "2.0", method: "notifications/initialized" },
+    { jsonrpc: "2.0", id: 77, method: "tools/call", params: { name: "edr_console_status", arguments: {} } },
+  ], { EDR_CONSOLE_URL: "http://127.0.0.1:1", EDR_CONSOLE_TIMEOUT_MS: "100" });
+  const result = responses.find((response) => response.id === 77);
+  assert.ok(result, "missing network-failure tool response");
+  assert.equal(result.id, 77);
+  assert.equal(result.result.isError, true);
+  assert.match(result.result.content[0].text, /console unreachable/u);
+  assert.ok(result.result.content[0].text.length <= 1000);
+});
+
+test("stdio timeout failures return bounded tool errors with the original id", async (t) => {
+  const stub = http.createServer(() => {});
+  await new Promise((resolve) => stub.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    stub.closeAllConnections();
+    return new Promise((resolve) => stub.close(resolve));
+  });
+
+  const responses = await runStdio([
+    initializeMessage(),
+    { jsonrpc: "2.0", method: "notifications/initialized" },
+    { jsonrpc: "2.0", id: 78, method: "tools/call", params: { name: "edr_console_status", arguments: {} } },
+  ], {
+    EDR_CONSOLE_URL: `http://127.0.0.1:${stub.address().port}`,
+    EDR_CONSOLE_TIMEOUT_MS: "30",
+  });
+  const result = responses.find((response) => response.id === 78);
+  assert.ok(result, "missing timeout tool response");
+  assert.equal(result.id, 78);
+  assert.equal(result.result.isError, true);
+  assert.match(result.result.content[0].text, /console unreachable/u);
+  assert.ok(result.result.content[0].text.length <= 1000);
 });

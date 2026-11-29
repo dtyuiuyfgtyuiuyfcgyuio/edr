@@ -3,19 +3,25 @@
 
 #include <windows.h>
 #include <aclapi.h>
+#include <shellapi.h>
 #include <sddl.h>
 
 #include <chrono>
+#include <atomic>
 #include <condition_variable>
 #include <cstdio>
 #include <functional>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "reporter.h"
 #include "owner_only_sd.h"
+
+#pragma comment(lib, "shell32.lib")
 
 namespace {
 
@@ -83,8 +89,19 @@ public:
             } while (FindNextFileW(find, &entry));
             FindClose(find);
         }
+        const std::wstring stagingPattern = m_spool + L"\\.reporter-*.tmp";
+        find = FindFirstFileW(stagingPattern.c_str(), &entry);
+        if (find != INVALID_HANDLE_VALUE) {
+            do {
+                if ((entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+                    DeleteFileW((m_spool + L"\\" + entry.cFileName).c_str());
+            } while (FindNextFileW(find, &entry));
+            FindClose(find);
+        }
         DeleteFileW((m_spool + L"\\keep.txt").c_str());
         DeleteFileW((m_spool + L"\\corrupt.spool").c_str());
+        DeleteFileW((m_spool + L"\\.reporter-note.tmp").c_str());
+        DeleteFileW((m_spool + L"\\.reporter-00000000000000000002-0123456789abcdef0123456789abcdef.tmp").c_str());
         RemoveDirectoryW(m_spool.c_str());
         RemoveDirectoryW(m_root.c_str());
     }
@@ -122,6 +139,353 @@ std::vector<std::wstring> SpoolFiles(const std::wstring& directory) {
     } while (FindNextFileW(find, &entry));
     FindClose(find);
     return files;
+}
+
+std::vector<std::wstring> StagingFiles(const std::wstring& directory) {
+    std::vector<std::wstring> files;
+    WIN32_FIND_DATAW entry = {};
+    HANDLE find = FindFirstFileW((directory + L"\\.reporter-*.tmp").c_str(), &entry);
+    if (find == INVALID_HANDLE_VALUE) return files;
+    do {
+        if ((entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+            files.push_back(directory + L"\\" + entry.cFileName);
+    } while (FindNextFileW(find, &entry));
+    FindClose(find);
+    return files;
+}
+
+std::wstring QuoteArgument(const std::wstring& value) {
+    std::wstring result = L"\"";
+    size_t backslashes = 0;
+    for (wchar_t ch : value) {
+        if (ch == L'\\') {
+            ++backslashes;
+            continue;
+        }
+        result.append(backslashes, L'\\');
+        backslashes = 0;
+        if (ch == L'\"') result.push_back(L'\\');
+        result.push_back(ch);
+    }
+    result.append(backslashes * 2, L'\\');
+    result.push_back(L'\"');
+    return result;
+}
+
+DWORD RunSpoolCrashChild(const std::wstring& stage,
+                         const std::wstring& spoolDirectory) {
+    std::wstring executable(32768, L'\0');
+    const DWORD executableChars = GetModuleFileNameW(nullptr, &executable[0],
+                                                       static_cast<DWORD>(executable.size()));
+    RS_CHECK(executableChars > 0 && executableChars < executable.size());
+    executable.resize(executableChars);
+    std::wstring command = QuoteArgument(executable) + L" --reporter-spool-crash " +
+        QuoteArgument(stage) + L" " + QuoteArgument(spoolDirectory);
+    STARTUPINFOW startup = {};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process = {};
+    RS_CHECK(CreateProcessW(nullptr, &command[0], nullptr, nullptr, FALSE,
+        CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process) != FALSE);
+    CloseHandle(process.hThread);
+    const DWORD wait = WaitForSingleObject(process.hProcess, 30000);
+    if (wait != WAIT_OBJECT_0) {
+        TerminateProcess(process.hProcess, ERROR_TIMEOUT);
+        CloseHandle(process.hProcess);
+        throw std::runtime_error("Reporter spool crash child did not exit in time");
+    }
+    DWORD exitCode = 0;
+    RS_CHECK(GetExitCodeProcess(process.hProcess, &exitCode) != FALSE);
+    CloseHandle(process.hProcess);
+    return exitCode;
+}
+
+void RunCrashChildMode(const std::wstring& stage,
+                       const std::wstring& spoolDirectory) {
+    constexpr char kDestination[] = "https://collector.test/ingest";
+    constexpr DWORD kInjectedCrashExitCode = 0xE201;
+    const std::string stageName = Utf8(stage);
+    edr::ReporterSpoolOptions options;
+    options.directory = Utf8(spoolDirectory);
+    options.maxBytes = 4 * 1024 * 1024;
+    options.maxRecords = 16;
+    options.maxItemBytes = 64 * 1024;
+    options.testStoreCheckpoint = [stageName, kInjectedCrashExitCode](const char* observed) {
+        if (stageName != observed) return;
+        if (!TerminateProcess(GetCurrentProcess(), kInjectedCrashExitCode))
+            throw std::runtime_error("could not terminate spool crash child");
+        for (;;) Sleep(INFINITE);
+    };
+
+    edr::ReporterSpool spool(std::move(options), kDestination);
+    std::vector<edr::ReporterSpoolItem> recovered;
+    RS_CHECK(spool.Open(recovered));
+    RS_CHECK(recovered.size() == 1);
+    RS_CHECK(recovered.front().body == "old-durable-backlog");
+    edr::ReporterSpoolItem item;
+    RS_CHECK(spool.Store("new-crash-item", item));
+    throw std::runtime_error("requested spool crash checkpoint was not reached");
+}
+
+void DispatchCrashChildModeIfRequested() {
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argv == nullptr) throw std::runtime_error("could not parse spool test command line");
+    if (argc < 2 || std::wstring(argv[1]) != L"--reporter-spool-crash") {
+        LocalFree(argv);
+        return;
+    }
+    if (argc != 4) {
+        LocalFree(argv);
+        throw std::runtime_error("invalid spool crash child command line");
+    }
+    const std::wstring stage = argv[2];
+    const std::wstring spoolDirectory = argv[3];
+    LocalFree(argv);
+    RunCrashChildMode(stage, spoolDirectory);
+}
+
+void TestStoreFailureDoesNotPublishPartialRecordOrBlockBacklog() {
+    TempDirectory temp;
+    constexpr char kDestination[] = "https://collector.test/ingest";
+    auto options = Options(temp);
+
+    {
+        edr::ReporterSpool seed(options, kDestination);
+        std::vector<edr::ReporterSpoolItem> recovered;
+        RS_CHECK(seed.Open(recovered));
+        edr::ReporterSpoolItem oldItem;
+        if (!seed.Store("old-durable-backlog", oldItem))
+            throw std::runtime_error("seed spool Store failed: " + seed.GetStatus());
+    }
+
+    auto interruptedOptions = Options(temp);
+    bool headerWasWritten = false;
+    interruptedOptions.testStoreCheckpoint = [&](const char* stage) {
+        if (std::string(stage) == "header_written") {
+            headerWasWritten = true;
+            throw std::runtime_error("injected header-stage failure");
+        }
+    };
+    {
+        edr::ReporterSpool interrupted(interruptedOptions, kDestination);
+        std::vector<edr::ReporterSpoolItem> recovered;
+        RS_CHECK(interrupted.Open(recovered));
+        edr::ReporterSpoolItem newItem;
+        RS_CHECK(!interrupted.Store("new-interrupted-item", newItem));
+        RS_CHECK(interrupted.GetStatus().find("checkpoint failed") != std::string::npos);
+        RS_CHECK(headerWasWritten);
+    }
+
+    RS_CHECK(SpoolFiles(temp.Spool()).size() == 1);
+    RS_CHECK(StagingFiles(temp.Spool()).empty());
+    edr::ReporterSpool recovery(options, kDestination);
+    std::vector<edr::ReporterSpoolItem> recovered;
+    RS_CHECK(recovery.Open(recovered));
+    RS_CHECK(recovered.size() == 1);
+    RS_CHECK(recovered.front().body == "old-durable-backlog");
+}
+
+void TestProcessAbortAtEachStoreBoundaryRecoversOnlyPublishedItems() {
+    constexpr char kDestination[] = "https://collector.test/ingest";
+    constexpr DWORD kInjectedCrashExitCode = 0xE201;
+    const std::vector<std::wstring> stages = {
+        L"created", L"header_written", L"body_written", L"before_flush",
+        L"after_flush", L"before_publish", L"after_publish"};
+
+    for (const auto& stage : stages) {
+        TempDirectory temp;
+        const auto options = Options(temp);
+        {
+            edr::ReporterSpool seed(options, kDestination);
+            std::vector<edr::ReporterSpoolItem> recovered;
+            RS_CHECK(seed.Open(recovered));
+            edr::ReporterSpoolItem oldItem;
+            RS_CHECK(seed.Store("old-durable-backlog", oldItem));
+        }
+
+        RS_CHECK(RunSpoolCrashChild(stage, temp.Spool()) == kInjectedCrashExitCode);
+        const bool published = stage == L"after_publish";
+        RS_CHECK(SpoolFiles(temp.Spool()).size() == (published ? 2u : 1u));
+        RS_CHECK(StagingFiles(temp.Spool()).size() == (published ? 0u : 1u));
+
+        edr::ReporterSpool recovery(options, kDestination);
+        std::vector<edr::ReporterSpoolItem> recovered;
+        RS_CHECK(recovery.Open(recovered));
+        RS_CHECK(recovered.size() == (published ? 2u : 1u));
+        RS_CHECK(!recovered.empty());
+        RS_CHECK(recovered.front().body == "old-durable-backlog");
+        if (published) {
+            RS_CHECK(recovered.back().body == "new-crash-item");
+        }
+        RS_CHECK(StagingFiles(temp.Spool()).empty());
+    }
+}
+
+void TestUnauthenticatedStagingFileFailsClosedAndIsPreserved() {
+    TempDirectory temp;
+    constexpr char kDestination[] = "https://collector.test/ingest";
+    const auto options = Options(temp);
+    {
+        edr::ReporterSpool seed(options, kDestination);
+        std::vector<edr::ReporterSpoolItem> recovered;
+        RS_CHECK(seed.Open(recovered));
+        edr::ReporterSpoolItem oldItem;
+        RS_CHECK(seed.Store("old-durable-backlog", oldItem));
+    }
+
+    const std::wstring stagedPath = temp.Spool() +
+        L"\\.reporter-00000000000000000002-0123456789abcdef0123456789abcdef.tmp";
+    HANDLE forged = CreateFileW(stagedPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+        nullptr, CREATE_NEW, FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr);
+    RS_CHECK(forged != INVALID_HANDLE_VALUE);
+    const char bytes[] = "not-an-owned-staging-record";
+    DWORD written = 0;
+    RS_CHECK(WriteFile(forged, bytes, sizeof(bytes) - 1, &written, nullptr) != FALSE);
+    RS_CHECK(written == sizeof(bytes) - 1);
+    CloseHandle(forged);
+
+    edr::ReporterSpool recovery(options, kDestination);
+    std::vector<edr::ReporterSpoolItem> recovered;
+    RS_CHECK(!recovery.Open(recovered));
+    RS_CHECK(recovery.GetStatus().find("failed:") == 0);
+    RS_CHECK(recovery.GetStatus().find("owner") != std::string::npos ||
+             recovery.GetStatus().find("owned") != std::string::npos ||
+             recovery.GetStatus().find("ACL") != std::string::npos);
+    RS_CHECK(GetFileAttributesW(stagedPath.c_str()) != INVALID_FILE_ATTRIBUTES);
+    RS_CHECK(SpoolFiles(temp.Spool()).size() == 1);
+}
+
+void TestMalformedStagingNameIsIgnoredAndPreserved() {
+    TempDirectory temp;
+    constexpr char kDestination[] = "https://collector.test/ingest";
+    const auto options = Options(temp);
+    {
+        edr::ReporterSpool seed(options, kDestination);
+        std::vector<edr::ReporterSpoolItem> recovered;
+        RS_CHECK(seed.Open(recovered));
+        edr::ReporterSpoolItem oldItem;
+        RS_CHECK(seed.Store("old-durable-backlog", oldItem));
+    }
+
+    const std::wstring stagedPath = temp.Spool() + L"\\.reporter-not-a-spool-id.tmp";
+    HANDLE staged = CreateFileW(stagedPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+        nullptr, CREATE_NEW, FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr);
+    RS_CHECK(staged != INVALID_HANDLE_VALUE);
+    const char bytes[] = "preserve-unidentifiable-candidate";
+    DWORD written = 0;
+    RS_CHECK(WriteFile(staged, bytes, sizeof(bytes) - 1, &written, nullptr) != FALSE);
+    RS_CHECK(written == sizeof(bytes) - 1);
+    CloseHandle(staged);
+
+    edr::ReporterSpool recovery(options, kDestination);
+    std::vector<edr::ReporterSpoolItem> recovered;
+    RS_CHECK(recovery.Open(recovered));
+    RS_CHECK(recovery.GetStatus() == "ready");
+    RS_CHECK(recovered.size() == 1);
+    RS_CHECK(recovered.front().body == "old-durable-backlog");
+    RS_CHECK(GetFileAttributesW(stagedPath.c_str()) != INVALID_FILE_ATTRIBUTES);
+    RS_CHECK(SpoolFiles(temp.Spool()).size() == 1);
+}
+
+void TestUnopenableIdentifiedStagingFileFailsClosedAndIsPreserved() {
+    TempDirectory temp;
+    constexpr char kDestination[] = "https://collector.test/ingest";
+    const auto options = Options(temp);
+    {
+        edr::ReporterSpool seed(options, kDestination);
+        std::vector<edr::ReporterSpoolItem> recovered;
+        RS_CHECK(seed.Open(recovered));
+        edr::ReporterSpoolItem oldItem;
+        RS_CHECK(seed.Store("old-durable-backlog", oldItem));
+    }
+
+    const std::wstring stagedPath = temp.Spool() +
+        L"\\.reporter-00000000000000000002-0123456789abcdef0123456789abcdef.tmp";
+    std::string descriptorError;
+    PSECURITY_DESCRIPTOR descriptor = edr::CreateOwnerOnlyDescriptor(descriptorError);
+    RS_CHECK(descriptor != nullptr);
+    SECURITY_ATTRIBUTES attributes{};
+    attributes.nLength = sizeof(attributes);
+    attributes.lpSecurityDescriptor = descriptor;
+    HANDLE staged = CreateFileW(stagedPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
+        &attributes, CREATE_NEW, FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr);
+    LocalFree(descriptor);
+    RS_CHECK(staged != INVALID_HANDLE_VALUE);
+    const char bytes[] = "uncommitted-and-held-open";
+    DWORD written = 0;
+    RS_CHECK(WriteFile(staged, bytes, sizeof(bytes) - 1, &written, nullptr) != FALSE);
+    RS_CHECK(written == sizeof(bytes) - 1);
+
+    {
+        edr::ReporterSpool recovery(options, kDestination);
+        std::vector<edr::ReporterSpoolItem> recovered;
+        RS_CHECK(!recovery.Open(recovered));
+        RS_CHECK(recovery.GetStatus().find("failed:") == 0);
+        RS_CHECK(recovery.GetStatus().find("identified spool staging file") !=
+                 std::string::npos);
+        RS_CHECK(SpoolFiles(temp.Spool()).size() == 1);
+        RS_CHECK(GetFileAttributesW(stagedPath.c_str()) != INVALID_FILE_ATTRIBUTES);
+    }
+
+    CloseHandle(staged);
+    RS_CHECK(GetFileAttributesW(stagedPath.c_str()) != INVALID_FILE_ATTRIBUTES);
+}
+
+void TestDeletePendingStagingDoesNotReportResidualFileAsCleaned() {
+    TempDirectory temp;
+    constexpr char kDestination[] = "https://collector.test/ingest";
+    const auto options = Options(temp);
+    {
+        edr::ReporterSpool seed(options, kDestination);
+        std::vector<edr::ReporterSpoolItem> recovered;
+        RS_CHECK(seed.Open(recovered));
+        edr::ReporterSpoolItem oldItem;
+        RS_CHECK(seed.Store("old-durable-backlog", oldItem));
+    }
+
+    const std::wstring stagedPath = temp.Spool() +
+        L"\\.reporter-00000000000000000002-0123456789abcdef0123456789abcdef.tmp";
+    std::string descriptorError;
+    PSECURITY_DESCRIPTOR descriptor = edr::CreateOwnerOnlyDescriptor(descriptorError);
+    RS_CHECK(descriptor != nullptr);
+    SECURITY_ATTRIBUTES attributes{};
+    attributes.nLength = sizeof(attributes);
+    attributes.lpSecurityDescriptor = descriptor;
+    HANDLE created = CreateFileW(stagedPath.c_str(), GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_DELETE, &attributes, CREATE_NEW,
+        FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    LocalFree(descriptor);
+    RS_CHECK(created != INVALID_HANDLE_VALUE);
+    const char bytes[] = "staging-file-with-shared-delete-handle";
+    DWORD written = 0;
+    RS_CHECK(WriteFile(created, bytes, sizeof(bytes) - 1, &written, nullptr) != FALSE);
+    RS_CHECK(written == sizeof(bytes) - 1);
+    RS_CHECK(CloseHandle(created) != FALSE);
+
+    HANDLE externalRead = CreateFileW(stagedPath.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    RS_CHECK(externalRead != INVALID_HANDLE_VALUE);
+    {
+        edr::ReporterSpool recovery(options, kDestination);
+        std::vector<edr::ReporterSpoolItem> recovered;
+        const bool opened = recovery.Open(recovered);
+        const auto remainingStaging = StagingFiles(temp.Spool());
+        if (opened) {
+            RS_CHECK(recovered.size() == 1);
+            RS_CHECK(remainingStaging.empty());
+        } else {
+            RS_CHECK(recovery.GetStatus().find("staging") != std::string::npos);
+            RS_CHECK(remainingStaging.size() == 1);
+        }
+        RS_CHECK(SpoolFiles(temp.Spool()).size() == 1);
+    }
+
+    RS_CHECK(CloseHandle(externalRead) != FALSE);
+    RS_CHECK(StagingFiles(temp.Spool()).empty());
 }
 
 std::string ProtectedDaclSddl(HANDLE handle) {
@@ -178,13 +542,16 @@ void TestDurableEnqueuePersistsBeforePostAndRestartReusesOneItem() {
     RS_CHECK(!reporter.Enqueue("not-before-start"));
     RS_CHECK(reporter.QueuedCount() == 0);
     RS_CHECK(reporter.Start());
+    std::fprintf(stderr, "[reporter_spool] reporter started\n");
     RS_CHECK(reporter.GetSpoolStatus() == "ready");
     RS_CHECK(reporter.Enqueue("persisted-body"));
+    std::fprintf(stderr, "[reporter_spool] item enqueued\n");
     {
         std::unique_lock<std::mutex> lock(mutex);
         WaitFor(cv, lock, [&] { return !sent.empty(); });
         RS_CHECK(sent.front() == "persisted-body");
     }
+    std::fprintf(stderr, "[reporter_spool] first POST observed\n");
     const auto files = SpoolFiles(temp.Spool());
     RS_CHECK(files.size() == 1);
 
@@ -209,17 +576,20 @@ void TestDurableEnqueuePersistsBeforePostAndRestartReusesOneItem() {
     }
     cv.notify_all();
     reporter.Stop();
+    std::fprintf(stderr, "[reporter_spool] first stop complete\n");
     RS_CHECK(reporter.QueuedCount() == 1);
     RS_CHECK(SpoolFiles(temp.Spool()).size() == 1);
 
     /* Restarting this same Reporter must not replay the same file twice into
      * memory. The one unacked item is retried once and ACK removes it. */
     RS_CHECK(reporter.Start());
+    std::fprintf(stderr, "[reporter_spool] restarted\n");
     {
         std::unique_lock<std::mutex> lock(mutex);
         WaitFor(cv, lock, [&] { return sent.size() == 2; });
         RS_CHECK(sent[1] == "persisted-body");
     }
+    std::fprintf(stderr, "[reporter_spool] retry observed\n");
     const auto retryFiles = SpoolFiles(temp.Spool());
     RS_CHECK(retryFiles.size() == 1);
     RS_CHECK(retryFiles[0] == files[0]);
@@ -231,6 +601,7 @@ void TestDurableEnqueuePersistsBeforePostAndRestartReusesOneItem() {
     for (unsigned attempt = 0; attempt < 50 && reporter.QueuedCount() != 0;
          ++attempt) Sleep(20);
     reporter.Stop();
+    std::fprintf(stderr, "[reporter_spool] second stop complete\n");
     RS_CHECK(reporter.QueuedCount() == 0);
     RS_CHECK(sent.size() == 2);
     RS_CHECK(sent[0] == sent[1]);
@@ -654,7 +1025,80 @@ void TestLegacyUnboundRecordFailsExplicitlyAndIsPreserved() {
 
 } // namespace
 
+namespace {
+void TestSlowDurableStoreDoesNotAcknowledgeOrPostBeforePublication() {
+    TempDirectory temp;
+    auto options = Options(temp);
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool entered = false, release = false;
+    std::atomic<bool> returned{false};
+    std::atomic<int> posts{0};
+    bool accepted = false;
+    options.testStoreCheckpoint = [&](const char* stage) {
+        if (std::string(stage) != "before_flush") return;
+        std::unique_lock<std::mutex> lock(mutex);
+        entered = true;
+        cv.notify_all();
+        if (!cv.wait_for(lock, std::chrono::seconds(5), [&] { return release; }))
+            throw std::runtime_error("slow Store checkpoint timed out");
+    };
+    edr::Reporter reporter("https://collector.test/ingest", "secret", 8,
+        [&](const std::string& body) {
+            RS_CHECK(body == "slow-durable-body");
+            ++posts;
+            cv.notify_all();
+            return true;
+        }, options);
+    RS_CHECK(reporter.Start());
+    const auto start = std::chrono::steady_clock::now();
+    std::thread producer([&] {
+        accepted = reporter.Enqueue("slow-durable-body");
+        returned = true;
+    });
+    bool reached = false;
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        reached = cv.wait_for(lock, std::chrono::seconds(5), [&] { return entered; });
+    }
+    const bool premature = returned.load() || posts.load() != 0;
+    const bool published = !SpoolFiles(temp.Spool()).empty();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        release = true;
+    }
+    cv.notify_all();
+    producer.join();
+    {
+        std::unique_lock<std::mutex> lock(mutex);
+        cv.wait_for(lock, std::chrono::seconds(5), [&] { return posts.load() == 1; });
+    }
+    reporter.Stop();
+    RS_CHECK(reached && !premature && !published);
+    RS_CHECK(accepted && returned && posts == 1);
+    RS_CHECK(SpoolFiles(temp.Spool()).empty());
+    std::fprintf(stderr, "[reporter_spool] injected slow Store elapsed_ms=%lld\n",
+        static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start).count()));
+}
+}
+
 void RunReporterSpoolTests() {
+    TestSlowDurableStoreDoesNotAcknowledgeOrPostBeforePublication();
+    DispatchCrashChildModeIfRequested();
+    std::fprintf(stderr, "[reporter_spool] failed store keeps backlog recoverable\n");
+    TestStoreFailureDoesNotPublishPartialRecordOrBlockBacklog();
+    std::fprintf(stderr, "[reporter_spool] process abort at Store boundaries\n");
+    TestProcessAbortAtEachStoreBoundaryRecoversOnlyPublishedItems();
+    std::fprintf(stderr, "[reporter_spool] unknown staging-like name is preserved\n");
+    TestMalformedStagingNameIsIgnoredAndPreserved();
+    std::fprintf(stderr, "[reporter_spool] inaccessible identified staging file fails closed\n");
+    TestUnopenableIdentifiedStagingFileFailsClosedAndIsPreserved();
+    std::fprintf(stderr, "[reporter_spool] delete-pending staging confirmation\n");
+    TestDeletePendingStagingDoesNotReportResidualFileAsCleaned();
+    std::fprintf(stderr, "[reporter_spool] unowned identified staging file fails closed\n");
+    TestUnauthenticatedStagingFileFailsClosedAndIsPreserved();
     std::fprintf(stderr, "[reporter_spool] durable enqueue/restart/ack\n");
     TestDurableEnqueuePersistsBeforePostAndRestartReusesOneItem();
     std::fprintf(stderr, "[reporter_spool] bounded backlog\n");

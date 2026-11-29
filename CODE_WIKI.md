@@ -1,5 +1,41 @@
 # EDR Agent - Code Wiki
 
+## 当前实现入口（2026-11-14）
+
+- `user/main.cpp` 在启动 EventBus 前完整装配 dispatch，包括进程树；selftest 对首个合成进程事件作实际观察断言。
+- `CorrelationEngine` 的 typed lifecycle callback 与显著 incident 汇总 callback 分离；`IncidentStore::OnIncidentLifecycle` 记录 open/update/merged/closed 原因与身份。consumer tick 串行执行空闲过期，其单调水位不越过最早排队事件，不向事件时间 watermark 注入当前墙钟。合并与晚到证据共同维护阶段 firstSeen/首条 ruleId 的一致性。
+- 审计分段 helper 复用 v1 retained_range/checkpoint，生产通过 `SetStorageLimits` 接入热段数及每流配额。原件不删除；启动 inventory 验证并计入规范命名的临时 manifest，拒绝重解析、硬链接和不一致大小。`ResponseAuditLedger::State` 用只读 `CanReserveAppend` 预判请求、终态与轮转/检查点空间；实际 attempt 预留终态预算，pending outcome 使用已预留空间。计量、不可写状态及 metadata 预算交健康/就绪查询。
+- `console/audit_chain.js` 的哈希信任与 `response_audit_semantics.js` / `console_audit_semantics.js` 的业务语义信任分离。显式 responseAudit 验证原生顺序响应，consoleAudit 以 runId/caseId/step/action 配对并容纳并发执行；共享同一验证快照，不向校验结果附加之后重开的普通 tail 数据。
+- `AutoResponder` 的隔离钩子返回 HostIsolationChange 三态；仅 Confirmed 继续，异常按 Unknown 记账并停止进程操作。自动隔离运行于外层持久 attempt 内，不递归申请第二条响应 attempt。
+- `console/tray/ConsoleAddressPolicy.cs` 统一验证连接地址；HTTP 只许回环，HTTP 客户端拒绝自动重定向。测试入口独立于 WinForms 程序，安装器暂不分发托盘。
+
+## 静态数量与验证边界
+
+- 检测规则：539 条（`EDR-001` ~ `EDR-546`，覆盖 250 项 ATT&CK 技术、13 个战术）
+- 采集器：36 个（`user/collector_*.cpp`）；检测器：170 个；解析器：10 个
+- 配置/路由/测试数量以 README 自动扫描事实块及当次验收 manifest 为准；新增启动集成、审计语义、生命周期及托盘回归不等同于现场覆盖率。
+- 本文件历史章节中的计数（如 492/158/286 等）为各自时点值，以本快照为准。
+
+## 2026-10-31 晚 R22 增量与审计分段现状
+
+**注册表回调热路径零分配化（E30-08）：** `driver/reg_notify.c` 的 `EdrRegistryCallback` 不再在未过滤热路径上做池分配：删去 `ExAllocatePool2`+`ObQueryNameString`（含本地声明与 1KB `EDR_REG_NAME_BYTES` 缓冲），改用 `CmCallbackGetKeyObjectIDEx(&g_RegCookie, object, NULL, &keyName, 0)` 获取 CM 管理的键名（调用方零分配），`RegPathIsInteresting` 兴趣过滤先于任何事件构建执行，非兴趣键零分配退出；仅当命中兴趣路径才构建栈上 payload，退出前一律 `CmCallbackReleaseKeyObjectIDEx` 释放。名称校验简化为长度非零与 WCHAR 对齐。`edrdrv.sys` 目标（`cmake --build <build> --target edrdrv`）链接验证通过；现场卸载/Verifier 行为仍归 R13。
+
+**R22 其余子项（同日并发批次修复，本侧复核确认）：** `common/edr_ioctl.h` `IOCTL_EDR_SET_POLICY` 访问位 `FILE_ANY_ACCESS`→`FILE_WRITE_ACCESS`（E30-09，与 KILL 对齐）；`user/auto_responder.cpp` `Enqueue` 溢出丢弃告警时经既有 `EmitFollowUp(alert,"queue_dropped",NewRequestId())` 落审计 follow-up（E30-10）；`user/response_server.cpp` 监听线程 `CreateEventW` 失败与连接失败经 `MarkListenerFailure(GetLastError())` 显式记账后退出（E30-10）。`driver/policy.c` pin/mask 失败计数与 `driver/event_queue.c` 损坏槽位计数在本报告时点仍在途（并发批次所有）。
+
+**审计分段（R11/E29-09）现状：** C++ 校验器 `user/audit_segment_manifest.h`、Node 侧镜像 `console/audit_segments.js`（`validateManifest`/`verifySegmentSet`/`prepareRotation`/`markPendingActiveReady`，safe_to_continue|manual_recovery|stop_writes 三态，"manifest 是提交记录而非修复日志——恢复动作只声明不代写"）及双端共享 fixture `tests/fixtures/audit_segments_manifest_v1_*.json` 已落地并通过门禁（CTest `edr_audit_segment_manifest_tests` + Node 边界测试）。（注：生产写侧 `user/audit_ledger_segments.h`、读侧 `console/audit_chain.js` 及 `retained_range`/`checkpoint`/`archived_segments` 热留存闭环已于 2026-11-07 ~ 2026-11-09 全部落地，详见文末章节。）
+
+**R14 负载基线：** `tests/edr_pipeline_load_test_main.cpp`（`--scenario/--baseline/--rules/--evidence-dir`）+ `tests/fixtures/load-baseline.json` 四场景；CTest `edr_pipeline_load_quick_tests` 覆盖 quick 门禁。四场景实测留证 `.omo/evidence/r14-load-20261031/`（2026-10-31 本批补齐）：baseline 1800s/100evt/s 双零丢弃、persist p95 6.7ms、RSS 峰值 17.7MB；overload 300s/10000evt/s 总线满载淘汰 2,183,112、push p50 0.007ms；disconnect 30s 断连恢复。quick 早前证据在 `.omo/evidence/ac28-01-20261030/build/pipeline-load-evidence/`。输入为合成 Security 4776 事件（EventBus→NTLM 检测器→RuleEngine→Alerter→Reporter 全链），不含采集器现场；数值受运行时主机负载影响，不作生产外推。探针的 `expect_*` 期望字段接受 `null`（-1 = 不断言，仅测量）——overload 的总线丢弃据此只测量不门禁。
+
+## 2026-10-31 R1/R2 审计协议与读侧信任收口
+
+**incident 精确时间戳协议（E29-01/R1）：** `IncidentToJson`（`user/correlation_engine.cpp`）将 incident/stage 的 `firstSeen100ns`/`lastSeen100ns` 统一序列化为 uint64 十进制字符串（JSON 字符串字面量），写入口唯一（`IncidentStore::OnIncidentOpened` → `IncidentRecordToJsonLine`）。Node 侧 `console/incidents.js` 用 `asFiletime100ns`（字符串/旧安全 number 双态归一）与 `compareFiletime100ns`（BigInt 比较）替换全部 `Number()` 排序与 graph stage 排序。原生启动恢复显式拒绝链内不安全整数 payload（`HasUnsafeNumberIS`，"exact integers require decimal strings"），`chain_seq` 上限 2^53-1（`kMaxSafeChainSequenceIS`），耗尽锁存 `m_writeFailed` 拒写。跨语言回归：`edr_incident_chain_probe`（CTest 注入 `EDR_INCIDENT_CHAIN_PROBE` 跑 `console/incident_chain_native.integration.test.js`），以真实 writer 写入 2^53±1 与 uint64 max 后经 Node 验链、API 200、重启续链同判；告警侧对应 `edr_alert_chain_probe` + `console/audit_chain_native.integration.test.js`（AC28-01）。
+
+**旧 response outcome 协议（E29-16/R1）：** 双端一致拒绝缺显式合法 `requestId` 的 chained outcome——原生 `ResponseAuditLedger::Open` 移除"唯一 pending attempt 重建 payload"回填路径，改为直接抛 `chain hash` 错误并显式拒绝；Node `console/audit_chain.js` 的 `chainedResponseOutcomeIssue` 在验链时对 `record_type==='outcome'` 强制 `isValidRequestId`。语义配对（attempt/outcome 配对校验）与哈希验链分别记账：配对语义归原生 replay，Node 侧认证链字节/序号/requestId 存在性。回归在 `tests/response_stream_replay_tests.cpp`（缺 requestId、attempt 序号预留 2^53、unsafe payload 拒绝）。
+
+**同快照读侧信任（E29-02/R2）：** `console/audit_chain.js` 的 `verifyFileStream` 成功结果新增 `snapshot:{id,bytes}`（dev/ino/size/mtimeNs/ctimeNs 的 SHA-256 身份），`onRecord` 第三参携带 `{start,fileBytes}` 字节区间；`console/verified_ledger.js` 的 `readVerifiedLedger` 在**同一次**全历史验证扫描中用环形缓冲保留有界尾窗（`retainRecords`/`retainBytes`），返回 `{available, records, chain_trust, completeness, snapshot, verification}`——chain_trust.status ∈ verified|legacy|mixed|missing|broken|unreadable|limit_exceeded，completeness 区分 complete|truncated|unavailable（截断≠坏链）。`/api/alerts`、`/api/alerts/:caseId/timeline`、`/api/export/alerts`、`/api/response/audit` 全部改走该路径：broken/unreadable/limit_exceeded 统一 503 `ledger_unavailable` 且不携带普通记录；timeline 锚点必须来自同一验证快照，留存窗内查无按完整性区分 404（complete）与 503 `ledger_window_incomplete`（truncated），事件源显式标注 `unverified_sources:['events']`；CSV 出口附 `X-EDR-Chain-Trust`/`X-EDR-History-Completeness`/`X-EDR-Snapshot-Id`。可能派发到原生响应通道的 playbook 步骤在每个派发点读取同快照告警并强制 verified 证据（terminate/suspend/resume 的 dry-run 派发亦携带告警身份过管道；quarantine/isolate/unisolate 按真实开关），非 verified 返回 503 `untrusted_alert_evidence`——门控位于目标身份校验之后、实际通道调用之前，身份缺失/审计不可写等先行失败不受影响（HTTP 摄取产生 legacy 记录，因此摄取来源的 playbook 派发会被阻断，属预期安全边界）。UI 信任状态内联于 `public/index.html`（`ledgerTrustText`/`setAlertLedgerTrust`/`canUseAlertEvidence`），401/刷新失败清空旧证据与删除目标，WebSocket 实时记录置 unknown。契约回归：`console/ledger_readback.test.js`、`console/alerts_trust_boundary.test.js`。
+
+**其余同批收口：** `console/process_inventory.js` 有界进程索引（20000 实例 FIFO 淘汰，`inventory{retained,evicted,truncated}` 随进程/tree/hunt 响应返回）；`console/retro_hunt.js` 预算落到 `fs.createReadStream` 字节边界（`read_bytes` 为真实 IO 字节，最多 +1 边界字节）并纳入轮转保留段（`runRetroHuntWindow` 快照集合扫描，缺段记 gap，扫前后 lstat 身份比对）；`console/csv_export.js` 复用 csv-stringify `escape_formulas:true` 统一四条 CSV 出口（全部单元格按表格文本输出，比计划"数值保留 number"更保守）；MCP 迁移官方 `@modelcontextprotocol/sdk`（错误同 id `isError` 有界响应、协议版本协商交官方生命周期）；`driver/lifecycle_cleanup.h` 逆序清理契约（保首错+FailedMask，`EdrCleanupAllowsResourceRelease` 门控资源销毁，`edr_driver_lifecycle_contract_tests` 可移植回归）；`user/preaction_snapshot.cpp` 响应前证据快照束（原子 manifest 提交、逐文件 CREATE_NEW+flush、注入式 IO 故障矩阵回归 `edr_preaction_snapshot_tests`）；`.gitmodules`+CMake SDK 头硬检查、`scripts/build_provenance.js` 同源构建清单、`.gitlab-ci.yml`+`scripts/ci_windows.ps1` 门禁（provenance→build→npm ci→ctest→console→sigma→readme/agent→git diff --check→manifest）。
+
 ## 2026-10-28 普通账本启动恢复
 
 `createRuntime` 的普通账本恢复不再调用全文件 `readFileSync/split`，而是复用 `readJsonLinesTailImpl`。同步 helper 从同一描述符抓取 EOF，读取最多 16MiB 的尾窗和一个前置字节；读取前后与命名路径都以 bigint stat 的设备、inode、大小、mtimeNs、ctimeNs 比较。短读和变化拒绝初始化，只有首次 open 的 ENOENT 返回 missing。正好位于行边界的首记录保留，部分头行丢弃；恢复模式通过 `completeLinesOnly` 排除未提交尾行。已有响应审计调用默认的末行解析语义不变，async/sync 的 `missing` 元数据保持一致。
@@ -68,110 +104,110 @@ Security 4776 的 `NTLM_CREDENTIAL_VALIDATION` 由 `user/security_log_parser.cpp
 4. [核心模块详解](#4-核心模块详解)
 5. [关键类与函数](#5-关键类与函数)
 6. [事件系统与数据流](#6-事件系统与数据流)
-7. [检测规则引擎](#7-检测规则引�?
-8. [响应与处置系统](#8-响应与处置系�?
+7. [检测规则引擎](#7-检测规则引擎
+8. [响应与处置系统](#8-响应与处置系统
 9. [内核驱动模块](#9-内核驱动模块)
-10. [Web控制台](#10-web控制�?
+10. [Web控制台](#10-web控制台
 11. [配置系统](#11-配置系统)
-12. [构建与运行](#12-构建与运�?
+12. [构建与运行](#12-构建与运行
 13. [依赖关系](#13-依赖关系)
-14. [扩展开发指南](#14-扩展开发指�?
+14. [扩展开发指南](#14-扩展开发指南
 
 ---
 
 ## 1. 项目概述
 
-### 1.1 项目简�?
+### 1.1 项目简介
 
-**EDR Agent** 是一�?Windows 平台的端点检测与响应（Endpoint Detection and Response）原型系统。它提供可插拔的遥测采集、基�?JSON 的检测规则、本�?Web 控制台以及安全的响应处置预览机制�?
+**EDR Agent** 是一个 Windows 平台的端点检测与响应（Endpoint Detection and Response）原型系统。它提供可插拔的遥测采集、基于 JSON 的检测规则、本地 Web 控制台以及安全的响应处置预览机制。
 
-### 1.2 核心特�?
+### 1.2 核心特性
 
-- **多源遥测采集**：支�?ETW、Sysmon、iMonitorSDK、驱动回调、WMI、PowerShell 日志、任务计划程序、安全日志等多种数据�?
-- **行为检�?*：内�?SilverFox 威胁情报关联�?BehaviorEnricher 行为链评�?
-- **规则引擎**：自定义 JSON 规则，支�?MITRE ATT&CK 映射
+- **多源遥测采集**：支持 ETW、Sysmon、iMonitorSDK、驱动回调、WMI、PowerShell 日志、任务计划程序、安全日志等多种数据源
+- **行为检测**：内置 SilverFox 威胁情报关联、BehaviorEnricher 行为链评分
+- **规则引擎**：自定义 JSON 规则，支持 MITRE ATT&CK 映射
 - **安全响应**：经过认证的本地命名管道响应通道，支持进程终止和文件隔离
-- **自动响应**：可配置的检测即处置（terminate on detection�?
-- **Web控制�?*：告警管理、端点清单、事件狩猎、进程树分析
-- **静态逆向分析**：集�?Ghidra 的只�?MCP 服务�?
+- **自动响应**：可配置的检测即处置（terminate on detection）
+- **Web控制台**：告警管理、端点清单、事件狩猎、进程树分析
+- **静态逆向分析**：集成 Ghidra 的只读 MCP 服务。
 
 ### 1.3 技术栈
 
-| 层级 | 技�?|
+| 层级 | 技术 |
 |------|------|
-| 用户态代�?| C++17, Win32 API, ETW, TDH |
+| 用户态代码层 | C++17, Win32 API, ETW, TDH |
 | 内核驱动 | C, WDM, ntddk.h |
-| Web控制�?| Node.js, Express, WebSocket |
+| Web控制台 | Node.js, Express, WebSocket |
 | 前端界面 | 原生 HTML/JavaScript |
 | 构建系统 | CMake 3.20+ |
-| 威胁情报 | VirusTotal API (可�? |
+| 威胁情报 | VirusTotal API (可选) |
 
 ---
 
 ## 2. 整体架构
 
-### 2.1 系统架构�?
+### 2.1 系统架构图
 
 ```
-┌─────────────────────────────────────────────────────────────────────�?
-�?                         EDR Agent 系统                               �?
-├─────────────────────────────────────────────────────────────────────�?
-�?                                                                      �?
-�? ┌──────────────�?   ┌──────────────�?   ┌──────────────�?         �?
-�? �? 内核驱动�?  �?   �? 用户态代�?  �?   �? Web控制�?   �?         �?
-�? �? (edrdrv.sys)�?   �?  (edr.exe)  �?   �?(Node.js)    �?         �?
-�? └──────┬───────�?   └──────┬───────�?   └──────┬───────�?         �?
-�?        �?                    �?                    �?                 �?
-�?        �?IOCTL               �?HTTP/WS             �?                 �?
-�?        �?                    �?                    �?                 �?
-�? ┌──────────────────────────────────────────────────────────────�?    �?
-�? �?                       事件总线 (EventBus)                     �?    �?
-�? �?                 有界单消费者队�?+ 语义去重                    �?    �?
-�? └──────────────────────────────┬───────────────────────────────�?    �?
-�?                                �?                                      �?
-�?                                �?                                      �?
-�? ┌──────────────────────────────────────────────────────────────�?    �?
-�? �?                     事件分发�?(DispatchSink)                  �?    �?
-�? �? ┌────────────�?┌───────────�?┌────────────�?               �?    �?
-�? �? �?AMSI增强�?�?│SilverFox  �?│Behavior    �?               �?    �?
-�? �? �?           �?│检测器      �?│Enricher    �?               �?    �?
-�? �? └─────┬──────�?└─────┬─────�?└─────┬──────�?               �?    �?
-�? └────────┼────────────────┼───────────────┼───────────────────────�?    �?
-�?          �?               �?              �?                              �?
-�?          �?               �?              �?                              �?
-�? ┌───────────────────────────────────────────────────────�?               �?
-�? �?                   规则引擎 (RuleEngine)                �?               �?
-�? �?             JSON 规则匹配 + MITRE ATT&CK                �?               �?
-�? └───────────────────────┬───────────────────────────────�?               �?
-�?                         �?                                               �?
-�?         ┌───────────────┼───────────────�?                               �?
-�?         �?              �?              �?                               �?
-�? ┌──────────────�?┌──────────────�?┌──────────────�?                    �?
-�? �?  Alerter    �?�? Reporter    �?│AutoResponder �?                    �?
-�? �?(告警输出)    �?�?(HTTP上报)    �?�?(自动响应)    �?                    �?
-�? └──────┬───────�?└──────────────�?└──────┬───────�?                    �?
-�?        �?                                   �?                             �?
-�?        �?                                   �?                             �?
-�? alerts.jsonl                        ResponseServer                        �?
-�? Windows Event Log               (命名管道, HMAC认证)                     �?
-�?                                           �?                             �?
-�?                                           �?                             �?
-�?                                  ┌──────────────────�?                   �?
-�?                                  �? ResponseActions  �?                   �?
-�?                                  �? QuarantineActions�?                   �?
-�?                                  └──────────────────�?                   �?
-�?                                                                            �?
-└─────────────────────────────────────────────────────────────────────────────�?
+┌─────────────────────────────────────────────────────────────────────┐
+│                         EDR Agent 系统                               │
+├─────────────────────────────────────────────────────────────────────┤
+│                                                                      │
+│ ┌──────────────┐   ┌──────────────┐   ┌──────────────┐         │
+│ │ 内核驱动层   │   │ 用户态代码层 │   │ Web控制台    │         │
+│ │ (edrdrv.sys) │   │  (edr.exe)   │   │ (Node.js)    │         │
+│ └──────┬───────┘   └──────┬───────┘   └──────┬───────┘         │
+│        │                    │                    │                 │
+│        │ IOCTL              │ HTTP/WS            │                 │
+│        │                    │                    │                 │
+│ ┌──────────────────────────────────────────────────────────────┐    │
+│ │                       事件总线 (EventBus)                     │    │
+│ │                 有界单消费者队列 + 语义去重                    │    │
+│ └──────────────────────────────┬───────────────────────────────┘    │
+│                                │                                      │
+│                                │                                      │
+│   ┌────────────────────────────┴───────────────────────────────┐    │
+│   │ 事件分发层 (DispatchSink)                                   │    │
+│     ┌──────────┐   ┌──────────┐   ┌──────────┐                   │    │
+│     │AMSI增强器│   │SilverFox │   │ Behavior │                   │    │
+│     │          │   │  检测器  │   │ Enricher │                   │    │
+│     └────┬─────┘   └────┬─────┘   └────┬─────┘                   │    │
+│   └──────┼──────────────┼──────────────┼───────────────────────┘    │
+│          │              │              │                            │
+│          │              │              │                            │
+│   ┌──────┴──────────────┴──────────────┴─────────────────────────┐    │
+│   │ 规则引擎 (RuleEngine)                                        │    │
+│   │ JSON 规则匹配 + MITRE ATT&CK                                 │    │
+│   └──────────────────────────────┬───────────────────────────────┘    │
+│                                  │                                    │
+│         ┌─────────────────────┼───────────────────┐                │
+│         │                     │                   │                │
+│   ┌─────┴────────┐    ┌───────┴───────┐   ┌────────┴──────┐         │
+│   │   Alerter    │    │   Reporter    │   │AutoResponder  │         │
+│   │  (告警输出)  │    │  (HTTP上报)   │   │  (自动响应)   │         │
+│   └──────┬───────┘    └───────────────┘   └──────┬────────┘         │
+│          │                                      │                  │
+│          │                                      │                  │
+│   alerts.jsonl          Windows Event Log     ResponseServer         │
+│   Windows Event Log          (命名管道, HMAC认证)                    │
+│                                                   │                  │
+│                                                   │                  │
+│                                         ┌─────────┴─────────┐        │
+│                                         │ ResponseActions   │        │
+│                                         │QuarantineActions  │        │
+│                                         └───────────────────┘        │
+│                                                                      │
+└──────────────────────────────────────────────────────────────────────┘
 ```
 
-### 2.2 数据�?
+### 2.2 数据流
 
-1. **采集�?*：各 Collector 从不同数据源采集原始事件，归一化为标准 `Event` 结构
-2. **事件总线**：`EventBus` 提供有界队列，支持单消费者、语义去�?
-3. **增强�?*：`EventDispatchSink` 在规则评估前对事件进行增强（AMSI、SilverFox、行为评分）
+1. **采集层**：各 Collector 从不同数据源采集原始事件，归一化为标准 `Event` 结构
+2. **事件总线**：`EventBus` 提供有界队列，支持单消费者、语义去重
+3. **增强层**：`EventDispatchSink` 在规则评估前对事件进行增强（AMSI、SilverFox、行为评分）
 4. **检测层**：`RuleEngine` 将事件与所有规则匹配，生成告警
-5. **输出�?*：告警写入本�?JSONL、Windows 事件日志，或通过 HTTP 上报
-6. **响应�?*：可触发自动终止或等待管理员通过控制台手动处�?
+5. **输出层**：告警写入本地 JSONL、Windows 事件日志，或通过 HTTP 上报
+6. **响应层**：可触发自动终止或等待管理员通过控制台手动处置
 
 ---
 
@@ -182,102 +218,102 @@ edr/
 ├── CMakeLists.txt              # 顶层构建脚本
 ├── README.md                   # 项目说明
 ├── IMPLEMENTATION_PLAN.md      # 实施计划
-├── msvc_toolchain.cmake        # MSVC 工具链配�?
-├── build_edr*.bat              # 多版本构建脚�?
-�?
-├── common/                      # 用户�?内核态共享头文件
-�?  ├── edr_event.h             # 事件线格式定�?
-�?  └── edr_ioctl.h             # IOCTL 控制码与结构
-�?
+├── msvc_toolchain.cmake        # MSVC 工具链配置
+├── build_edr*.bat              # 多版本构建脚本
+│
+├── common/                      # 用户态/内核态共享头文件
+│  ├── edr_event.h             # 事件线格式定义
+│  └── edr_ioctl.h             # IOCTL 控制码与结构
+│
 ├── config/
-�?  └── edr.config.json         # 默认配置文件
-�?
-├── console/                     # Web 控制�?(Node.js)
-�?  ├── server.js               # Express 服务器主文件
-�?  ├── response_client.js      # 响应通道客户�?
-�?  ├── package.json            # Node 依赖
-�?  ├── public/                 # 前端静态资�?
-�?  �?  └── index.html          # 控制�?UI
-�?  └── tray/                   # 系统托盘应用 (C# WinForms)
-�?      ├── Program.cs
-�?      ├── Form1.cs
-�?      └── EdrTray.csproj
-�?
+│  └── edr.config.json         # 默认配置文件
+│
+├── console/                     # Web 控制台 (Node.js)
+│  ├── server.js               # Express 服务器主文件
+│  ├── response_client.js      # 响应通道客户端
+│  ├── package.json            # Node 依赖
+│  ├── public/                 # 前端静态资源
+│  │  └── index.html          # 控制台 UI
+│  └── tray/                   # 系统托盘应用 (C# WinForms)
+│      ├── Program.cs
+│      ├── Form1.cs
+│      └── EdrTray.csproj
+│
 ├── cmake/
-�?  └── FindWdkKm.cmake         # WDK 内核模式 SDK 查找模块
-�?
+│  └── FindWdkKm.cmake         # WDK 内核模式 SDK 查找模块
+│
 ├── driver/                      # 内核驱动 (edrdrv.sys)
-�?  ├── edrdrv.h                # 驱动内部头文�?
-�?  ├── driver_entry.c          # DriverEntry 入口
-�?  ├── device.c                # 设备对象管理
-�?  ├── ioctl.c                 # IOCTL 处理
-�?  ├── event_queue.c           # 环形事件队列
-�?  ├── proc_notify.c           # 进程创建/退出回�?
-�?  ├── reg_notify.c            # 注册表回�?
-�?  ├── minifilter_skeleton.c   # Minifilter 骨架
-�?  ├── wfp_skeleton.c          # WFP 骨架
-�?  ├── build_driver.cmd        # 驱动构建脚本
-�?  └── edr_test_signing.cer    # 测试签名证书
-�?
-├── iMonitorSDK/                 # 第三�?iMonitor SDK (可�?
-�?  ├── inc/                     # SDK 头文�?
-�?  ├── sample/                  # 示例代码
-�?  └── doc/                     # 文档
-�?
+│  ├── edrdrv.h                # 驱动内部头文件
+│  ├── driver_entry.c          # DriverEntry 入口
+│  ├── device.c                # 设备对象管理
+│  ├── ioctl.c                 # IOCTL 处理
+│  ├── event_queue.c           # 环形事件队列
+│  ├── proc_notify.c           # 进程创建/退出回调
+│  ├── reg_notify.c            # 注册表回调
+│  ├── minifilter_skeleton.c   # Minifilter 骨架
+│  ├── wfp_skeleton.c          # WFP 骨架
+│  ├── build_driver.cmd        # 驱动构建脚本
+│  └── edr_test_signing.cer    # 测试签名证书
+│
+├── iMonitorSDK/                 # 第三方 iMonitor SDK (可选)
+│  ├── inc/                     # SDK 头文件
+│  ├── sample/                  # 示例代码
+│  └── doc/                     # 文档
+│
 ├── rules/                       # 检测规则与威胁情报
-�?  ├── rules.json              # 主规则集
-�?  ├── SILVERFOX.md            # SilverFox 说明
-�?  ├── silverfox_ioc.json      # IOC 数据 v1
-�?  └── silverfox_ioc.v2.json   # IOC 数据 v2
-�?
+│  ├── rules.json              # 主规则集
+│  ├── SILVERFOX.md            # SilverFox 说明
+│  ├── silverfox_ioc.json      # IOC 数据 v1
+│  └── silverfox_ioc.v2.json   # IOC 数据 v2
+│
 ├── scripts/                     # 辅助脚本
-�?  ├── install_ghidra.ps1      # Ghidra 安装脚本
-�?  ├── run_auto_validation.ps1 # 自动化验证脚�?
-�?  └── fix_toolset_libs.ps1    # 工具库修复脚�?
-�?
+│  ├── install_ghidra.ps1      # Ghidra 安装脚本
+│  ├── run_auto_validation.ps1 # 自动化验证脚本
+│  └── fix_toolset_libs.ps1    # 工具库修复脚本
+│
 ├── tests/                       # 单元测试
-�?  ├── native_tests.cpp        # 主测试入�?
-�?  ├── silverfox_tests.cpp     # SilverFox 测试
-�?  ├── behavior_enricher_tests.cpp # 行为增强测试
-�?  ├── imonitor_mapping_tests.cpp  # iMonitor 映射测试
-�?  └── response_test_child.cpp # 响应测试子进�?
-�?
-├── tools/                       # 第三方工�?
-�?  ├── ghidra/                  # Ghidra 逆向分析平台
-�?  └── ghidra-mcp/              # Ghidra MCP 服务�?
-�?
+│  ├── native_tests.cpp        # 主测试入口
+│  ├── silverfox_tests.cpp     # SilverFox 测试
+│  ├── behavior_enricher_tests.cpp # 行为增强测试
+│  ├── imonitor_mapping_tests.cpp  # iMonitor 映射测试
+│  └── response_test_child.cpp # 响应测试子进程
+│
+├── tools/                       # 第三方工具
+│  ├── ghidra/                  # Ghidra 逆向分析平台
+│  └── ghidra-mcp/              # Ghidra MCP 服务端
+│
 ├── deploy/
-�?  └── deploy_to_vm.ps1        # VM 部署脚本
-�?
+│  └── deploy_to_vm.ps1        # VM 部署脚本
+│
 └── user/                        # 用户态代理源代码
-    ├── main.cpp                # 程序入口 + Agent �?
+    ├── main.cpp                # 程序入口 + Agent 核心
     ├── config.h/cpp            # 配置系统
-    ├── collector.h             # 采集器接�?
-    �?
+    ├── collector.h             # 采集器接口
+    │
     ├── event_bus.h/cpp         # 事件总线
     ├── rule_engine.h/cpp       # 规则引擎
     ├── alerter.h/cpp           # 告警输出
-    ├── reporter.h/cpp          # HTTP 上报�?
-    �?
-    ├── response_server.h/cpp   # 响应通道服务�?
+    ├── reporter.h/cpp          # HTTP 上报器
+    │
+    ├── response_server.h/cpp   # 响应通道服务端
     ├── response_actions.h/cpp  # 进程终止操作
     ├── quarantine_actions.h/cpp# 文件隔离操作
-    ├── auto_responder.h/cpp    # 自动响应�?
-    �?
+    ├── auto_responder.h/cpp    # 自动响应器
+    │
     ├── silverfox_detector.h/cpp# SilverFox 威胁检测器
-    ├── behavior_enricher.h/cpp # 行为增强�?
+    ├── behavior_enricher.h/cpp # 行为增强器
     ├── amsi_enricher.h/cpp     # AMSI 扫描增强
     ├── amsi_platform.h/cpp     # AMSI 平台抽象
-    ├── file_reputation.h/cpp   # 文件信誉检�?
-    �?
-    ├── collector_driver.cpp    # 内核驱动采集�?
+    ├── file_reputation.h/cpp   # 文件信誉检测
+    │
+    ├── collector_driver.cpp    # 内核驱动采集器
     ├── collector_proc_etw.cpp  # ETW 进程采集
     ├── collector_proc_poll.cpp # 轮询进程采集
     ├── collector_sysmon.cpp    # Sysmon 日志采集
-    ├── collector_imonitor.cpp  # iMonitor 采集�?
+    ├── collector_imonitor.cpp  # iMonitor 采集器
     ├── collector_imonitor_stub.cpp # iMonitor 存根
-    ├── collector_reg_watch.cpp # 注册表实时监�?
-    ├── collector_reg_baseline.cpp # 注册表基�?
+    ├── collector_reg_watch.cpp # 注册表实时监听
+    ├── collector_reg_baseline.cpp # 注册表基线
     ├── collector_file_fallback.cpp # 文件监控回退
     ├── collector_net_fallback.cpp  # 网络监控回退
     ├── collector_dns.cpp           # DNS ETW 采集
@@ -287,16 +323,16 @@ edr/
     ├── collector_wmi.cpp           # WMI 事件采集
     ├── collector_taskscheduler.cpp # 任务计划采集
     ├── collector_powershell.cpp    # PowerShell 日志采集
-    ├── collector_startup_watch.cpp # 启动项监�?
-    ├── collector_rat_analyzer.cpp  # RAT 分析�?
-    �?
+    ├── collector_startup_watch.cpp # 启动项监听
+    ├── collector_rat_analyzer.cpp  # RAT 分析器
+    │
     ├── sysmon_parser.h/cpp      # Sysmon XML 解析
     ├── security_log_parser.h/cpp # 安全日志解析
     ├── wmi_parser.h/cpp          # WMI 事件解析
     ├── taskscheduler_parser.h/cpp# 任务计划解析
     ├── powershell_parser.h/cpp   # PowerShell 日志解析
     ├── privilege_log_parser.h/cpp# 特权日志解析
-    �?
+    │
     ├── process_query.h/cpp       # 进程信息查询
     ├── json_lite.h               # 轻量 JSON 解析
     ├── xml_util.h                # XML 工具
@@ -309,7 +345,7 @@ edr/
 
 ### 4.1 Agent 主类 ([main.cpp](file:///c:/Users/111/edr/user/main.cpp))
 
-`Agent` 类是用户态代理的核心协调器，负责�?
+`Agent` 类是用户态代理的核心协调器，负责：
 
 - 加载配置文件和命令行参数
 - 初始化和启动各采集器
@@ -318,7 +354,7 @@ edr/
 - 管理告警输出、HTTP 上报和响应通道
 - 处理服务模式 (`--service`) 和控制台模式
 
-**关键成员函数**�?
+**关键成员函数**：
 
 | 函数 | 职责 |
 |------|------|
@@ -327,20 +363,23 @@ edr/
 
 ### 4.2 事件总线 ([event_bus.h](file:///c:/Users/111/edr/user/event_bus.h))
 
-`EventBus` 实现了一�?*有界单消费者队�?*，是所有事件的中央枢纽�?
+`EventBus` 实现了一个**有界单消费者队列**，是所有事件的中央枢纽。
 
-**设计特点**�?
-- 默认容量 8192 条事件，满时丢弃最旧事件并计数
+**设计特点**：
+- 双预算：默认 8192 条事件与 64 MiB 保留字节；任一上限触达时先淘汰最旧事件
+- 单事件默认上限 4 MiB；超限事件直接拒绝，且不淘汰队列中已有证据，分别计入 `byteEvicted` / `oversizedDropped`
+- 字节口径为入队事件的保留字符串与字段开销估算，`pendingBytes` 在入队、消费、淘汰、停机弃置路径同步扣减
+- `Configure(capacity, byteCapacity, maxEventBytes)` 只允许在 `Start` 前且队列为空时调用；默认构造/单参数构造保持兼容
 - 内置 `SemanticDeduplicator` 进行语义去重
 - 单消费者线程确保事件按顺序处理
-- 通过 `ISink` 接口向消费者分�?
+- 通过 `ISink` 接口向消费者分发
 
-**关键数据结构 - Event**�?
+**关键数据结构 - Event**：
 
 ```cpp
 struct Event {
     uint16_t type;              // EDR_EVT_* 事件类型
-    uint64_t ts100ns;           // FILETIME 时间�?(100ns单位)
+    uint64_t ts100ns;           // FILETIME 时间戳(100ns单位)
     uint32_t pid;                // 进程ID
     uint32_t ppid;               // 父进程ID
     uint32_t flags;              // EDR_FLAG_* 标志
@@ -352,22 +391,22 @@ struct Event {
 };
 ```
 
-### 4.3 事件分发�?([main.cpp](file:///c:/Users/111/edr/user/main.cpp#L39-L71) EventDispatchSink)
+### 4.3 事件分发层([main.cpp](file:///c:/Users/111/edr/user/main.cpp#L39-L71) EventDispatchSink)
 
 `EventDispatchSink` 实现 `ISink` 接口，是事件进入规则引擎前的最后一站：
 
-1. **AMSI 增强**：对符合条件的事件进�?AMSI 扫描
-2. **SilverFox 检�?*：威胁情�?IOC 匹配与行为关�?
-3. **行为增强**：父子进程链评分、LSASS 读取突发检�?
+1. **AMSI 增强**：对符合条件的事件进行 AMSI 扫描
+2. **SilverFox 检测**：威胁情报、IOC 匹配与行为关联
+3. **行为增强**：父子进程链评分、LSASS 读取突发检测
 4. **Reporter 输出**：归一化事件通过 HTTP 上报
-5. **规则评估**：将事件提交给规则引�?
+5. **规则评估**：将事件提交给规则引擎
 6. **分发延迟观测**：`OnEvent` 入口构造 `DispatchTimingScope`（RAII + QPC 计时），把整次 sink 调用耗时（含栈展开）记入 `DispatchTiming` 记账层，再经健康心跳 `dispatch` 组件暴露（双层设计、64 键预算与硬编码构造见附录 S.1）。
 
 ### 4.4 规则引擎 ([rule_engine.h](file:///c:/Users/111/edr/user/rule_engine.h))
 
-`RuleEngine` �?JSON 文件加载检测规则，并对每个事件评估所有规则�?
+`RuleEngine` 从 JSON 文件加载检测规则，并对每个事件评估所有规则。
 
-**规则格式**�?
+**规则格式**：
 
 ```json
 {
@@ -384,13 +423,13 @@ struct Event {
 }
 ```
 
-**支持的谓词操作符**�?
+**支持的谓词操作符**：
 - `eq` - 精确匹配
 - `contains` - 包含子串
-- `regex` - 正则匹配（支�?`(?i)` 不区分大小写�?
-- `not_regex` - 正则不匹�?
+- `regex` - 正则匹配（支持 `(?i)` 不区分大小写）
+- `not_regex` - 正则不匹配
 
-**条件逻辑**�?
+**条件逻辑**：
 - `condition: "all"` - 所有字段谓词都必须满足（默认）
 - `condition: "any"` - 任一字段谓词满足即可
 
@@ -408,40 +447,40 @@ mtime/大小相同，只要指纹变化也会重新解析；解析失败继续�
 
 ## 5. 关键类与函数
 
-### 5.1 采集器体�?
+### 5.1 采集器体系
 
-所有采集器实现 `ICollector` 接口�?
+所有采集器实现 `ICollector` 接口：
 
 ```cpp
 class ICollector {
 public:
     virtual ~ICollector() = default;
-    virtual bool Start(EventBus* bus) = 0;  // 返回false表示不可�?
+    virtual bool Start(EventBus* bus) = 0;  // 返回false表示不可用
     virtual void Stop() = 0;
 };
 ```
 
-**采集器清�?*�?
+**采集器清单**：
 
-| 采集�?| 源文�?| 数据�?| 默认启用 |
+| 采集器| 源文件| 数据源| 默认启用 |
 |--------|--------|--------|----------|
-| ProcEtwCollector | [collector_proc_etw.cpp](file:///c:/Users/111/edr/user/collector_proc_etw.cpp) | ETW Kernel-Process | �?|
-| ProcPollCollector | [collector_proc_poll.cpp](file:///c:/Users/111/edr/user/collector_proc_poll.cpp) | CreateToolhelp32Snapshot 轮询 | �?回退) |
-| SysmonCollector | [collector_sysmon.cpp](file:///c:/Users/111/edr/user/collector_sysmon.cpp) | Sysmon Operational 日志 | �?|
-| DriverCollector | [collector_driver.cpp](file:///c:/Users/111/edr/user/collector_driver.cpp) | edrdrv.sys IOCTL | �?|
-| IMonitorCollector | [collector_imonitor.cpp](file:///c:/Users/111/edr/user/collector_imonitor.cpp) | iMonitorSDK | �?|
-| RegWatchCollector | [collector_reg_watch.cpp](file:///c:/Users/111/edr/user/collector_reg_watch.cpp) | RegNotifyChangeKeyValue | �?|
-| RegBaselineCollector | [collector_reg_baseline.cpp](file:///c:/Users/111/edr/user/collector_reg_baseline.cpp) | 注册表定期对�?| �?|
-| SecurityLogCollector | [collector_security_log.cpp](file:///c:/Users/111/edr/user/collector_security_log.cpp) | Security 事件日志 | �?|
-| WmiCollector | [collector_wmi.cpp](file:///c:/Users/111/edr/user/collector_wmi.cpp) | WMI 事件日志 | �?|
-| TaskSchedulerCollector | [collector_taskscheduler.cpp](file:///c:/Users/111/edr/user/collector_taskscheduler.cpp) | TaskScheduler 日志 | �?|
-| PowerShellCollector | [collector_powershell.cpp](file:///c:/Users/111/edr/user/collector_powershell.cpp) | PowerShell Operational 日志 | �?|
-| StartupWatchCollector | [collector_startup_watch.cpp](file:///c:/Users/111/edr/user/collector_startup_watch.cpp) | ReadDirectoryChangesW | �?|
-| ImageLoadCollector | [collector_image_load.cpp](file:///c:/Users/111/edr/user/collector_image_load.cpp) | ETW ImageLoad | �?|
-| PrivilegeCollector | [collector_privilege.cpp](file:///c:/Users/111/edr/user/collector_privilege.cpp) | 安全日志特权事件 | �?|
-| DnsEtwCollector | [collector_dns.cpp](file:///c:/Users/111/edr/user/collector_dns.cpp) | DNS Client ETW | �?|
-| FileFallbackCollector | [collector_file_fallback.cpp](file:///c:/Users/111/edr/user/collector_file_fallback.cpp) | ReadDirectoryChangesW | �?|
-| NetFallbackCollector | [collector_net_fallback.cpp](file:///c:/Users/111/edr/user/collector_net_fallback.cpp) | GetTcpTable2 轮询 | �?|
+| ProcEtwCollector | [collector_proc_etw.cpp](file:///c:/Users/111/edr/user/collector_proc_etw.cpp) | ETW Kernel-Process | 是 |
+| ProcPollCollector | [collector_proc_poll.cpp](file:///c:/Users/111/edr/user/collector_proc_poll.cpp) | CreateToolhelp32Snapshot 轮询 | 是(回退) |
+| SysmonCollector | [collector_sysmon.cpp](file:///c:/Users/111/edr/user/collector_sysmon.cpp) | Sysmon Operational 日志 | 否 |
+| DriverCollector | [collector_driver.cpp](file:///c:/Users/111/edr/user/collector_driver.cpp) | edrdrv.sys IOCTL | 是 |
+| IMonitorCollector | [collector_imonitor.cpp](file:///c:/Users/111/edr/user/collector_imonitor.cpp) | iMonitorSDK | 否 |
+| RegWatchCollector | [collector_reg_watch.cpp](file:///c:/Users/111/edr/user/collector_reg_watch.cpp) | RegNotifyChangeKeyValue | 是 |
+| RegBaselineCollector | [collector_reg_baseline.cpp](file:///c:/Users/111/edr/user/collector_reg_baseline.cpp) | 注册表定期对比 | 否 |
+| SecurityLogCollector | [collector_security_log.cpp](file:///c:/Users/111/edr/user/collector_security_log.cpp) | Security 事件日志 | 否 |
+| WmiCollector | [collector_wmi.cpp](file:///c:/Users/111/edr/user/collector_wmi.cpp) | WMI 事件日志 | 否 |
+| TaskSchedulerCollector | [collector_taskscheduler.cpp](file:///c:/Users/111/edr/user/collector_taskscheduler.cpp) | TaskScheduler 日志 | 否 |
+| PowerShellCollector | [collector_powershell.cpp](file:///c:/Users/111/edr/user/collector_powershell.cpp) | PowerShell Operational 日志 | 否 |
+| StartupWatchCollector | [collector_startup_watch.cpp](file:///c:/Users/111/edr/user/collector_startup_watch.cpp) | ReadDirectoryChangesW | 否 |
+| ImageLoadCollector | [collector_image_load.cpp](file:///c:/Users/111/edr/user/collector_image_load.cpp) | ETW ImageLoad | 否 |
+| PrivilegeCollector | [collector_privilege.cpp](file:///c:/Users/111/edr/user/collector_privilege.cpp) | 安全日志特权事件 | 否 |
+| DnsEtwCollector | [collector_dns.cpp](file:///c:/Users/111/edr/user/collector_dns.cpp) | DNS Client ETW | 否 |
+| FileFallbackCollector | [collector_file_fallback.cpp](file:///c:/Users/111/edr/user/collector_file_fallback.cpp) | ReadDirectoryChangesW | 否 |
+| NetFallbackCollector | [collector_net_fallback.cpp](file:///c:/Users/111/edr/user/collector_net_fallback.cpp) | GetTcpTable2 轮询 | 是 |
 
 ### 5.1.1 账户、共享、监听、防火墙与 FIM 轮询
 
@@ -471,16 +510,16 @@ public:
 
 ### 5.2 Alerter ([alerter.h](file:///c:/Users/111/edr/user/alerter.h))
 
-告警输出模块，支持双通道输出�?
+告警输出模块，支持双通道输出。
 
-- **本地 JSONL 文件**：`alerts.jsonl`，每行一�?JSON 告警
-- **Windows 事件日志**：源�?"EDR-Agent"，事�?ID 1001/1002
+- **本地 JSONL 文件**：`alerts.jsonl`，每行一个 JSON 告警
+- **Windows 事件日志**：源为 "EDR-Agent"，事件 ID 1001/1002
 
-**关键函数**�?
+**关键函数**：
 - `OnAlert(const Alert&)` - 处理单个告警
 - `Redact(const std::string&)` - 敏感信息脱敏
-- `AlertToJsonLine(alert, redact)` - 告警序列�?
-- `EventToJsonLine(event, redact)` - 事件序列�?
+- `AlertToJsonLine(alert, redact)` - 告警序列化
+- `EventToJsonLine(event, redact)` - 事件序列化
 
 启动时按 JSONL 顺序校验已有链：序号连续、`chain_prev`、载荷稳定 JSON 的
 SHA-256 与 `chain_hash` 必须一致，解析错误和没有换行的断尾会拒绝打开。连续
@@ -490,12 +529,12 @@ SHA-256 与 `chain_hash` 必须一致，解析错误和没有换行的断尾会�
 
 ### 5.3 Reporter ([reporter.h](file:///c:/Users/111/edr/user/reporter.h))
 
-可选的 HTTP 上报模块（默认关闭）�?
+可选的 HTTP 上报模块（默认关闭）。
 
-- 使用 WinHTTP 发�?POST 请求
-- 5 秒超时，指数退避（1s �?60s�?
-- 本地缓存最�?1000 条，溢出丢弃
-- 通过 `x-api-key` 请求头认�?
+- 使用 WinHTTP 发送 POST 请求
+- 5 秒超时，指数退避（1s → 60s）
+- 本地缓存最多 1000 条，溢出丢弃
+- 通过 `x-api-key` 请求头认证
 - `DroppedCount()` 与 `QueuedCount()` 提供线程安全只读指标；`HealthHeartbeat`
   输出 `reporter_queued` / `reporter_dropped`，只用于观测，不参与检测或响应。
 
@@ -503,15 +542,15 @@ SHA-256 与 `chain_hash` 必须一致，解析错误和没有换行的断尾会�
 
 经过认证的本地响应通道服务器：
 
-**安全机制**�?
-- 仅监听本地命名管道（默认 `\\.\pipe\edr-response-v1`�?
-- 仅允�?SYSTEM �?Administrators 组客户端连接
+**安全机制**：
+- 仅监听本地命名管道（默认 `\\.\pipe\edr-response-v1`）
+- 仅允许 SYSTEM 或 Administrators 组客户端连接
 - HMAC-SHA256 消息认证
-- 独立的响应命令密钥（base64，≥32字节�?
+- 独立的响应命令密钥（base64，≥32字节）
 - 重放保护
 
-**支持的操�?*�?
-- `Readiness` - 检查通道就绪状�?
+**支持的操作**：
+- `Readiness` - 检查通道就绪状态
 - `Terminate` - 进程终止
 - `Quarantine` - 文件隔离
 
@@ -519,38 +558,38 @@ SHA-256 与 `chain_hash` 必须一致，解析错误和没有换行的断尾会�
 
 检测即处置（Terminate-on-detection）模块：
 
-**工作流程**�?
-1. 规则匹配产生 `action: "terminate"` 的告�?
-2. AutoResponder 将告警入队（容量 64�?
+**工作流程**：
+1. 规则匹配产生 `action: "terminate"` 的告警
+2. AutoResponder 将告警入队（容量 64）
 3. 专用工作线程异步执行终止
-4. 每个决策产生后续告警，包�?`auto_response_status` 等字�?
+4. 每个决策产生后续告警，包含 `auto_response_status` 等字段
 
-**限流机制**�?
-- 最小触发严重级别（默认 `high`�?
-- 每分钟最多执行次数（默认 4�?
-- 支持进程树终止和挂起后终�?
+**限流机制**：
+- 最小触发严重级别（默认 `high`）
+- 每分钟最多执行次数（默认 4）
+- 支持进程树终止和挂起后终止
 
 ### 5.6 SilverFoxDetector ([silverfox_detector.h](file:///c:/Users/111/edr/user/silverfox_detector.h))
 
-威胁情报关联与行为检测器�?
+威胁情报关联与行为检测器：
 
-- 支持 IOC 类型：SHA-256、证�?SHA-256、域名、IPv4
-- 进程级状态跟踪，时间窗口关联（默�?600 秒）
-- 为事件添�?`silverfox_*` 系列字段
+- 支持 IOC 类型：SHA-256、证书 SHA-256、域名、IPv4
+- 进程级状态跟踪，时间窗口关联（默认600 秒）
+- 为事件添加 `silverfox_*` 系列字段
 
 ### 5.7 BehaviorEnricher ([behavior_enricher.h](file:///c:/Users/111/edr/user/behavior_enricher.h))
 
-事件行为增强模块�?
+事件行为增强模块：
 
-**PROCESS_START 增强**�?
-- 父子进程对频率统计（罕见�?+25，首次见 +10�?
-- 特定组合加权（浏览器启动 PowerShell +60�?
-- 用户可写目录启动（Temp/AppData �?+15�?
-- 输出 `chain_score`�?-100）和 `chain_reasons`
+**PROCESS_START 增强**：
+- 父子进程对频率统计（罕见 +25，首次见 +10）
+- 特定组合加权（浏览器启动 PowerShell +60）
+- 用户可写目录启动（Temp/AppData +15）
+- 输出 `chain_score`（-100）和 `chain_reasons`
 
-**PROCESS_READ 增强**�?
+**PROCESS_READ 增强**：
 - LSASS 进程读取突发检测（默认 60 秒窗口，4MB 阈值）
-- 输出 `lsass_read_burst_bytes` �?`lsass_read_burst_count`
+- 输出 `lsass_read_burst_bytes` 和 `lsass_read_burst_count`
 
 ---
 
@@ -558,13 +597,13 @@ SHA-256 与 `chain_hash` 必须一致，解析错误和没有换行的断尾会�
 
 ### 6.1 事件类型定义
 
-事件类型常量定义�?[edr_event.h](file:///c:/Users/111/edr/common/edr_event.h#L30-L76)�?
+事件类型常量定义见 [edr_event.h](file:///c:/Users/111/edr/common/edr_event.h#L30-L76)。
 
-| 常量 | �?| 含义 |
+| 常量 | 值 | 含义 |
 |------|----|------|
 | `EDR_EVT_PROCESS_START` | 1 | 进程创建 |
-| `EDR_EVT_PROCESS_STOP` | 2 | 进程退�?|
-| `EDR_EVT_REG_WRITE` | 3 | 注册表写�?|
+| `EDR_EVT_PROCESS_STOP` | 2 | 进程退出 |
+| `EDR_EVT_REG_WRITE` | 3 | 注册表写入 |
 | `EDR_EVT_FILE_CREATE` | 4 | 文件创建 |
 | `EDR_EVT_NET_CONNECT` | 5 | 网络连接 |
 | `EDR_EVT_STATS` | 6 | 统计信息 |
@@ -582,14 +621,14 @@ SHA-256 与 `chain_hash` 必须一致，解析错误和没有换行的断尾会�
 | `EDR_EVT_PROCESS_READ` | 18 | 进程内存读取 |
 | `EDR_EVT_FILE_READ` | 19 | 文件读取 |
 | `EDR_EVT_APC_INJECT` | 20 | APC 注入 |
-| `EDR_EVT_CONTEXT_CHANGE` | 21 | 线程上下文更�?|
-| `EDR_EVT_MEMORY_WRITE` | 22 | 跨进程内存写�?|
+| `EDR_EVT_CONTEXT_CHANGE` | 21 | 线程上下文更新 |
+| `EDR_EVT_MEMORY_WRITE` | 22 | 跨进程内存写入 |
 | `EDR_EVT_FILE_DELETE` | 23 | 文件删除 |
 | `EDR_EVT_USB_DEVICE` | 24 | USB 设备 |
-| `EDR_EVT_NET_LISTENER` | 25 | 网络监听�?|
+| `EDR_EVT_NET_LISTENER` | 25 | 网络监听器 |
 | `EDR_EVT_SERVICE_CHANGE` | 26 | 服务变更 |
 | `EDR_EVT_CRITICAL_PROCESS` | 27 | 关键进程 |
-| `EDR_EVT_FILE_INTEGRITY` | 28 | 文件完整�?|
+| `EDR_EVT_FILE_INTEGRITY` | 28 | 文件完整性 |
 | `EDR_EVT_SHARE_CHANGE` | 29 | 共享变更 |
 | `EDR_EVT_BLOCK` | 30 | 阻断审计 |
 | `EDR_EVT_DEFENDER` | 31 | Defender 事件 |
@@ -599,26 +638,26 @@ SHA-256 与 `chain_hash` 必须一致，解析错误和没有换行的断尾会�
 | `EDR_EVT_SERVICE_START_HOOK` | 35 | 服务启动钩子 |
 | `EDR_EVT_SERVICE_CONFIG_CHANGE` | 36 | 服务配置变更 |
 | `EDR_EVT_CO_INSTANCE` | 37 | COM 实例 |
-| `EDR_EVT_SECTION_MAP` | 38 | 节映�?|
+| `EDR_EVT_SECTION_MAP` | 38 | 节映射 |
 | `EDR_EVT_HANDLE_DUPLICATE` | 39 | 句柄复制 |
 | `EDR_EVT_INPUT_SIMULATION` | 40 | 输入模拟 |
 | `EDR_EVT_SYSTEM_SHUTDOWN` | 41 | 系统关机 |
 | `EDR_EVT_SYSTEM_TIME_CHANGE` | 42 | 系统时间变更 |
-| `EDR_EVT_CLIPBOARD_ACCESS` | 43 | 剪贴板访�?|
+| `EDR_EVT_CLIPBOARD_ACCESS` | 43 | 剪贴板访问 |
 | `EDR_EVT_WALLPAPER_CHANGE` | 44 | 壁纸更改 |
-| `EDR_EVT_CAMERA_ACCESS` | 45 | 摄像头访�?|
+| `EDR_EVT_CAMERA_ACCESS` | 45 | 摄像头访问 |
 | `EDR_EVT_KEYLOGGER` | 46 | 键盘记录 |
 | `EDR_EVT_POWERSHELL_HOOK` | 47 | PowerShell 钩子 |
 
-### 6.2 事件字段�?
+### 6.2 事件字段表
 
-`event_bus.h` �?`field` 命名空间定义了所有标准字段键常量�?70+ 个），分类如下：
+`event_bus.h` 从 `field` 命名空间定义了所有标准字段键常量（70+ 个），分类如下：
 
 - **基础字段**：`type`, `pid`, `ppid`, `image`, `command_line`, `parent_image`
 - **文件系统**：`file_path`, `file_action`, `target_path`
 - **网络**：`dst_ip`, `dst_port`, `src_ip`, `src_port`, `protocol`
 - **新增采集事件字段**：账户事件 `account_name` / `account_action` / `account_type` / `account_enabled` / `account_full_name` / `group_name` / `group_action` / `group_member` / `group_member_domain`；账户检测结果 `local_account_score` / `local_account_signals` / `local_account_verdict`；共享事件 `share_action` / `share_name` / `share_path` / `share_type` / `share_remark`；防火墙事件 `firewall_action` / `firewall_rule_name` / `firewall_dir` / `firewall_rule_action` / `firewall_protocol` / `firewall_local_port` / `firewall_remote_port` / `firewall_app` / `firewall_service` / `firewall_enabled`；FIM 事件 `fim_action` / `fim_path` / `fim_size` / `fim_sha256` / `fim_baseline`；监听事件 `listener_action` / `listener_ip` / `listener_port` / `listener_protocol` / `listener.address_family` / `listener_pid` / `listener_process`。FIM 动作为 `added`、`removed`、`modified`。规范键名以 `user/event_bus.h` 的 `field` 常量为准。
-- **注册�?*：`reg_key`, `reg_value`, `reg_operation`, `reg_old_target`, `reg_new_target`
+- **注册表**：`reg_key`, `reg_value`, `reg_operation`, `reg_old_target`, `reg_new_target`
 - **Sysmon**：`sysmon_event_id`, `sysmon_version`, `sysmon_rule_name`
 - **Sysmon 25 进程映像篡改**：用户态事件 `PROCESS_TAMPERING`（59），保留 `process_tampering_type`、Image、有效 PID 和可用的 ProcessGuid；事件时间不是进程创建时间。`SysmonSubscriptionQuery()` 是生产采集与测试共用的订阅查询，原有四个可选事件开关继续独立生效。分发统一调用 `ProcessTreeBuilder::Observe()`；类型 59 没有父进程证据，不覆盖已有祖先和映像，也不创建未知 PID 的根记录，其他事件保留原有更新行为。EDR-524 仅告警，T1055.012 为调查关联，不把每种 Type 都断言为 hollowing。
 - **Defender ASR**：1121/1122/1129 分别映射 `ASR_BLOCKED` / `ASR_AUDITED` / `ASR_WARN_BYPASSED`，沿用 `DEFENDER`（31）。`asr_rule_id` 保存原始 ID，`detection_path/process_name/detection_user` 保存原生上下文；System/Execution PID 只填 `defender_provider_pid`，不填事件 PID 或身份。`DefenderSubscriptionQuery()` 共用原采集与测试；EDR-521/522/523 要求来源、ID、操作和完整 GUID，分别 high/alert、low/log、medium/alert。GUID 缺失的事件仍可采集，不生成虚构指标，也不命中这三条规则。
@@ -630,51 +669,51 @@ SHA-256 与 `chain_hash` 必须一致，解析错误和没有换行的断尾会�
 - **PowerShell**：`script_block_text`, `script_block_id`, `script_path`
 - **文件信誉**：`sha256`, `signature_status`, `signer_subject`, `signer_issuer`
 - **行为增强**：`chain_score`, `chain_reasons`, `lsass_read_burst_bytes`, `lsass_read_burst_count`
-- **C2 信标检�?*：`c2_beacon_score, c2_beacon_repeat_connections, c2_beacon_destinations, c2_beacon_window_seconds (C2BeaconDetector, opt-in, �?README New Detection Capabilities)
+- **C2 信标检测**：`c2_beacon_score, c2_beacon_repeat_connections, c2_beacon_destinations, c2_beacon_window_seconds (C2BeaconDetector, opt-in, 见 README New Detection Capabilities)`
 - **勒索批量文件**：`bulk_file_score, bulk_file_count, bulk_file_extensions, bulk_file_window_seconds (RansomBurstDetector, opt-in)
 - **SilverFox**：`silverfox_family`, `silverfox_score`, `silverfox_confidence`, `silverfox_signals`
 - **自动响应**：`auto_response_status`, `auto_response_request_id`, `auto_response_mode`
 - **浏览器扩展持久化**：`browser_extension_score`, `browser_extension_verdict`, `browser_extension_signals`, `browser_extension_evidence`
 - **MITRE ATT&CK**：`mitre_attack`, `mitre_tactic`
 
-### 6.3 内核-用户态事件协�?
+### 6.3 内核-用户态事件协议
 
-内核驱动与用户态之间通过 [edr_event.h](file:///c:/Users/111/edr/common/edr_event.h) 定义的线格式通信�?
+内核驱动与用户态之间通过 [edr_event.h](file:///c:/Users/111/edr/common/edr_event.h) 定义的线格式通信。
 
 ```
-┌─────────────────────────────────�?
-�?      EDR_EVENT_HEADER (36B)    �?
-├─────────────────────────────────�?
-�?magic (4B) = "EDDR"             �?
-�?version (2B) = 1                 �?
-�?type (2B) = EDR_EVT_*            �?
-�?length (4B) = 总长(含头)         �?
-�?ts_100ns (8B) = FILETIME 时间�? �?
-�?pid (4B)                          �?
-�?ppid (4B)                         �?
-�?flags (4B)                        �?
-�?reserved (4B)                     �?
-├─────────────────────────────────�?
-�?   EDR_TLV_HEADER (4B) × N       �?
-├─────────────────────────────────�?
-�?tag (2B) | len (2B) | value      �?
-└─────────────────────────────────�?
+┌─────────────────────────────────┐
+│      EDR_EVENT_HEADER (36B)     │
+├─────────────────────────────────┤
+│magic (4B) = "EDDR"              │
+│version (2B) = 1                 │
+│type (2B) = EDR_EVT_*            │
+│length (4B) = 总长(含头)         │
+│ts_100ns (8B) = FILETIME 时间戳  │
+│pid (4B)                         │
+│ppid (4B)                        │
+│flags (4B)                       │
+│reserved (4B)                    │
+├─────────────────────────────────┤
+│   EDR_TLV_HEADER (4B) × N       │
+├─────────────────────────────────┤
+│tag (2B) | len (2B) | value      │
+└─────────────────────────────────┘
 ```
 
-**TLV 标签**�?
+**TLV 标签**：
 - `EDR_TAG_IMAGE` (1) - 进程镜像路径 (UTF-16LE)
-- `EDR_TAG_COMMAND_LINE` (2) - 命令�?(UTF-16LE)
-- `EDR_TAG_PARENT_IMAGE` (3) - 父进程镜�?(UTF-16LE)
+- `EDR_TAG_COMMAND_LINE` (2) - 命令行(UTF-16LE)
+- `EDR_TAG_PARENT_IMAGE` (3) - 父进程镜像(UTF-16LE)
 - `EDR_TAG_SHA256` (4) - SHA-256 哈希 (十六进制 ASCII)
 - `EDR_TAG_FILE_PATH` (5) - 文件路径 (UTF-16LE)
 - `EDR_TAG_DST_IP` (6) - 目标 IP (ASCII)
 - `EDR_TAG_DST_PORT` (7) - 目标端口 (u16)
 - `EDR_TAG_REG_KEY` (8) - 注册表键 (UTF-16LE)
-- `EDR_TAG_REG_VALUE` (9) - 注册表�?(UTF-16LE)
+- `EDR_TAG_REG_VALUE` (9) - 注册表值(UTF-16LE)
 
 ---
 
-## 7. 检测规则引�?
+## 7. 检测规则引擎
 
 ### 7.1 规则分类
 
@@ -682,114 +721,114 @@ SHA-256 与 `chain_hash` 必须一致，解析错误和没有换行的断尾会�
 
 | 规则范围 | 示例 ID | 描述 |
 |----------|---------|------|
-| **执行** | EDR-001 ~ EDR-003 | PowerShell、编码命令、脚本宿�?|
-| **持久�?* | EDR-032 ~ EDR-038, EDR-069, EDR-070 | 计划任务、启动目录、注册表 Run、IFEO、Winlogon |
+| **执行** | EDR-001 ~ EDR-003 | PowerShell、编码命令、脚本宿主 |
+| **持久化** | EDR-032 ~ EDR-038, EDR-069, EDR-070 | 计划任务、启动目录、注册表 Run、IFEO、Winlogon |
 | **凭据访问** | EDR-008, EDR-060 ~ EDR-063, EDR-073 | LSASS 内存读取、SAM/SECURITY/SYSTEM hive 读取、转储工具命令行 |
 | **进程注入** | EDR-052 ~ EDR-059, EDR-064 ~ EDR-068 | 远程线程、APC 注入、上下文劫持、内存写入、跨进程访问 |
 | **防御规避** | EDR-075 ~ EDR-078 | 系统还原禁用、防火墙服务禁用、netsh 关闭、Defender 实时保护关闭 |
-| **PowerShell** | EDR-049 ~ EDR-051 | 网络下载、AMSI 篡改、反�?注入基元 |
+| **PowerShell** | EDR-049 ~ EDR-051 | 网络下载、AMSI 篡改、反射注入基元 |
 | **BITS** | EDR-071, EDR-072 | bitsadmin 下载、BITS 目录文件 |
-| **高权限计划任�?* | EDR-079 | SYSTEM/HIGHEST 权限计划任务 |
-| **浏览器衍�?* | EDR-080 | 浏览器启�?PowerShell |
-| **行为链评�?* | EDR-081 | 基于 chain_score 的综合评�?|
+| **高权限计划任务** | EDR-079 | SYSTEM/HIGHEST 权限计划任务 |
+| **浏览器衍生** | EDR-080 | 浏览器启动 PowerShell |
+| **行为链评分** | EDR-081 | 基于 chain_score 的综合评分 |
 | **混淆检测** | EDR-411 / EDR-412 / EDR-513 | PROCESS_START / POWERSHELL_SCRIPT 的结构性证据分开告警；Base64/高熵/符号统计证据由 EDR-513 低级别记录，T1027 / T1027.001 |
 
 ### 7.2 规则执行流程
 
 ```
 Event 到达 RuleEngine::OnEvent()
-    �?
-    ├── 遍历所�?Rule
-    �?    �?
-    �?    ├── 遍历 Rule 的所�?FieldPredicate
-    �?    �?    �?
-    �?    �?    ├── 检查事件是否包含该字段
-    �?    �?    �?  └── 不包�?�?该谓�?= false
-    �?    �?    └── 字段存在 �?按操作符评估
-    �?    �?          ├── eq: 精确字符串比�?
-    �?    �?          ├── contains: std::string::find
-    �?    �?          ├── regex: std::regex_match
-    �?    �?          └── not_regex: !std::regex_match
-    �?    �?
-    �?    ├── 谓词合并 (condition=all/any)
-    �?    �?
-    �?    └── 规则匹配 �?创建 Alert 对象
-    �?
-    └── 调用 AlertCallback (�?Agent 注册)
-          �?
-          ├── Alerter::OnAlert() �?本地文件 + 事件日志
-          ├── Reporter::Enqueue() �?HTTP 上报
-          └── action == "terminate" �?AutoResponder::Enqueue()
+    │
+    ├── 遍历所有 Rule
+    │    │
+    │    ├── 遍历 Rule 的所有 FieldPredicate
+    │    │    │
+    │    │    ├── 检查事件是否包含该字段
+    │    │    │  └── 不包含 → 该谓词 = false
+    │    │    └── 字段存在 → 按操作符评估
+    │    │          ├── eq: 精确字符串比较
+    │    │          ├── contains: std::string::find
+    │    │          ├── regex: std::regex_match
+    │    │          └── not_regex: !std::regex_match
+    │    │
+    │    ├── 谓词合并 (condition=all/any)
+    │    │
+    │    └── 规则匹配 → 创建 Alert 对象
+    │
+    └── 调用 AlertCallback (由 Agent 注册)
+          │
+          ├── Alerter::OnAlert() → 本地文件 + 事件日志
+          ├── Reporter::Enqueue() → HTTP 上报
+          └── action == "terminate" → AutoResponder::Enqueue()
 ```
 
 ---
 
-## 8. 响应与处置系�?
+## 8. 响应与处置系统
 
 ### 8.1 响应架构
 
 ```
-控制�?(Node.js)                         代理 (edr.exe)
-     �? HTTP REST API                        �?
-     �? (EDR_ADMIN_API_KEY)                  �?
-     �?                                       �?
-  dryRunResponse()                            �?
-     �?                                       �?
-     ├── EDR_ENABLE_PROCESS_TERMINATION=true �?
-     �?    �?                                 �?
-     �?    └── ResponseClient (命名管道) ────┼──�?ResponseServer
-     �?                                       �?     �?
-     �?                                       �?     ├── HMAC 认证
-     �?                                       �?     ├── 客户�?token 检�?
-     �?                                       �?     ├── 管道 ACL (SYSTEM/Admin)
-     �?                                       �?     �?
-     �?                                       �?     ├── ResponseActionExecutor
-     �?                                       �?     �?    ├── 身份验证 (pid@create-time)
-     �?                                       �?     �?    ├── 目标策略检�?
-     �?                                       �?     �?    �?  ├── 拒绝系统进程
-     �?                                       �?     �?    �?  ├── 拒绝服务进程
-     �?                                       �?     �?    �?  ├── 拒绝关键进程
-     �?                                       �?     �?    �?  ├── 拒绝受保护进�?
-     �?                                       �?     �?    �?  ├── 拒绝会话0进程
-     �?                                       �?     �?    �?  ├── 拒绝黑名单进�?
-     �?                                       �?     �?    �?  └── 拒绝当前进程/同镜�?
-     �?                                       �?     �?    ├── 审计记录 (attempt �?outcome)
-     �?                                       �?     �?    └── TerminateProcess()
-     �?                                       �?     �?
-     �?                                       �?     └── QuarantineActionExecutor
-     �?                                       �?           ├── 路径验证
-     �?                                       �?           �?  ├── 拒绝 UNC/设备/相对路径
-     �?                                       �?           �?  ├── 拒绝目录/重解析点
-     �?                                       �?           �?  ├── 拒绝系统/应用目录
-     �?                                       �?           �?  └── 仅允许本地固定卷
-     �?                                       �?           ├── SHA-256 哈希
-     �?                                       �?           ├── 同卷原子移动
-     �?                                       �?           ├── DACL 保护 (SYSTEM/Admin only)
-     �?                                       �?           └── JSON 元数�?sidecar
-     �?                                       �?
-     └── 否则 �?仅本�?dry-run 审计日志
+控制台 (Node.js)                         代理 (edr.exe)
+     │ HTTP REST API                        │
+     │ (EDR_ADMIN_API_KEY)                  │
+     │                                       │
+  dryRunResponse()                            │
+     │                                       │
+     ├── EDR_ENABLE_PROCESS_TERMINATION=true 时
+     │    │                                 │
+     │    └── ResponseClient (命名管道) ────┼───ResponseServer
+     │                                       │     │
+     │                                       │     ├── HMAC 认证
+     │                                       │     ├── 客户端 token 检查
+     │                                       │     ├── 管道 ACL (SYSTEM/Admin)
+     │                                       │     │
+     │                                       │     ├── ResponseActionExecutor
+     │                                       │     │    ├── 身份验证 (pid@create-time)
+     │                                       │     │    ├── 目标策略检查
+     │                                       │     │    │  ├── 拒绝系统进程
+     │                                       │     │    │  ├── 拒绝服务进程
+     │                                       │     │    │  ├── 拒绝关键进程
+     │                                       │     │    │  ├── 拒绝受保护进程
+     │                                       │     │    │  ├── 拒绝会话0进程
+     │                                       │     │    │  ├── 拒绝黑名单进程
+     │                                       │     │    │  └── 拒绝当前进程/同镜像
+     │                                       │     │    ├── 审计记录 (attempt → outcome)
+     │                                       │     │    └── TerminateProcess()
+     │                                       │     │
+     │                                       │     └── QuarantineActionExecutor
+     │                                       │           ├── 路径验证
+     │                                       │           │  ├── 拒绝 UNC/设备/相对路径
+     │                                       │           │  ├── 拒绝目录/重解析点
+     │                                       │           │  ├── 拒绝系统/应用目录
+     │                                       │           │  └── 仅允许本地固定卷
+     │                                       │           ├── SHA-256 哈希
+     │                                       │           ├── 同卷原子移动
+     │                                       │           ├── DACL 保护 (SYSTEM/Admin only)
+     │                                       │           └── JSON 元数据 sidecar
+     │                                       │
+     └── 否则 → 仅本地 dry-run 审计日志
 ```
 
 ### 8.2 进程终止策略
 
 `ResponseActionExecutor` 强制执行严格的目标验证：
 
-**拒绝列表（无覆盖�?*�?
+**拒绝列表（无覆盖）**：
 - 系统进程：PID 0 (Idle), PID 4 (System)
-- 关键进程：标记为 critical 的进�?
+- 关键进程：标记为 critical 的进程
 - 受保护进程：具有 Protected Process 标志
 - 会话 0 进程
 - 特定黑名单：`svchost.exe`, `csrss.exe`, `wininit.exe`, `winlogon.exe`, `services.exe`, `lsass.exe`, `smss.exe`
 - 当前进程和同镜像进程
 
-**所需的精确身�?*�?
-- `pid` + `createTime100ns`�?00ns FILETIME 格式的进程创建时间）
+**所需的精确身份**：
+- `pid` + `createTime100ns`（100ns FILETIME 格式的进程创建时间）
 - 执行前后双重校验创建时间
 
-**树终�?*�?
-- 可选的子进程递归终止（`maxTreeSize`: 4-64�?
-- 先挂起再终止（`suspendBeforeTerminate`�?
-- 每个子节点独立应用策略检�?
+**树终止**：
+- 可选的子进程递归终止（`maxTreeSize`: 4-64）
+- 先挂起再终止（`suspendBeforeTerminate`）
+- 每个子节点独立应用策略检查
 
 ### 8.3 文件隔离机制
 
@@ -805,16 +844,16 @@ Event 到达 RuleEngine::OnEvent()
 
 `QuarantineActionExecutor` 实现安全的文件隔离：
 
-**隔离流程**�?
+**隔离流程**：
 1. 验证路径：本地固定卷、常规文件、非保护目录
-2. 打开文件句柄，计�?SHA-256
-3. 验证文件大小 �?`quarantine_max_file_bytes`（默�?256MB�?
+2. 打开文件句柄，计算 SHA-256
+3. 验证文件大小 ≤ `quarantine_max_file_bytes`（默认 256MB）
 4. 写入审计 attempt 记录
-5. 同卷原子移动到隔离目录（`MoveFileEx`�?
+5. 同卷原子移动到隔离目录（`MoveFileEx`）
 6. 目标文件命名：`<sha256>.quarantined`
-7. 设置保护 DACL（仅 SYSTEM �?Administrators�?
-8. 创建 sidecar：`<sha256>.json` 含原始路径、哈希、时间戳、原因、请�?ID
-9. 如任何步骤失败，尽力回滚并如实记录状�?
+7. 设置保护 DACL（仅 SYSTEM 或 Administrators）
+8. 创建 sidecar：`<sha256>.json` 含原始路径、哈希、时间戳、原因、请求 ID
+9. 如任何步骤失败，尽力回滚并如实记录状态
 
 ---
 
@@ -822,99 +861,99 @@ Event 到达 RuleEngine::OnEvent()
 
 ### 9.1 驱动架构
 
-驱动程序 `edrdrv.sys` 是一个传�?WDM 风格�?NT 驱动（非 KMDF）：
+驱动程序 `edrdrv.sys` 是一个传统 WDM 风格的 NT 驱动（非 KMDF）：
 
 ```
-┌─────────────────────────────────────────────────────�?
-�?                   edrdrv.sys                         �?
-├─────────────────────────────────────────────────────�?
-�? DriverEntry()                                        �?
-�?   ├── EdrCreateDevice()  �?创建 \Device\edrdrv    �?
-�?   �?                     �?创建 \DosDevices\edrdrv  �?
-�?   ├── EdrQueueInit()      �?初始化环形队�?         �?
-�?   ├── EdrProcNotifyRegister() �?PsSetCreateProcessNotify�?
-�?   └── EdrRegNotifyRegister()  �?CmRegisterCallback    �?
-�?                                                      �?
-�? 事件产生                                              �?
-�?   ├── proc_notify.c �?ProcessCreate/Exit 回调       �?
-�?   └── reg_notify.c  �?注册表操作回�?                �?
-�?                                                      �?
-�? 事件队列 (event_queue.c)                             �?
-�?   ├── 无锁 (KSPIN_LOCK) 环形缓冲�?                  �?
-�?   ├── 4096 slots × 2048 bytes = 8MB 非分页内�?    �?
-�?   └── 挂起 IRP 列表 (等待用户态读�?                 �?
-�?                                                      �?
-�? IOCTL 处理 (ioctl.c)                                 �?
-�?   ├── IOCTL_EDR_SET_CONFIG   �?设置采集掩码          �?
-�?   └── IOCTL_EDR_FETCH_EVENT  �?批量读取事件          �?
-�?                                                      �?
-�? 骨架模块 (编译期开�?                                 �?
-�?   ├── minifilter_skeleton.c �?文件系统微过�?        �?
-�?   └── wfp_skeleton.c        �?WFP 网络过滤          �?
-└─────────────────────────────────────────────────────�?
+┌─────────────────────────────────────────────────────┐
+│                   edrdrv.sys                         │
+├─────────────────────────────────────────────────────┤
+│ DriverEntry()                                        │
+│   ├── EdrCreateDevice()  → 创建 \Device\edrdrv       │
+│   │                     → 创建 \DosDevices\edrdrv    │
+│   ├── EdrQueueInit()      → 初始化环形队列           │
+│   ├── EdrProcNotifyRegister() → PsSetCreateProcessNotifyRoutine │
+│   └── EdrRegNotifyRegister()  → CmRegisterCallback   │
+│                                                      │
+│ 事件产生                                              │
+│   ├── proc_notify.c → ProcessCreate/Exit 回调        │
+│   └── reg_notify.c  → 注册表操作回调                 │
+│                                                      │
+│ 事件队列 (event_queue.c)                             │
+│   ├── 无锁 (KSPIN_LOCK) 环形缓冲区                   │
+│   ├── 4096 slots × 2048 bytes = 8MB 非分页内存       │
+│   └── 挂起 IRP 列表 (等待用户态读取)                 │
+│                                                      │
+│ IOCTL 处理 (ioctl.c)                                 │
+│   ├── IOCTL_EDR_SET_CONFIG   → 设置采集掩码          │
+│   └── IOCTL_EDR_FETCH_EVENT  → 批量读取事件          │
+│                                                      │
+│ 骨架模块 (编译期开关)                                 │
+│   ├── minifilter_skeleton.c → 文件系统微过滤         │
+│   └── wfp_skeleton.c        → WFP 网络过滤           │
+└─────────────────────────────────────────────────────┘
 ```
 
 ### 9.2 队列几何
 
 [edrdrv.h](file:///c:/Users/111/edr/driver/edrdrv.h#L15-L17) 定义的队列参数：
 
-| 参数 | �?| 说明 |
+| 参数 | 值 | 说明 |
 |------|----|------|
 | `EDR_SLOT_SIZE` | 2048 字节 | 单事件最大序列化大小 |
 | `EDR_QUEUE_CAPACITY` | 4096 slots | 队列容量 |
-| `EDR_STR_MAX_BYTES` | 512 字节 | 单个字符串字段最大长�?|
+| `EDR_STR_MAX_BYTES` | 512 字节 | 单个字符串字段最大长度 |
 
 ### 9.3 IOCTL 协议
 
-定义�?[edr_ioctl.h](file:///c:/Users/111/edr/common/edr_ioctl.h)�?
+定义见 [edr_ioctl.h](file:///c:/Users/111/edr/common/edr_ioctl.h)。
 
-**IOCTL_EDR_SET_CONFIG** (0x801)�?
-- 输入：`EDR_CONFIG` 结构�?2 字节�?
+**IOCTL_EDR_SET_CONFIG** (0x801)：
+- 输入：`EDR_CONFIG` 结构（32 字节）
   - `version` = 1
   - `enable_mask`: `EDR_ENABLE_PROCESS | EDR_ENABLE_REGISTRY`
 
-**IOCTL_EDR_FETCH_EVENT** (0x800)�?
+**IOCTL_EDR_FETCH_EVENT** (0x800)：
 - 输出缓冲区：64KB (`EDR_FETCH_BUFFER_SIZE`)
-- 驱动批量复制尽可能多的完整事�?
+- 驱动批量复制尽可能多的完整事件
 - 如缓冲区不足以容纳最小事件，返回 `STATUS_BUFFER_TOO_SMALL`
 
 ---
 
-## 10. Web控制�?
+## 10. Web控制台
 
 ### 10.1 架构
 
-控制台是一�?Node.js Express 应用，位�?[console/server.js](file:///c:/Users/111/edr/console/server.js)�?
+控制台是一个 Node.js Express 应用，位于 [console/server.js](file:///c:/Users/111/edr/console/server.js)。
 
 ```
-┌──────────────────────────────────────────────�?
-�?         Web 控制�?(Node.js)                 �?
-├──────────────────────────────────────────────�?
-�? Express HTTP + WebSocket                     �?
-�?                                               �?
-�? 数据�?(内存 + JSONL)                         �?
-�?   ├── alerts.jsonl     �?告警                �?
-�?   ├── events.jsonl     �?事件                �?
-�?   ├── triage.jsonl     �?告警处置历史        �?
-�?   └── audit.jsonl      �?响应操作审计        �?
-�?                                               �?
-�? 认证�?(API Key)                              �?
-�?   ├── EDR_INGEST_API_KEY  �?传感器上�?      �?
-�?   ├── EDR_READ_API_KEY    �?分析师读�?      �?
-�?   └── EDR_ADMIN_API_KEY   �?管理员处�?      �?
-�?                                               �?
-�? 业务�?                                       �?
-�?   ├── 告警管理 (CRUD + 状态流�?              �?
-�?   ├── 端点清单                                �?
-�?   ├── 事件狩猎 (搜索 + 过滤)                  �?
-�?   ├── 进程�?/ 时间�?                        �?
-�?   ├── 响应操作 (dry-run �?real)             �?
-�?   └── 威胁情报查询 (VirusTotal)               �?
-�?                                               �?
-�? 外部集成                                      �?
-�?   ├── Falco 告警接入 (/ingest/falco)          �?
-�?   └── 响应通道 (命名管道客户�?                �?
-└──────────────────────────────────────────────�?
+┌──────────────────────────────────────────────┐
+│         Web 控制台 (Node.js)                 │
+├──────────────────────────────────────────────┤
+│ Express HTTP + WebSocket                     │
+│                                              │
+│ 数据层 (内存 + JSONL)                        │
+│   ├── alerts.jsonl     → 告警                │
+│   ├── events.jsonl     → 事件                │
+│   ├── triage.jsonl     → 告警处置历史        │
+│   └── audit.jsonl      → 响应操作审计        │
+│                                              │
+│ 认证层 (API Key)                             │
+│   ├── EDR_INGEST_API_KEY  → 传感器上报       │
+│   ├── EDR_READ_API_KEY    → 分析师读取       │
+│   └── EDR_ADMIN_API_KEY   → 管理员处置       │
+│                                              │
+│ 业务层                                       │
+│   ├── 告警管理 (CRUD + 状态流转)             │
+│   ├── 端点清单                               │
+│   ├── 事件狩猎 (搜索 + 过滤)                 │
+│   ├── 进程树 / 时间线                        │
+│   ├── 响应操作 (dry-run → real)              │
+│   └── 威胁情报查询 (VirusTotal)              │
+│                                              │
+│ 外部集成                                     │
+│   ├── Falco 告警接入 (/ingest/falco)         │
+│   └── 响应通道 (命名管道客户端)              │
+└──────────────────────────────────────────────┘
 ```
 
 ### 10.2 REST API
@@ -923,17 +962,17 @@ Event 到达 RuleEngine::OnEvent()
 |------|------|------|------|
 | POST | `/ingest` | ingest | 接收 EDR 告警 |
 | POST | `/ingest/falco` | ingest | 接收 Falco 告警 |
-| POST | `/ingest/events` | ingest | 接收归一化原始事�?|
+| POST | `/ingest/events` | ingest | 接收归一化原始事件 |
 | GET | `/api/alerts` | read | 查询告警列表 |
 | GET | `/api/alerts/:caseId/activity` | read | 告警处置历史 |
-| PATCH | `/api/alerts/:caseId/triage` | admin | 更新告警状�?|
+| PATCH | `/api/alerts/:caseId/triage` | admin | 更新告警状态 |
 | GET | `/api/stats` | read | 统计信息 |
 | GET | `/api/endpoints` | read | 端点清单 |
 | GET | `/api/endpoints/:sourceId` | read | 端点详情 |
 | GET | `/api/events` | read | 事件狩猎 |
 | GET | `/api/processes` | read | 进程列表 |
-| GET | `/api/process-tree` | read | 进程�?|
-| GET | `/api/process-timeline` | read | 进程时间�?|
+| GET | `/api/process-tree` | read | 进程树 |
+| GET | `/api/process-timeline` | read | 进程时间线 |
 | POST | `/api/response/terminate` | admin | 进程终止 (dry-run，`reason` + `target{pid,createTime100ns}`) |
 | POST | `/api/response/quarantine` | admin | 文件隔离 (dry-run，`reason` + `target{path,sha256}`) |
 | POST | `/api/response/delete_file` | admin | 文件删除（手动，仅 `reason`+`target{path,sha256}`，`sha256` 必填且大小写不敏感全小写比对，`reason` 控字符校验复用 `isolate` 段，real 模式三重门控 `EDR_RESPONSE_CHANNEL_ENABLE`+`EDR_ENABLE_DELETE_FILE`+`readiness.capabilities.delete_file==='real'`，不满足回 `not_ready`/`native_not_ready`；dry-run 时转发前核对同一能力：`real`（配置漂移）拒绝转发记 `local_only`、未知回 `native_not_ready`、`dry_run` 才转发（native 回 `accepted`）；`dispatched` 错误写 `outcome_unknown` 审计，`deleted`/`win32_error`/`path` 校验） |
@@ -960,42 +999,42 @@ Event 到达 RuleEngine::OnEvent()
 
 > **证据后端说明（10.2 增补，只读不触发任何响应动作）**：证据由原生 `auto_response` 的 `capture_snapshot` 落盘 `baseDir/<requestId>/{snapshot.txt,process_tree.json,alert.json,response.json,manifest.json}`（`baseDir` 默认 `C:\ProgramData\EDR\evidence`，控制台经 `EDR_EVIDENCE_DIR` 环境变量覆盖，`createRuntime` 解构处读取），经 follow-up 告警 `auto_response_evidence_path` 字段回流控制台；`GET /api/evidence` 以内存告警字段为主、目录扫描为辅，去重 `requestId`（小写 UUID 严格形状，复用 playbook id 校验风格）并聚合 `rule/severity/timestamp`；`file` 参数 exact allowlist，路径拼接后 canonicalize 校验仍在 `baseDir` 内，禁 `..`/绝对路径/符号链接跟随，缺失 404、越界/非法 400，单文件 8MB 上限，`Content-Disposition` attachment；三路由均 `auth('read')` 以上且永不调用 `responseClient` 或删改文件。
 
-### 10.3 认证与安�?
+### 10.3 认证与安全
 
-- API Key 通过 `x-api-key` 请求头传递（**不接�?*查询字符串）
-- 三个独立密钥角色：ingest（传感器）、read（分析师）、admin（管理员�?
-- 使用 timing-safe 比较（`crypto.timingSafeEqual`�?
+- API Key 通过 `x-api-key` 请求头传递（**不接受**查询字符串）
+- 三个独立密钥角色：ingest（传感器）、read（分析师）、admin（管理员）
+- 使用 timing-safe 比较（`crypto.timingSafeEqual`）
 - 敏感控制字符校验
 - 响应操作默认强制 dry-run
 
 ### 10.4 告警处置流程
 
-告警状态机�?
+告警状态机：
 
 ```
-     new �?investigating �?resolved
-                     �?
+     new → investigating → resolved
+                     │
                        false_positive
 ```
 
 每个状态变更记录在 `triage.jsonl`，包含：
-- `caseId` - 稳定的告�?ID（SHA-256 指纹�?
-- `status` - 新状�?
-- `note` - 分析师备�?
-- `timestamp` - ISO-8601 时间�?
-- `actor` - 操作者身�?
+- `caseId` - 稳定的告警 ID（SHA-256 指纹）
+- `status` - 新状态
+- `note` - 分析师备注
+- `timestamp` - ISO-8601 时间戳
+- `actor` - 操作者身份
 
 ---
 
 ## 11. 配置系统
 
-### 11.1 配置来源优先�?
+### 11.1 配置来源优先级
 
-1. **命令行参�?*（最高优先级�?
-2. **配置文件**（JSON 格式�?
-3. **代码默认�?*（最低优先级�?
+1. **命令行参数**（最高优先级）
+2. **配置文件**（JSON 格式）
+3. **代码默认值**（最低优先级）
 
-### 11.2 命令行参�?
+### 11.2 命令行参数
 
 ```
 edr.exe [--console] [--service] [--selftest]
@@ -1005,23 +1044,23 @@ edr.exe [--console] [--service] [--selftest]
 
 | 参数 | 说明 |
 |------|------|
-| `--console` | 控制台模式（默认�?|
+| `--console` | 控制台模式（默认） |
 | `--service` | Windows 服务模式 |
-| `--selftest` | 自检模式：注入合成事件后退�?|
-| `--config <path>` | 配置文件路径（默�?`config\edr.config.json`�?|
-| `--rules <path>` | 规则文件路径（默�?`rules\rules.json`�?|
-| `--redact=on\|off` | 敏感信息脱敏开�?|
+| `--selftest` | 自检模式：注入合成事件后退出 |
+| `--config <path>` | 配置文件路径（默认 `config\edr.config.json`） |
+| `--rules <path>` | 规则文件路径（默认 `rules\rules.json`） |
+| `--redact=on\|off` | 敏感信息脱敏开关 |
 | `--install-service` | 注册 Windows 服务 |
 | `--uninstall-service` | 卸载 Windows 服务 |
 | `--triage [--out <dir>]` | 导出只读 triage 诊断包后退出；`--out` 提供输出目录（缺失时直接报错）。包布局、原子性与快照语义见附录 S.2 |
 
 ### 11.3 配置文件结构
 
-完整配置�?[edr.config.json](file:///c:/Users/111/edr/config/edr.config.json)，主要分类：
+完整配置见 [edr.config.json](file:///c:/Users/111/edr/config/edr.config.json)，主要分类：
 
 ```jsonc
 {
-  // ===== 采集器开�?=====
+  // ===== 采集器开关 =====
   "enable_driver_collector": true,
   "enable_proc_etw": true,
   "enable_sysmon": false,
@@ -1029,7 +1068,7 @@ edr.exe [--console] [--service] [--selftest]
   "enable_reg_watch": true,
   "enable_security_log": false,
   "enable_powershell_log": false,
-  // ... 更多采集�?
+  // ... 更多采集器
 
   // ===== Sysmon 参数 =====
   "sysmon_queue_capacity": 512,
@@ -1091,7 +1130,7 @@ edr.exe [--console] [--service] [--selftest]
 
 ---
 
-## 12. 构建与运�?
+## 12. 构建与运行
 
 ### 12.1 构建环境要求
 
@@ -1103,7 +1142,7 @@ edr.exe [--console] [--service] [--selftest]
 
 ### 12.2 构建命令
 
-**基础构建（用户态代�?+ 测试�?*�?
+**基础构建（用户态代码 + 测试）**：
 
 ```powershell
 cmake -S . -B build-clean -A x64 -DEDR_IMONITOR=OFF -DBUILD_TESTING=ON
@@ -1111,13 +1150,13 @@ cmake --build build-clean --config Release --target edr edr_native_tests
 ctest --test-dir build-clean -C Release --output-on-failure
 ```
 
-**构建内核驱动**�?
+**构建内核驱动**：
 
 ```powershell
 cmake --build build-clean --config Release --target edrdrv
 ```
 
-**启用 iMonitor**（需�?ATL 和厂�?SDK）：
+**启用 iMonitor**（需要 ATL 和厂商 SDK）：
 
 ```powershell
 cmake -S . -B build-imonitor -A x64 -DEDR_IMONITOR=ON
@@ -1126,13 +1165,13 @@ cmake --build build-imonitor --config Release --target edr
 
 ### 12.3 运行代理
 
-**控制台模�?*�?
+**控制台模式**：
 ```powershell
 cd build-clean\Release
 .\edr.exe --console
 ```
 
-**服务模式**�?
+**服务模式**：
 ```powershell
 # 安装服务
 .\edr.exe --install-service
@@ -1144,13 +1183,13 @@ sc start edr
 .\edr.exe --uninstall-service
 ```
 
-**自检模式**�?
+**自检模式**：
 ```powershell
 .\edr.exe --selftest
-# 检�?alerts.jsonl 确认 EDR-001 �?EDR-004 告警
+# 检查 alerts.jsonl 确认 EDR-001 与 EDR-004 告警
 ```
 
-### 12.4 运行 Web 控制�?
+### 12.4 运行 Web 控制台
 
 ```powershell
 $env:EDR_INGEST_API_KEY = '<sensor-secret>'
@@ -1159,7 +1198,7 @@ $env:EDR_ADMIN_API_KEY = '<admin-secret>'
 npm --prefix console start
 ```
 
-控制台默认绑�?`127.0.0.1`，访�?`http://127.0.0.1:3000`�?
+控制台默认绑定 `127.0.0.1`，访问 `http://127.0.0.1:3000`。
 
 ### 12.5 启用真实响应操作
 
@@ -1178,7 +1217,7 @@ $key = New-Object byte[] 32
 # 3. 启动代理
 .\edr.exe
 
-# 4. 启动控制台（启用真实终止�?
+# 4. 启动控制台（启用真实终止）
 $env:EDR_RESPONSE_CHANNEL_ENABLE = 'true'
 $env:EDR_ENABLE_PROCESS_TERMINATION = 'true'
 $env:EDR_RESPONSE_COMMAND_KEY_FILE = 'response_key.txt'
@@ -1189,16 +1228,16 @@ npm --prefix console start
 
 ## 13. 依赖关系
 
-### 13.1 用户态代理依�?
+### 13.1 用户态代理依赖
 
-**系统�?*（Windows SDK）：
+**系统库**（Windows SDK）：
 
-| �?| 用�?|
+| 库 | 用途 |
 |----|------|
 | `iphlpapi.lib` | 网络接口信息 |
 | `winhttp.lib` | HTTP 上报 |
-| `advapi32.lib` | 注册表、服务、事件日�?|
-| `ws2_32.lib` | Windows 套接�?|
+| `advapi32.lib` | 注册表、服务、事件日志 |
+| `ws2_32.lib` | Windows 套接字 |
 | `tdh.lib` | ETW 事件解析 (TdhFormatProperty) |
 | `wevtapi.lib` | Windows 事件日志订阅 |
 | `bcrypt.lib` | SHA-256 哈希 (BCryptHash) |
@@ -1207,78 +1246,78 @@ npm --prefix console start
 | `amsi.lib` | AMSI 扫描接口 |
 | `dnsapi.lib` | DNS 相关 |
 
-**第三方组�?*�?
+**第三方组件**：
 
-| 组件 | 路径 | 用�?|
+| 组件 | 路径 | 用途 |
 |------|------|------|
-| iMonitorSDK | `iMonitorSDK/inc/` | 内核级进�?线程/内存监控（可选） |
+| iMonitorSDK | `iMonitorSDK/inc/` | 内核级进程/线程/内存监控（可选） |
 | nlohmann/json | `iMonitorSDK/sample/nlohmann/json.hpp` | JSON 解析（iMonitor 示例用） |
 
 ### 13.2 内核驱动依赖
 
-| �?| 用�?|
+| 库 | 用途 |
 |----|------|
 | `ntoskrnl.lib` | 内核核心 API |
-| `hal.lib` | 硬件抽象�?|
-| `wdmsec.lib` | 安全描述�?|
-| `BufferOverflowK.lib` | 缓冲区溢出检�?|
+| `hal.lib` | 硬件抽象层 |
+| `wdmsec.lib` | 安全描述符 |
+| `BufferOverflowK.lib` | 缓冲区溢出检测 |
 
-### 13.3 Web 控制台依�?
+### 13.3 Web 控制台依赖
 
-| �?| 版本 | 用�?|
+| 组件 | 版本 | 用途 |
 |----|------|------|
-| `express` | ^4.21.0 | HTTP 服务器框�?|
-| `ws` | ^8.21.1 | WebSocket 实时推�?|
+| `express` | ^4.21.0 | HTTP 服务器框架 |
+| `ws` | ^8.21.1 | WebSocket 实时推送 |
 
-### 13.4 模块内部依赖�?
+### 13.4 模块内部依赖图
 
 ```
 main.cpp
   ├── config.h/cpp
   ├── event_bus.h/cpp
-  �?    └── edr_event.h (common)
+  │    └── edr_event.h (common)
   ├── rule_engine.h/cpp
-  �?    └── event_bus.h
+  │    └── event_bus.h
   ├── alerter.h/cpp
-  �?    └── rule_engine.h
+  │    └── rule_engine.h
   ├── reporter.h/cpp
   ├── silverfox_detector.h/cpp
-  �?    └── event_bus.h
+  │    └── event_bus.h
   ├── behavior_enricher.h/cpp
-  �?    └── event_bus.h
+  │    └── event_bus.h
   ├── amsi_enricher.h/cpp
-  �?    └── amsi_platform.h
+  │    └── amsi_platform.h
   ├── response_server.h/cpp
-  �?    ├── response_actions.h/cpp
-  �?    └── quarantine_actions.h/cpp
+  │    ├── response_actions.h/cpp
+  │    └── quarantine_actions.h/cpp
   ├── auto_responder.h/cpp
-  �?    ├── alerter.h
-  �?    ├── response_actions.h
-  �?    └── rule_engine.h
+  │    ├── alerter.h
+  │    ├── response_actions.h
+  │    └── rule_engine.h
   ├── collector.h
-  �?    └── event_bus.h
-  �?
-  ├── collector_driver.cpp ──�?edr_ioctl.h (common)
+  │    └── event_bus.h
+  │
+  ├── collector_driver.cpp ──▶edr_ioctl.h (common)
   ├── collector_proc_etw.cpp
-  ├── collector_sysmon.cpp ──�?sysmon_parser.h
+  ├── collector_sysmon.cpp ──▶sysmon_parser.h
   ├── collector_imonitor.cpp
-  ├── collector_security_log.cpp ──�?security_log_parser.h
-  ├── collector_wmi.cpp ──�?wmi_parser.h
-  ├── collector_taskscheduler.cpp ──�?taskscheduler_parser.h
-  ├── collector_powershell.cpp ──�?powershell_parser.h
-  ├── collector_privilege.cpp ──�?privilege_log_parser.h
+  ├── collector_security_log.cpp ──▶security_log_parser.h
+  ├── collector_wmi.cpp ──▶wmi_parser.h
+  ├── collector_taskscheduler.cpp ──▶taskscheduler_parser.h
+  ├── collector_powershell.cpp ──▶powershell_parser.h
+  ├── collector_privilege.cpp ──▶privilege_log_parser.h
   ├── file_reputation.h/cpp
   └── process_query.h/cpp
 ```
 
 ---
 
-## 14. 扩展开发指�?
+## 14. 扩展开发指南
 
-### 14.1 添加新的采集�?
+### 14.1 添加新的采集器
 
 1. **创建实现文件**：`user/collector_xxx.cpp`
-2. **实现 ICollector 接口**�?
+2. **实现 ICollector 接口**：
    ```cpp
    #include "collector.h"
    #include "event_bus.h"
@@ -1289,10 +1328,10 @@ main.cpp
        bool Start(EventBus* bus) override {
            m_bus = bus;
            // 初始化资源，启动工作线程
-           return true;  // false 表示不可�?
+           return true;  // false 表示不可用
        }
        void Stop() override {
-           // 停止线程，释放资�?
+           // 停止线程，释放资源
        }
    private:
        EventBus* m_bus = nullptr;
@@ -1303,13 +1342,13 @@ main.cpp
    }
    }
    ```
-3. **�?`main.cpp` 声明工厂函数**：`ICollector* CreateXxxCollector();`
-4. **�?`CMakeLists.txt` �?`EDR_USER_SOURCES` 列表添加文件**
-5. **�?`config.h` 添加配置开�?*
-6. **�?`config.cpp` 解析配置**
-7. **�?`main.cpp` �?`Agent::Run()` 启动采集�?*
+3. **在 `main.cpp` 声明工厂函数**：`ICollector* CreateXxxCollector();`
+4. **在 `CMakeLists.txt` 的 `EDR_USER_SOURCES` 列表添加文件**
+5. **在 `config.h` 添加配置开关**
+6. **在 `config.cpp` 解析配置**
+7. **在 `main.cpp` 的 `Agent::Run()` 启动采集器**
 
-### 14.2 添加新的检测规�?
+### 14.2 添加新的检测规则
 
 编辑 `rules/rules.json`，添加规则对象：
 
@@ -1331,63 +1370,63 @@ main.cpp
 
 ### 14.3 添加新的事件字段
 
-1. �?`user/event_bus.h` �?`field` 命名空间添加常量
-2. 在采集器中填�?`event.fields[field::kXxx] = value`
-3. 在规则中通过字段名引�?
+1. 在 `user/event_bus.h` 的 `field` 命名空间添加常量
+2. 在采集器中填充 `event.fields[field::kXxx] = value`
+3. 在规则中通过字段名引用
 
 ### 14.4 代码约定
 
 - **C++ 标准**：C++17
-- **字符编码**：内部使�?UTF-8（`std::string`），Win32 API 使用宽字符（`std::wstring`�?
+- **字符编码**：内部使用 UTF-8（`std::string`），Win32 API 使用宽字符（`std::wstring`）
 - **命名空间**：所有用户态代码在 `edr` 命名空间
 - **错误处理**：不使用异常（除了规则加载），使用返回码 + stderr 日志
-- **线程安全**：`EventBus`、`Alerter`、`Reporter`、`ResponseServer` 内部同步；`BehaviorEnricher`、`SilverFoxDetector` 仅在消费者线程调�?
-- **内存安全**：使�?`std::unique_ptr`、`std::vector`、边界检查、最大限�?
+- **线程安全**：`EventBus`、`Alerter`、`Reporter`、`ResponseServer` 内部同步；`BehaviorEnricher`、`SilverFoxDetector` 仅在消费者线程调用
+- **内存安全**：使用 `std::unique_ptr`、`std::vector`、边界检查、最大限度减少裸指针
 
 ### 14.5 测试
 
-运行原生测试套件�?
+运行原生测试套件：
 
 ```powershell
 cmake --build build --config Release --target edr_native_tests
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-测试文件位于 `tests/` 目录�?
-- `native_tests.cpp` - 主测试入�?
+测试文件位于 `tests/` 目录：
+- `native_tests.cpp` - 主测试入口
 - `audit_chain_recovery_tests.cpp` - 原生 JSONL 启动验链与 fail-closed 回归
 - `rule_engine_reload_tests.cpp` - 规则内容指纹热重载与失败回退
 - `silverfox_tests.cpp` - SilverFox 检测器测试
 - `behavior_enricher_tests.cpp` - 行为增强测试
 - `imonitor_mapping_tests.cpp` - iMonitor 事件映射测试
-- `response_test_child.cpp` - 响应操作测试子进�?
+- `response_test_child.cpp` - 响应操作测试子进程
 
 ---
 
-## 附录 A：事件类型完整参�?
+## 附录 A：事件类型完整参考
 
-参见 [common/edr_event.h](file:///c:/Users/111/edr/common/edr_event.h#L30-L76) 定义的所�?EDR_EVT_* 常量�?
+参见 [common/edr_event.h](file:///c:/Users/111/edr/common/edr_event.h#L30-L76) 定义的所有 EDR_EVT_* 常量。
 
-## 附录 B：规�?ID 索引
+## 附录 B：规则 ID 索引
 
-| ID | 严重�?| 技�?|
+| ID | 严重度 | 技术 |
 |----|--------|------|
 | EDR-001 | high | T1059.001 PowerShell 执行 |
 | EDR-002 | high | 编码 PowerShell 命令 |
 | EDR-003 | medium | 脚本宿主执行 |
-| EDR-004 | medium | T1547.001 注册�?Run �?|
-| EDR-005 ~ EDR-031 | 各种 | 基础检测规�?|
-| EDR-032 ~ EDR-038 | medium/high | T1053 计划任务持久�?|
+| EDR-004 | medium | T1547.001 注册表 Run 键 |
+| EDR-005 ~ EDR-031 | 各种 | 基础检测规则 |
+| EDR-032 ~ EDR-038 | medium/high | T1053 计划任务持久化 |
 | EDR-049 ~ EDR-051 | medium/high | PowerShell 恶意脚本 |
-| EDR-052 ~ EDR-059 | high/critical | 进程注入检�?|
-| EDR-060 ~ EDR-063 | high/critical | 凭据转储检�?|
-| EDR-064 ~ EDR-068 | high/critical | 注入深度检�?|
+| EDR-052 ~ EDR-059 | high/critical | 进程注入检测 |
+| EDR-060 ~ EDR-063 | high/critical | 凭据转储检测 |
+| EDR-064 ~ EDR-068 | high/critical | 注入深度检测 |
 | EDR-069 ~ EDR-070 | medium | 启动目录删除 |
 | EDR-071 ~ EDR-081 | medium/critical | BITS、防御规避、行为链评分 |
 
 ## 附录 C：MITRE ATT&CK 映射
 
-项目规则覆盖以下 ATT&CK 战术�?
+项目规则覆盖以下 ATT&CK 战术：
 
 - **执行 (Execution)**：T1059.001 (PowerShell), T1059.003 (Windows Script Host), T1203 (MSDT 客户端执行漏洞利用，msdt_abuse / EDR-414), T1202 (WSL 间接命令执行，wsl_abuse / EDR-413), T1218.009 (.NET 注册工具代理执行，dotnet_proxy_exec)
 - **持久化 (Persistence)**：T1053 (计划任务), T1547.001 (注册表 Run), T1547.009 (启动目录), T1546.012 (IFEO), T1547.003 / T1547.012 (时间提供程序 / 打印处理器注册：boot_provider_persist / EDR-455), T1547.010 (Port Monitors：REG_WRITE 快照形状 EDR-148 / driver·imonitor 形状 EDR-512), T1098.002 (Additional Email Delegate Permissions 邮箱委派权限：mailbox_delegate / EDR-491/492，规则侧同时标注 Privilege Escalation), T1547.002 (Authentication Package：lsa_package / EDR-375)
@@ -1397,14 +1436,14 @@ ctest --test-dir build -C Release --output-on-failure
 - **发现 (Discovery)**：T1087 (账户发现), T1018/T1049 (网络发现爆发：net_discovery / EDR-437), T1135 (网络共享发现爆发：net_share_discovery / EDR-479), T1518/T1518.001 (软件与安全软件盘点广度：software_discovery / EDR-477), T1057 (进程发现映射修正：host_profile processes 类别 / EDR-474), T1007/T1012/T1016/T1018/T1069/T1069.002/T1082/T1087/T1087.002 (主机画像广度：host_profile / EDR-445~450), T1057/T1082/T1083 (主机级多技术关联：discovery_recon / EDR-310)
 - **横向移动 (Lateral Movement)**：T1021 (远程服务)
 - **收集 (Collection)**：T1005 (数据本地收集), T1114.003 (邮箱转发规则：mailbox_rule / EDR-484/485)
-- **命令与控�?(Command and Control)**：T1071 (应用层协�?, T1090 (代理)，T1095/T1571 (非应用层协议与非标准端口出口形状：nonstandard_port_egress / EDR-481)
+- **命令与控制(Command and Control)**：T1071 (应用层协议), T1090 (代理)，T1095/T1571 (非应用层协议与非标准端口出口形状：nonstandard_port_egress / EDR-481)
 - **渗出 (Exfiltration)**：T1041 (C2 通道渗出)
 - **影响 (Impact)**：T1490 (抑制系统恢复), T1531 (账户访问移除：account_op / EDR-495), T1561.001 / T1561.002 (磁盘擦除：disk_wipe / EDR-461/498)
 
 ---
 
-*文档生成时间�?026-08-05*
-*基于项目 commit：当前工作目录版�?
+*文档生成时间：2026-08-05*
+*基于项目 commit：当前工作目录版本*
 
 ---
 
@@ -1610,9 +1649,11 @@ EDR-471 以 `PROCESS_START` 的真实 `bcdedit.exe` 映像和 `/set <store> boot
 
 ## 附录 I. 审计哈希链（2026-09-24 audit chain）
 
-**覆盖文件**：`alerts.jsonl`（`user/alerter.h/cpp`）、`incidents.jsonl`（`user/incident_store.h/cpp`）、`audit.jsonl`（`user/response_server.cpp` `ResponseAuditLedger`）。三者写入路径均为「先构造无链 payload（`base`），再对 `stableStringify(payloadWithoutChain)` 做 `SHA256` 得 `payloadHash`，最后 `chain_hash = SHA256(seq|prev|payloadHash)`」，与 `console/audit_chain.js` 的 `stableStringify`/`chainHashFor`/`payloadHashFor` 完全同构。
+**覆盖文件**：`alerts.jsonl`（`user/alerter.h/cpp`）、`incidents.jsonl`（`user/incident_store.h/cpp`）、`audit.jsonl`（`user/response_server.cpp` `ResponseAuditLedger`）。三者使用公式 `payloadHash=SHA256(stableJson(payloadWithoutChain))`、`chain_hash=SHA256(seq|prev|payloadHash)`。公式相同不代表所有数值的跨语言规范化相同；AC28-01 的具体类型约束见下文。
 
-**C++ 实现**：`Sha256HexLedger`/`ChainHashForLedger`/`StableJsonLedger`（BCrypt SHA-256，key 排序递归序列化，`double` 用 `%.15g`，`int` 用 `long long` 透传；与 `alerter.cpp` 的 `Sha256Hex`/`ChainHashFor`/`StableJson` 逐字符一致）。`ResponseAuditLedger` 新增私有状态 `auditChainSeq_`/`auditChainPrev_(64×'0')`，`Open` 末尾以 1 MiB 尾部扫描（`ResumeChainTailLedger`：`ifstream` 读末 1 MiB，`istringstream` 逐行 `jsonlite::parse` 找最大 `chain_seq`/`chain_hash`）续链；每个 `Attempt*/Outcome*`（含 `AcceptDryRun`）均在持锁区内 `seq=prev+1; prev=chainPrev_; ch=ChainHashFor(seq,prev,payloadHash); line=base.substr(0,size-1)+",\"chain_seq\":"+seq+",\"chain_prev\":\""+prev+"\",\"chain_hash\":\""+ch+"\"}\r\n"` 并在写盘成功后 `auditChainSeq_=seq; auditChainPrev_=ch`；`Close` 清零链状态。`IncidentStore` 与 `Alerter` 同理（独立 `m_chainSeq`/`m_chainPrev` 与 `ResumeChain*`）。
+**C++ 实现与 AC28-01（2026-10-30）**：SHA-256 复用 BCrypt，payload 递归排序键。`AlertToJsonLine` 与 `EventToJsonLine` 都将 `ts_100ns` 用 `std::to_string(uint64_t)` 写成 JSON 字符串，包括 0、安全整数范围内值和 uint64 上界。`Alerter` 的句柄及注入 append 边界两条启动路径均验证完整历史；链内任何不安全整数或非有限 number 由 `HasUnsafeNumber` 在哈希前拒绝并报告不兼容，不尝试旧数字格式化算法。`chain_seq` 保持正整数 number，上限为 2^53-1；写入耗尽时锁存错误并停止追加。成功完整写入及 flush 后才更新 `m_chainSeq/m_chainPrev`。安全数字旧链与字符串新链可按原哈希连续衔接；旧不安全 number 记录不能认证原 tick 的低位，保留原件并显式改用新路径。无链记录只作为连续旧前缀，仍未被哈希覆盖。incident 的 FILETIME number 与旧 response 身份兼容未由本次告警修复关闭。
+
+**Node 数值门控**：`verifyChain`、`verifyFile`、`verifyFileStream` 在重算链内 payload 哈希前递归拒绝不安全整数与非有限数值，报告 `unsafe integer ... incompatible historical encoding`；流式返回沿用 `status:broken` 以保留现有读取门控。`appendChainedRecord` 同样在打开文件前拒绝序列化后的不安全整数。完整协议及历史决策表见 [AC28-01](docs/AC28_01_INTEGER_ENCODING_2026-10-30.md)。`edr_alert_chain_cross_language_tests` 以真实 `Alerter` 生成 JSONL，由 Node 流式验证，保留修复前字节夹具覆盖兼容与拒绝路径。
 
 **JS 校验**：`console/audit_chain.js` 导出 `verifyChain(input, opts)` / `verifyFile(path)` / `ZERO_HASH`。实现：跳过末尾空行、`trim \r`、先扫 `legacyPrefix`（首个含 `chain_*` 前均为遗留行，直接放行），随后每行强制 `chain_seq`（首条必须为 1，后续为安全整数且逐条递增）、`chain_prev`/`chain_hash`（64 hex）格式校验，`prev` 必须等于前一条的 `hash`（首条必须 `ZERO_HASH`），并重算 `payloadHash=SHA256(stableStringify(stripChainFields(obj)))` 比对 `chain_hash`；`stripChainFields` 使用无原型对象保留 JSON 自有 `__proto__` 字段，避免特殊键逃过哈希；`null`、数组及其他非对象 JSON 行均报损坏，不抛异常；任一项失配记 `issues` 并置 `valid:false, brokenAt:line`，`legacyPrefix` 内缺链不算错（兼容旧文件）。链本身不是带密钥签名，缺少外部锚点时无法识别拥有文件写权限者整体重算或截短链。
 
@@ -1881,10 +1922,10 @@ incident 只读回放现在在 `console/incidents.js::readSnapshot` 对同一份
 
 | 死键 | 原因 / 有效替代 |
 | --- | --- |
-| `accessibility_hijack.dedup_window_seconds` | 检测器内置去重，无窗口参数 |
-| `accessibility_hijack.state_capacity` | 检测器使用固定状态容量 |
+| `accessibility_hijack.dedup_window_seconds` | 检测器当前无状态，不执行去重 |
+| `accessibility_hijack.state_capacity` | 检测器当前无状态，没有状态容量 |
 | `golden_ticket.min_score`、`hidden_artifacts.min_score`、`input_simulation.min_score`、`wifi_cred_theft.min_score` | 检测器 ctor 无 min_score 门；生效的是 55+ house band |
-| `golden_ticket.dedup_window_seconds`、`hidden_artifacts.dedup_window_seconds`、`input_simulation.dedup_window_seconds`、`wifi_cred_theft.dedup_window_seconds` | 有效键是同段的 `window_seconds`（才真正喂给检测器） |
+| `golden_ticket.dedup_window_seconds`、`hidden_artifacts.dedup_window_seconds`、`input_simulation.dedup_window_seconds`、`wifi_cred_theft.dedup_window_seconds` | 检测器不做重复告警抑制；同段 `window_seconds` 仅控制跨事件状态的聚合/过期，匹配事件仍逐条进入规则引擎 |
 | `auto_response.enable_kill` | 自动终止的真实门控是 `response_channel.enable_process_termination` |
 
 ### S.5 其他接线
@@ -2125,3 +2166,78 @@ Sysmon 19/20/21 使用既有 WMI_EVENT 与 `SYSMON_WMI_FILTER/CONSUMER/BINDING` 
 `console/selfsigned_cert_gen.js` 通过开发依赖 `@peculiar/x509@1.13.0` 和 Node WebCrypto 生成每次不同的临时 TLS 身份；X.509 与 SAN 编码由库完成。`deployment_security_live.test.js` 等待异步生成后使用真实 HTTPS 握手，未关闭证书校验。运行控制台测试需在 `console/` 执行 `npm ci`（包含开发依赖）及 `node --test`；生产安装沿用 `npm ci --omit=dev`。
 
 `scripts/vm_login.py` 使用 VBoxManage 的 `keyboardputstring` 保留可打印 ASCII 密码，校验与错误脱敏发生在交互前及失败点。`vm_probe.py` 与 `vm_start_test.py` 从来宾 `set TEMP` 结果获得路径，保留异步 start；UUID 文件名与标记、主机 `TemporaryDirectory` 和严格回读避免旧结果被接受。两脚本通过 CMD `/d /v:off` 和前置重定向保持路径与标记字节。Python 回归运行：`py -3.12 -m unittest discover -s tests -p "vm_*tests.py" -v`；VM 调用被替换，本机 CMD 用例仅操作自有临时目录。现场边界与最终证据见[续接记录](docs/EDR_CONTINUATION_2026-10-24.md)。
+
+## 2026-10-30 整改中的数据契约
+
+Incident/stage 的 `firstSeen100ns`、`lastSeen100ns` 由原生 writer 输出为规范 uint64 十进制字符串，Node 与浏览器排序保持精度；旧安全数值仍可读取，不安全数值链保留原件并拒绝验证。响应链 outcome 要求显式 requestId，哈希链 verified 不等同于动作已发生或业务配对成功。
+
+自动响应前证据 bundle 经独占创建、逐文件写入/刷盘/关闭并最后提交 manifest；任何失败阻断动作。回溯狩猎统计实际读取字节与已扫描字节，并列出保留段和窗口完整状态；进程索引限制 20000 实例。`image_path_policy.h` 按实际 Windows 目录分类规范 DOS 路径，设备路径和未知来源不被当作可信系统路径，ETW 查询失败不再合成 C 盘路径。
+
+分段 manifest 的 Node/C++ 契约测试仅验证独立协议，生产 writer 和 HTTP 生命周期尚未接线。驱动反向清理与打开门闩有合同测试，强制卸载或 DriverEntry 回滚注销失败时的驱动映像生命周期仍未证明；不得以该测试替代现场 Verifier。
+
+### 2026-10-31：全面审查收敛与两项检测器落地
+
+1. **FirewallTamperDetector ([user/firewall_tamper_detector.h](file:///c:/Users/111/edr/user/firewall_tamper_detector.h))**：
+   - 监听 FIREWALL_RULE 事件（来自 `enable_firewall_monitor` 采集器）；
+   - 对放行高危端口（如 3389 RDP、445 SMB、5985 WinRM 等）或移除阻断规则（tamper）进行行为特征打分（35~60 分）；
+   - `firewall_enabled=false` 的规则不参与评分；窗口和容量参数目前未参与此无状态检测器的评分；
+   - 输出 `firewall_tamper_score` 与 `firewall_tamper_verdict`，由 `EDR-545`（T1562.004 防火墙篡改）规则进行告警匹配；
+   - 接入配置段 `firewall_tamper`（`enable`, `window_seconds`, `state_capacity`），完成 9 点接线与原生测试接入。
+
+2. **ScheduledTaskDetector ([user/scheduled_task_detector.h](file:///c:/Users/111/edr/user/scheduled_task_detector.h))**：
+   - 监听 TASK_SCHEDULER 事件（来自 Windows TaskScheduler Operational 4698/4699/4702 日志）；
+   - 识别指向临时/可疑目录（Temp, AppData, Users\Public）的可疑计划任务注册，以及 300 秒内快速注册后删除行为（45~80 分）；
+   - 输出 `scheduled_task_score`、`scheduled_task_signals`、`scheduled_task_verdict`，由 `EDR-546`（T1053.005 计划任务篡改）规则进行告警匹配；
+   - 注册状态按任务名有界保存，容量满时淘汰最早记录；早于已保存注册时间的删除不清除该记录；
+   - `TaskAbuseDetector` 的删除突发窗口按用户上下文限额，乱序到达时仅统计当前事件时间之前的记录，容量淘汰写入诊断日志；
+   - `console/audit_segments.js` 与既有验链器共用不安全数字检查；链式记录含精度不安全整数或非有限数时进入人工恢复状态，分段生产接线仍待完成。
+   - EventBus 对注册表写入和删除不做内容去重：当前来源没有共享的操作实例 ID，同一来源的重复写入和不同来源对同一操作的观测均保留；进程启动去重策略不变。
+   - 接入配置段 `scheduled_task`，完成 9 点接线与原生测试接入。
+
+3. **测试覆盖与安全加固**：
+   - 编写并接入 `tests/system_snapshot_tests.cpp`（CTest: `edr_system_snapshot_tests`）覆盖系统快照清单与脱敏生成；
+   - 编写并接入 `tests/host_isolation_tests.cpp`（CTest: `edr_host_isolation_tests`）覆盖主机隔离策略生成与白名单验证；
+   - 收紧 `IOCTL_EDR_SET_POLICY` 控制码权限，从 `FILE_ANY_ACCESS` 改为 `FILE_WRITE_ACCESS`，杜绝只读句柄越权修改内核防御策略；
+   - 修复 `AutoResponder` 内部队列满丢弃响应时的审计盲区，在 `m_dropped++` 时生成 `queue_dropped` 审计记录。
+
+## 服务恢复与进程自保
+
+`edr_guard` 是独立 Windows 服务，`guard_service` 维护服务状态和限频恢复决策；EDR 与守护服务均由 SCM 配置失败恢复。`SelfProtectionClient` 在代理服务中周期注册并查询驱动，状态用于事件日志及健康心跳。驱动 IOCTL 接受 SYSTEM 调用者的进程对象，不接受调用方指定 PID；对象回调对受保护实例的进程、线程句柄创建和复制去除终止权限，退出通知按进程对象释放引用。内核句柄和自身句柄不受此限制。驱动未就绪会报告不可用并重试，注册前已有的句柄无法追溯撤权。
+
+守护服务订阅 SCM 单次状态通知，使用可告警等待接收 APC；同一通知完成后才重新注册，并在关闭句柄时取消通知。正常停止和初始停止状态不触发恢复；异常停止先等待 90 秒给 SCM 5/15/60 秒恢复动作执行，再最多每 10 分钟尝试 3 次启动。StartService 的原子服务状态检查处理与 SCM 的并发恢复。状态通知可能合并短暂状态，服务未被守护观察到运行时由 SCM 负责恢复。
+
+## 响应与查询契约（2026-11-05）
+
+2026-11-06 更新。incident 启动回放与追加共用禁写共享的原生句柄，拒绝重解析文件与超出单条 8 MiB 预算的记录。三类生产账本的分段接线仍待完成。Sysmon 9 的诊断采集把原生 `uint64` 记录 ID 以十进制字符串带入告警字段，runner 将它与原生、订阅和生产总线记录交叉核对。口令爆破的 `logon_brute_window_threshold` 仅在按来源和账号计数的有界事件时间窗口达到 25 或 50 时发出，迟到事件不推进该窗口，批次计数保持独立。重命名目标使用 Filter Manager 提供的目标名字，完成后处理名称 tunneling，成功且完整时使用可选 `EDR_TAG_NEW_FILE_PATH`。未确认目标不写该 TLV。
+
+- 主机隔离在 IPv4/IPv6 的 ALE CONNECT 和 RECV_ACCEPT 层安装互不重叠的阻断条件。例外是同族管理 IP、TCP 本地端口和回环。提供程序持久元数据保存策略与 Unix 毫秒时间戳。读取使用 WFP 只读事务验证所有自有过滤器，发现旧规则、缺失过滤器或读权限失败时状态为未知。解除操作在事务内删除已验证的自有规则，随后重新查询。
+- preaction 写入前打开并固定证据根及其祖先目录的句柄，拒绝重解析点及根目录中的非受信修改权限。新目录采用受保护的 DACL，文件以 CREATE_NEW 写入。证据失败的回归仍检查动作前门控和 manifest 的最终提交顺序。
+- incident 在链路归并时携带最多 32 个稳定告警引用。原生告警和 Reporter 共用 `alert_ref`，详情通过独立告警快照读取并附上链信任与完整性。旧 incident 没有引用字段，窗口外和歧义引用保持未解析。HTTP 摄取来源按 legacy 信任边界处理。
+- 驱动统计沿用 `EDR_EVT_STATS` 的 reserved 丢弃计数，附加 `EDR_TAG_DRIVER_LOSS_COUNTERS` TLV。两个新增值均为 32 位快照，分别记录 ring 损坏槽位和策略快照 pin 失败。旧驱动读不到该 TLV 时省略新增字段。文件重命名遥测仍只携带旧路径，基于重命名目标路径的规则依赖其他具备该字段的来源。
+- `IRP_MJ_CREATE` 直接返回打开计数门闩的 `NTSTATUS`。成功打开时在文件对象上持有寿命引用，关闭门闩与计数耗尽分别返回设备未就绪与资源不足，`CLEANUP` 负责释放。安装预检在停止服务前校验根目录控制台任务及两项用户态服务的归属，查询异常会中止。
+- 分段校验拒绝大小写别名和 Windows 设备名。Node 对整个 manifest 使用共享字节和记录预算，将带旧记录前缀的链标为 `mixed`。三类原生写入器与控制台的生产分段接线仍在待办。
+- 当前规则 lint 的分值告警涉及 EDR-151、152、243、245、252、254、257、294 和 462。正则现行下界依次为 10、10、20、40、10、10、30、20 和 25。DNS、端口扫描及持续口令猜测的下界有既有规则说明，其他下界仍需结合生产事件和误报数据确认。两个历史 ID 保留。缺少 ATT&CK 战术的规则仍会触发检测，但不会贡献缺失的战术节点。
+
+## 2026-11-07 生产审计分段与维护事务
+
+`AuditLedgerSegments` 接入 `Alerter`、`IncidentStore`、`ResponseAuditLedger`。账本的 `.writer.lock` 由原生进程保留禁止共享写入的句柄，并持久记录已建立 manifest；删除 manifest 后重启不会静默回到新 genesis。原日志作为第一段保留，清单为 `<ledger>.segments.json`。轮转先 flush 并计算封存段 SHA-256、字节数、记录数、全局序号范围，再原子提交下一段的 `pending` 描述，创建空段并提交 `ready`。临时 manifest 使用受保护 ACL、文件 flush 和 `MoveFileExW` 的 write-through 替换。自动清理未启用，元数据超过 4 MiB 时停止写入并报告预算耗尽。
+
+冷启动保持全局链锚点，逐段复用原有验链器，在相同打开句柄上扫描和计算完整文件摘要。响应账本跨段恢复 attempt/outcome 与未完成请求，恢复失败时响应服务不开启真实动作。仅缺失或为空的 pending 新段可自动完成；缺失 ready 段、封存摘要不匹配和断尾均停止。事故容量限制转换为轮转条件，健康计数不再把正常达到段容量视为丢弃或不可写。单条上限为 8 MiB；流式冷启动内存不随历史字节数增长，响应最近请求集合仍按既有 50000 条预算保留。
+
+`console/audit_chain.js` 的 `verifyFileStream` 自动读取同目录 v1 清单，串行验证每段的锚点、摘要和记录数。所有段共享字节/记录总预算，回调记录携带全历史逻辑偏移。结果发布前重新核对所有文件和清单身份；查询期间变化会使整个结果不可用。显式保留裁剪标为 `retained_range`；同步旧 incident API 对分段输入显式拒绝，HTTP 使用异步读侧。读取失败不得重新打开基础日志作为完整历史。`verified_ledger` 与 incident 完整性状态继续传播到 HTTP。
+
+分段预算与可观测性通过同一 `AuditLedgerSegments::Open` 参数接入：`Alerter::SetSegmentLimits(maxRecords,maxBytes)`、`IncidentStore::SetSegmentByteLimit(maxBytes)`（记录上限来自构造参数）、`ResponseAuditLedger::Open(...,maxRecords,maxBytes)` 与 `ResponseServer::Start(...,auditMaxRecords,auditMaxBytes)`；数值在下一次 `Open()` 生效，0 仅表示调用方沿用账本默认值。`Snapshot()` 返回活动段首条记录序号、段内记录/字节、两项预算和已封存段数；段号取 manifest 活动描述的 `first_seq`，因此空的新段仍报告 1 而不是链尾 0。`Alerter::WriteStatus`、`IncidentStore::WriteStatus`、`ResponseAuditState`/`ResponseServerHealth` 暴露这些字段，主进程健康快照分别写入 `segment_*` 与 `audit_segment_*` 计数。配置键 `audit_segments.max_records`（显式 `0` 沿用账本默认，或 1000–100000000）与 `audit_segments.max_bytes`（1 MiB–4 GiB）经 `config.cpp` 严格解析；专项测试覆盖记录/字节强制轮转、跨重启段状态与健康字段。
+
+安装维护事务位于 DataDir 的同级 `.maintenance` 目录，SYSTEM/管理员 ACL。`preparing → prepared → stopping → replacing → integrated → committed` 各阶段以 flush 后的原子替换落盘，跨动作使用事务 ID，单个动作持有独占锁，Inno 使用全局 SetupMutex。快照包含旧 payload 的逐文件摘要、状态配置、服务启动/依赖/恢复策略和任务 XML；恢复先停止组件、验证备份、还原文件与配置，再恢复原本运行的组件。复制到一半的目标由已验证备份覆盖；未经清单归属的目标在预检即拒绝。载荷替换后驱动停止契约取自受保护快照，避免用半写入文件判断已加载驱动类型。未提交事务在取消、下次运行或启动恢复任务中处理，损坏快照保留供人工核对。
+
+登录失败身份键采用带长度前缀的端点/IP/域/账号/SID，避免分隔符碰撞。复用 `credential_detector_util.h` 的边界检查、IPv4/IPv6 归一及饱和加法；`credential_identity.h` 提取既有 NTLM 检测器的严格 UTF-8 与 Windows 不变区域 Unicode 小写归一函数，登录失败和 NTLM 共同使用。本地端点名称由 `GetComputerNameW` 转成 UTF-8，避免中文主机名被 ANSI 代码页损坏。五分钟未来容差先于清理和状态修改。Security 4625 补 `TargetUserSid`，无效 SID 拒绝、空 SID 与 NULL SID 保持未知空间。迟到事件不推进批次或持续窗口。任务分数门槛在去重/突发状态消费前检查。Sysmon runner 的四段精确 ID 关联还必须通过日志代际检查，读取缺失和不明确清空频道都不会完成。
+
+`events_rotation.captureEventSegments` 统一提供有界轮转文件枚举与文件身份快照，供 retro hunt 和 `event_history.readEventHistory` 共用。历史分页从每个段尾按 64 KiB 块逆序读取，单条最多 2 MiB；每页共享 16 MiB/1 秒预算，响应显式说明配置保留窗口而非全历史。HMAC 游标绑定快照摘要、段索引、行边界偏移与十分钟有效期，密钥只存控制台进程内；追加、轮转和重启导致游标失效。结果发布前再次核对全段快照；不把坏记录或断尾跳过后声称完整。HTTP 的新历史路由只读鉴权，查询参数仅接受 limit/cursor，借用既有账本查询并发门闩。
+
+## 2026-11-09 审查收尾：长期留存检查点、驱动代际同步与卸载/WDM维护事务
+
+- **长期审计留存窗口与检查点闭环（T05/T06）：** `user/audit_ledger_segments.h`、`user/audit_segment_manifest.h`、`console/audit_segments.js` 与 `user/response_server.cpp` 完成了 `retained_range` + `archived_segments` + `checkpoint` 生产闭环。默认保留完整历史（`complete`），旧封存段永不默认删除；当启用热留存窗口（`SetMaxRetainedSegments` / `RetainHotSegments`）时，写侧在核验待归档封存段磁盘摘要无误后，将旧封存段移入 `archived_segments`（原文件原样保留在同目录），推进 `coverage` 至 `retained_range`（`first_seq`、`first_prev_hash`）。对 `responses` 账本，归档前由 `checkpointBuilder` 逐段重放待归档前缀，拒绝在存在未完成 `pending_attempt` 的段边界归档，并在 `checkpoint` 中原子提交 `upto_seq`、`upto_hash`、`pending_attempt: false` 与有界去重 `request_ids`；重启时 `ResponseAuditLedger::Open` 校验 `checkpoint` 并恢复历史 `requestId` 去重集合，使已归档段的请求仍被防重放拦截，响应账本冷启动须重新核验并重放完整归档段，以验证检查点的请求 ID；控制台 `verifyFileStream` 仍只验证热窗口并明确报告 `retained_range`。归档验证开销随历史增长，且本地哈希没有外部可信锚点，不能证明有权主体未整体重写历史。
+- **Playbook 拒绝终态、有界证据查询与配置兼容（T02/T03/T04）：** Playbook 在 legacy/mixed 告警证据拒绝分支补齐 `runId` 与终态审计记录；`console/evidence_query.js` 以 `fs.promises.opendir` 和字节/条目预算取代全目录同步遍历，显式返回 `availability` 与 `completeness`；`user/config.cpp` 与 `tests/detection_config_compat_tests.cpp` 明确 `min_score` 兼容弃用告警与真实消费键契约。
+- **Spool 原子发布、EventBus 字节预算与 CanaryManager 测试（T14/T15）：** `user/reporter_spool.cpp` 采用受保护临时文件 flush 后原子重命名发布 `.spool`，崩溃残片不阻塞既有 backlog；`user/event_bus.*` 落成条数+字节双预算准入（`event_bus_max_bytes` / `event_bus_max_event_bytes`）；`tests/canary_manager_tests.cpp` 补齐 `CanaryManager` 独立单元测试。
+- **WFP Classify 动作契约与 Policy/Queue.ConfigMask 代际同步（T16/T17）：** `driver/wfp_classify_policy.h` 与 `driver/wfp_skeleton.c` 统一 inspection/enforcement callout 出口契约（`edr_wfp_classify_contract_tests`）；`driver/policy_queue_sync.h`、`driver/policy.c`（`EdrPolicyReplaceForQueue`）与 `driver/event_queue.c`（`EdrQueueSyncConfigMask`）在策略互斥锁与队列自旋锁下按单调 `CommitSequence` 同步 `ConfigMask` 与 `ConfigGeneration`，拒绝过期/乱序提交覆盖新代掩码（`edr_driver_protocol_tests`）。
+- **安装器卸载补偿恢复与 WDM 维护重启流程（T18）：** `packaging/windows/maintenance.ps1` 与 `packaging/windows/setup.ps1` 将 `Uninstall` 纳入持久维护事务，支持服务/守护进程/控制台计划任务/驱动删除中途失败或崩溃后的自动补偿重建与原启动/依赖/恢复策略/运行态还原；新增 `setup.ps1 -Action PrepareMaintenanceReboot` 为 `NONE`/`WFP` WDM 变体提供受控停用、重启前阻断与重启后原快照继承的完整维护流程（`tests/installer_maintenance_tests.ps1`）。

@@ -27,6 +27,8 @@ typedef struct _EDR_POLICY_SLOT {
 
 static EDR_POLICY_SLOT g_PolicySlots[EDR_POLICY_SLOTS];
 static volatile LONG g_ActiveSlot;      /* 0 or 1, atomically exchanged */
+static volatile LONG g_PinFailures;
+static ULONG g_PolicyCommitSeq;         /* monotonic sequence under g_PolicyMutex */
 static FAST_MUTEX g_PolicyMutex;        /* PASSIVE writer serialization */
 static BOOLEAN g_PolicyInitialized;     /* set once at boot */
 
@@ -54,6 +56,8 @@ NTSTATUS EdrPolicyInit(VOID)
                sizeof(g_PolicySlots[i].Snapshot));
     }
     g_ActiveSlot = 0;
+    g_PinFailures = 0;
+    g_PolicyCommitSeq = 1u;
     ExInitializeFastMutex(&g_PolicyMutex);
     EdrPolicyBuildBoot();
     g_PolicyInitialized = TRUE;
@@ -85,6 +89,7 @@ static const EDR_POLICY_V1* EdrPolicyPinRead(VOID)
         EDR_POLICY_V1* p;
 
         if (slot < 0 || slot >= (LONG)EDR_POLICY_SLOTS) {
+            InterlockedIncrement(&g_PinFailures);
             return NULL;
         }
         p = &g_PolicySlots[slot].Snapshot;
@@ -97,7 +102,13 @@ static const EDR_POLICY_V1* EdrPolicyPinRead(VOID)
         InterlockedDecrement(&g_PolicySlots[slot].Readers);
         MemoryBarrier();
     }
+    InterlockedIncrement(&g_PinFailures);
     return NULL;
+}
+
+ULONG EdrPolicyGetPinFailures(VOID)
+{
+    return (ULONG)InterlockedCompareExchange(&g_PinFailures, 0, 0);
 }
 
 static VOID EdrPolicyUnpinRead(_In_ const EDR_POLICY_V1* Snapshot)
@@ -152,11 +163,13 @@ ULONG EdrPolicyGetEnableMask(VOID)
  * untouched. On success the inactive slot is fully built before the
  * release-barrier + exchange.
  */
-NTSTATUS EdrPolicyReplace(_In_ const VOID* Data, _In_ ULONG Size)
+NTSTATUS EdrPolicyReplaceForQueue(_In_ const VOID* Data, _In_ ULONG Size,
+                                  _Inout_opt_ EDR_QUEUE* Queue)
 {
     EDR_POLICY_V1* target;
     LONG active;
     LONG next;
+    ULONG commitSeq;
 
     if (!g_PolicyInitialized ||
         Data == NULL ||
@@ -196,8 +209,22 @@ NTSTATUS EdrPolicyReplace(_In_ const VOID* Data, _In_ ULONG Size)
     InterlockedExchange(&g_ActiveSlot, next);
     MemoryBarrier();
 
+    commitSeq = ++g_PolicyCommitSeq;
+    if (Queue != NULL) {
+        /* Synchronize Queue.ConfigMask inside the writer serialization lock
+         * (APC_LEVEL -> DISPATCH_LEVEL spinlock) so concurrent SET_POLICY
+         * requests cannot interleave and leave a stale enable_mask. */
+        EdrQueueSyncConfigMask(Queue, commitSeq, target->generation,
+                               target->enable_mask);
+    }
+
     ExReleaseFastMutex(&g_PolicyMutex);
     return STATUS_SUCCESS;
+}
+
+NTSTATUS EdrPolicyReplace(_In_ const VOID* Data, _In_ ULONG Size)
+{
+    return EdrPolicyReplaceForQueue(Data, Size, NULL);
 }
 
 /*

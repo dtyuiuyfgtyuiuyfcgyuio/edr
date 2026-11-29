@@ -113,13 +113,40 @@ bool TaskAbuseDetector::AnalyzeName(const std::string& rawName,
 bool TaskAbuseDetector::AnalyzeDeleteBurst(const std::string& userContext,
                                            uint64_t now100ns,
                                            Finding* out) {
-    std::deque<uint64_t>& times = m_deleteTimes[userContext];
-    times.push_back(now100ns);
-    while (!times.empty() && now100ns >= m_burstWindow100ns &&
-           now100ns - times.front() > m_burstWindow100ns)
-        times.pop_front();
-    if (times.size() < m_settings.deleteBurstThreshold) return false;
-    times.clear(); /* one burst alert per cleanup wave */
+    auto entry = m_deleteTimes.find(userContext);
+    if (entry == m_deleteTimes.end()) {
+        if (m_settings.stateCapacity == 0) return false;
+        if (m_deleteTimes.size() >= m_settings.stateCapacity) {
+            auto oldest = std::min_element(m_deleteTimes.begin(), m_deleteTimes.end(),
+                [](const auto& a, const auto& b) {
+                    const uint64_t at = a.second.back(), bt = b.second.back();
+                    return at != bt ? at < bt : a.first < b.first;
+                });
+            if (now100ns < oldest->second.back()) {
+                std::fprintf(stderr, "[edr-taskabuse] delete state capacity reached; dropping older context\n");
+                return false;
+            }
+            std::fprintf(stderr, "[edr-taskabuse] delete state capacity reached; evicting oldest context\n");
+            m_deleteTimes.erase(oldest);
+        }
+        entry = m_deleteTimes.emplace(userContext, std::deque<uint64_t>{}).first;
+    }
+    std::deque<uint64_t>& times = entry->second;
+    times.insert(std::upper_bound(times.begin(), times.end(), now100ns), now100ns);
+    const uint64_t cutoff = now100ns > m_burstWindow100ns ? now100ns - m_burstWindow100ns : 0;
+    while (!times.empty() && times.front() < cutoff) times.pop_front();
+    const auto end = std::upper_bound(times.begin(), times.end(), now100ns);
+    if (static_cast<size_t>(end - times.begin()) < m_settings.deleteBurstThreshold) {
+        // Out-of-order arrivals may otherwise grow this deque indefinitely:
+        // retain the most recent threshold-minus-one records for each user.
+        while (times.size() >= m_settings.deleteBurstThreshold && times.size() > 1) {
+            times.pop_front();
+            std::fprintf(stderr, "[edr-taskabuse] delete history capacity reached; dropping oldest timestamp\n");
+        }
+        return false;
+    }
+    times.erase(times.begin(), end); /* one burst alert per cleanup wave */
+    if (times.empty()) m_deleteTimes.erase(entry);
     *out = Finding{60, "mass scheduled task deletion (cleanup)"};
     return true;
 }
@@ -140,6 +167,7 @@ void TaskAbuseDetector::Enrich(Event& event) {
     if (opIt == event.fields.end()) return;
 
     if (opIt->second == "TASK_DELETED") {
+        if (m_settings.minScore > 60) return;
         auto userIt = event.fields.find(field::kTaskUserContext);
         auto nameIt = event.fields.find(field::kTaskName);
         Finding finding;
@@ -171,6 +199,7 @@ void TaskAbuseDetector::Enrich(Event& event) {
         }
     }
 
+    if (finding.score < m_settings.minScore) return;
     const uint64_t now = event.ts100ns;
     auto it = m_lastAlert.find(taskName);
     if (it != m_lastAlert.end()) {

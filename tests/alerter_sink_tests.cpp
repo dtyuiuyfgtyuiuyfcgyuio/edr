@@ -8,6 +8,7 @@
 #include "alerter_sink_tests.h"
 
 #include <windows.h>
+#include "audit_ledger_test_cleanup.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -44,11 +45,11 @@ std::string TempLedgerPath(const char* tag) {
     std::string path = std::string(tempDir) + "alerter_sink_" + tag + "_" +
                        std::to_string(GetCurrentProcessId()) + "_" +
                        std::to_string(++counter) + ".jsonl";
-    DeleteFileA(path.c_str());
+    RemoveAuditLedgerTestFiles(path);
     return path;
 }
 
-void RemoveQuietly(const std::string& path) { DeleteFileA(path.c_str()); }
+void RemoveQuietly(const std::string& path) { RemoveAuditLedgerTestFiles(path); }
 
 std::vector<std::string> ReadLines(const std::string& path) {
     std::ifstream in(path, std::ios::binary);

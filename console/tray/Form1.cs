@@ -115,7 +115,7 @@ public partial class Form1 : Form
 
     internal void ShowConnectionSettings()
     {
-        using var dialog = new ConnectionSettingsForm(apiClient.BaseAddress, apiClient.ApiKey);
+        using var dialog = new ConnectionSettingsForm(apiClient.BaseAddress.AbsoluteUri, apiClient.ApiKey);
         if (dialog.ShowDialog(this) != DialogResult.OK)
         {
             return;

@@ -114,6 +114,13 @@ extern "C" {
 #define EDR_TAG_REG_OPERATION 17u /* u8: 0=delete_value, 1=delete_key */
 #define EDR_TAG_PIPE_NAME 18u     /* utf16le: named pipe name (e.g. \Device\NamedPipe\pipename) */
 #define EDR_TAG_PIPE_OPERATION 19u /* u8: 0=pipe_created, 1=pipe_connected */
+#define EDR_TAG_DRIVER_LOSS_COUNTERS 20u /* EDR_DRIVER_LOSS_COUNTERS, STATS only */
+#define EDR_TAG_NEW_FILE_PATH 21u /* utf16le: confirmed rename destination, optional */
+
+typedef struct _EDR_DRIVER_LOSS_COUNTERS {
+    unsigned int corrupt_slots;
+    unsigned int policy_pin_failures;
+} EDR_DRIVER_LOSS_COUNTERS;
 
 typedef struct _EDR_EVENT_HEADER {
     unsigned int   magic;      /* EDR_EVENT_MAGIC */

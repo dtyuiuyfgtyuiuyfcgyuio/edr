@@ -19,6 +19,23 @@
 namespace edr {
 
 static constexpr size_t kMaxAlertLedgerLineBytes = 16u * 1024u * 1024u;
+static constexpr uint64_t kMaxSafeChainSequence = 9007199254740991ULL;
+
+/* Unsafe JSON numbers have already lost source low bits in jsonlite's double.
+ * Reject such chained histories, even when the old rounded hash matches. New
+ * uint64 timestamps use strings, as EventToJsonLine already does. */
+static bool HasUnsafeNumber(const jsonlite::Value& value) {
+    if (value.type == jsonlite::Type::Number) {
+        return !std::isfinite(value.number) ||
+            (std::floor(value.number) == value.number &&
+             std::fabs(value.number) > static_cast<double>(kMaxSafeChainSequence));
+    }
+    for (const auto& child : value.array)
+        if (HasUnsafeNumber(child)) return true;
+    for (const auto& child : value.object)
+        if (HasUnsafeNumber(child.second)) return true;
+    return false;
+}
 
 // ---------- hash-chain helpers (SHA-256 via BCrypt) ----------
 static std::string Sha256Hex(const std::string& text) {
@@ -66,7 +83,7 @@ static bool IsHexDigest(const std::string& value) {
 }
 
 static bool ResumeChainFromFile(const std::string& path, uint64_t& seqOut,
-                                std::string& prevOut) {
+                                std::string& prevOut, std::string& errorOut) {
     seqOut = 0; prevOut = std::string(64, '0');
     std::ifstream in(path, std::ios::binary);
     if (!in) return true; /* Open() will create a missing ledger. */
@@ -99,7 +116,7 @@ static bool ResumeChainFromFile(const std::string& path, uint64_t& seqOut,
                 cp->type != jsonlite::Type::String ||
                 ch->type != jsonlite::Type::String ||
                 !std::isfinite(cs->number) || std::floor(cs->number) != cs->number ||
-                cs->number < 1.0 || cs->number > static_cast<double>(std::numeric_limits<uint64_t>::max()) ||
+                cs->number < 1.0 || cs->number > static_cast<double>(kMaxSafeChainSequence) ||
                 cp->str != expectedPrev || !IsHexDigest(cp->str) || !IsHexDigest(ch->str)) {
                 return false;
             }
@@ -109,11 +126,14 @@ static bool ResumeChainFromFile(const std::string& path, uint64_t& seqOut,
             v.object.erase("chain_seq");
             v.object.erase("chain_prev");
             v.object.erase("chain_hash");
+            if (HasUnsafeNumber(v)) {
+                errorOut = "alert ledger has an incompatible unsafe integer payload; preserve the original and use a new ledger path";
+                return false;
+            }
             const std::string payloadHash = Sha256Hex(StableJson(v));
             if (ChainHashFor(seq, expectedPrev, payloadHash) != chainHash) return false;
             chained = true;
             expectedPrev = chainHash;
-            if (expectedSeq == std::numeric_limits<uint64_t>::max()) return false;
             ++expectedSeq;
         } catch (...) {
             return false;
@@ -128,15 +148,13 @@ static bool ResumeChainFromFile(const std::string& path, uint64_t& seqOut,
 }
 
 static bool ResumeChainFromHandle(HANDLE file, uint64_t& seqOut,
-                                  std::string& prevOut) {
-    seqOut = 0;
-    prevOut = std::string(64, '0');
+                                  std::string& prevOut, std::string& errorOut) {
     LARGE_INTEGER beginning = {};
     if (!SetFilePointerEx(file, beginning, nullptr, FILE_BEGIN)) return false;
 
-    uint64_t expectedSeq = 1;
-    std::string expectedPrev(64, '0');
-    bool chained = false;
+    uint64_t expectedSeq = seqOut + 1;
+    std::string expectedPrev = prevOut;
+    bool chained = seqOut != 0;
     std::string pending;
     auto consumeLine = [&](std::string line) -> bool {
         if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -155,7 +173,7 @@ static bool ResumeChainFromHandle(HANDLE file, uint64_t& seqOut,
                 ch->type != jsonlite::Type::String ||
                 !std::isfinite(cs->number) || std::floor(cs->number) != cs->number ||
                 cs->number < 1.0 ||
-                cs->number > static_cast<double>(std::numeric_limits<uint64_t>::max()) ||
+                cs->number > static_cast<double>(kMaxSafeChainSequence) ||
                 cp->str != expectedPrev || !IsHexDigest(cp->str) ||
                 !IsHexDigest(ch->str)) return false;
             const uint64_t seq = static_cast<uint64_t>(cs->number);
@@ -164,11 +182,14 @@ static bool ResumeChainFromHandle(HANDLE file, uint64_t& seqOut,
             v.object.erase("chain_seq");
             v.object.erase("chain_prev");
             v.object.erase("chain_hash");
+            if (HasUnsafeNumber(v)) {
+                errorOut = "alert ledger has an incompatible unsafe integer payload; preserve the original and use a new ledger path";
+                return false;
+            }
             if (ChainHashFor(seq, expectedPrev, Sha256Hex(StableJson(v))) != chainHash)
                 return false;
             chained = true;
             expectedPrev = chainHash;
-            if (expectedSeq == std::numeric_limits<uint64_t>::max()) return false;
             ++expectedSeq;
             return true;
         } catch (...) {
@@ -285,7 +306,7 @@ static HANDLE OpenProtectedAlertsLedger(const std::string& path,
                 std::to_string(infoError) + ")";
         return INVALID_HANDLE_VALUE;
     }
-    if ((fileInfo.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT |
+    if (fileInfo.nNumberOfLinks != 1 || (fileInfo.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT |
                                       FILE_ATTRIBUTE_DIRECTORY)) != 0) {
         LocalFree(dacl);
         CloseHandle(file);
@@ -453,9 +474,9 @@ std::string AlertToJsonLine(const Alert& alert, bool redact) {
     line += jsonlite::escape(alert.severity);
     line += "\",\"action\":\"";
     line += jsonlite::escape(alert.action);
-    line += "\",\"ts_100ns\":";
+    line += "\",\"ts_100ns\":\"";
     line += std::to_string(ev.ts100ns);
-    line += ",\"pid\":";
+    line += "\",\"pid\":";
     line += std::to_string(ev.pid);
     line += ",\"type\":\"";
     line += EventTypeName(ev.type);
@@ -480,6 +501,9 @@ std::string AlertToJsonLine(const Alert& alert, bool redact) {
         line += "\"";
     }
     line += "}";
+    if (!alert.incidentAlertRef.empty()) {
+        line += ",\"alert_ref\":\"" + jsonlite::escape(alert.incidentAlertRef) + "\"";
+    }
     if (!alert.mitreAttack.empty()) {
         line += ",\"mitre_attack\":[";
         bool maFirst = true;
@@ -546,36 +570,65 @@ Alerter::Alerter(std::string alertsPath, bool redact, bool useEventLog,
     : m_path(std::move(alertsPath)), m_redact(redact),
       m_useEventLog(useEventLog), m_appendFunction(std::move(appendFunction)) {}
 
+void Alerter::SetSegmentLimits(uint64_t maxRecords, uint64_t maxBytes) {
+    m_segmentMaxRecords = maxRecords == 0 ? 1 : maxRecords;
+    m_segmentMaxBytes = maxBytes == 0 ? 1 : maxBytes;
+}
+
+void Alerter::SetMaxRetainedSegments(size_t maxRetained) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_segments.SetMaxRetainedSegments(maxRetained);
+}
+
+void Alerter::SetStorageLimits(size_t maxRetainedSegments,
+                               uint64_t maxTotalBytes) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_segments.SetStorageLimits(maxRetainedSegments, maxTotalBytes);
+}
+
+bool Alerter::RetainHotSegments(size_t maxRetained, std::string& error) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_appendFunction || !m_opened || m_writeFailed) {
+        error = "segmented alert ledger is not active";
+        return false;
+    }
+    return m_segments.RetainHotSegments(maxRetained, error, false);
+}
+
 Alerter::~Alerter() {
     Close();
 }
 
 bool Alerter::ResumeChain() {
     if (m_appendFunction)
-        return ResumeChainFromFile(m_path, m_chainSeq, m_chainPrev);
+        return ResumeChainFromFile(m_path, m_chainSeq, m_chainPrev, m_lastWriteError);
     return m_fileHandle != nullptr && ResumeChainFromHandle(
-        static_cast<HANDLE>(m_fileHandle), m_chainSeq, m_chainPrev);
+        static_cast<HANDLE>(m_fileHandle), m_chainSeq, m_chainPrev, m_lastWriteError);
 }
 
 bool Alerter::Open() {
     if (m_opened || m_writeFailed) return false;
     if (!m_appendFunction) {
         std::string openError;
-        HANDLE file = OpenProtectedAlertsLedger(m_path, openError);
-        if (file == INVALID_HANDLE_VALUE) {
+        if (!m_segments.Open(m_path, "alerts", OpenProtectedAlertsLedger,
+                             ResumeChainFromHandle, openError,
+                             m_segmentMaxRecords, m_segmentMaxBytes)) {
             m_writeFailed = true;
             m_lastWriteError = std::move(openError);
             return false;
         }
-        m_fileHandle = file;
+        m_fileHandle = m_segments.Handle();
+        m_chainSeq = m_segments.Sequence();
+        m_chainPrev = m_segments.PreviousHash();
     }
-    if (!ResumeChain()) {
+    if (m_appendFunction && !ResumeChain()) {
         if (m_fileHandle != nullptr) {
-            CloseHandle(static_cast<HANDLE>(m_fileHandle));
+            m_segments.Close();
             m_fileHandle = nullptr;
         }
         m_writeFailed = true;
-        m_lastWriteError = "alert ledger history validation failed";
+        if (m_lastWriteError.empty())
+            m_lastWriteError = "alert ledger history validation failed";
         return false;
     }
     if (m_useEventLog) {
@@ -593,6 +646,28 @@ Alerter::WriteStatus Alerter::GetWriteStatus() const {
     status.writeFailures = m_writeFailures;
     status.chainSequence = m_chainSeq;
     status.lastError = m_lastWriteError;
+    if (!m_appendFunction) {
+        const auto segments = m_segments.Snapshot();
+        status.segmented = segments.available;
+        status.segmentSequence = segments.sequence;
+        status.segmentRecords = segments.records;
+        status.segmentBytes = segments.bytes;
+        status.segmentRecordLimit = segments.recordLimit;
+        status.segmentByteLimit = segments.byteLimit;
+        status.totalBytes = segments.totalBytes;
+        status.quotaBytes = segments.quotaBytes;
+        status.manifestBytes = segments.manifestBytes;
+        status.quotaWarning = segments.quotaWarning;
+        status.manifestWarning = segments.manifestWarning;
+        status.storageState = segments.storageState;
+        status.sealedSegments = segments.sealedSegments;
+        status.archivedSegments = segments.archivedSegments;
+        status.coverageStatus = segments.coverageStatus;
+        status.writable = status.writable && segments.storageState != "failed" &&
+            segments.storageState != "unavailable" &&
+            segments.storageState != "quota_exhausted" &&
+            segments.storageState != "manifest_exhausted";
+    }
     return status;
 }
 
@@ -606,6 +681,11 @@ void Alerter::OnAlert(const Alert& alert) {
     bool persisted = false;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_opened && !m_writeFailed && m_chainSeq >= kMaxSafeChainSequence) {
+            m_writeFailed = true;
+            ++m_writeFailures;
+            m_lastWriteError = "alert ledger chain sequence exhausted";
+        }
         if (m_opened && !m_writeFailed) {
             /* A partial prior append can leave a malformed JSONL tail. Never
              * extend that file or represent a later alert as persisted. */
@@ -631,26 +711,8 @@ void Alerter::OnAlert(const Alert& alert) {
                 appendError = "alert ledger append threw an unknown exception";
             }
         } else if (m_fileHandle != nullptr) {
-            std::string record = line + "\n";
-            if (record.size() > MAXDWORD) {
-                appendError = "alert ledger record exceeds the Windows write limit";
-            } else {
-                DWORD bytesWritten = 0;
-                const DWORD bytesToWrite = static_cast<DWORD>(record.size());
-                HANDLE file = static_cast<HANDLE>(m_fileHandle);
-                if (!WriteFile(file, record.data(), bytesToWrite,
-                               &bytesWritten, nullptr)) {
-                    appendError = "alert ledger WriteFile failed with error " +
-                                  std::to_string(GetLastError());
-                } else if (bytesWritten != bytesToWrite) {
-                    appendError = "alert ledger WriteFile completed a short write";
-                } else if (!FlushFileBuffers(file)) {
-                    appendError = "alert ledger FlushFileBuffers failed with error " +
-                                  std::to_string(GetLastError());
-                } else {
-                    appendOk = true;
-                }
-            }
+            appendOk = m_segments.Append(line + "\n", appendError);
+            m_fileHandle = m_segments.Handle();
         } else {
             appendError = "alert ledger is not open";
         }
@@ -662,8 +724,12 @@ void Alerter::OnAlert(const Alert& alert) {
             persisted = true;
             m_lastWriteError.clear();
         } else {
-            m_writeFailed = true;
-            ++m_writeFailures;
+            const bool capacityRejected = !m_appendFunction &&
+                m_segments.CapacityRejected();
+            if (!capacityRejected) {
+                m_writeFailed = true;
+                ++m_writeFailures;
+            }
             m_lastWriteError = appendError.empty()
                 ? "alert ledger append failed" : std::move(appendError);
         }
@@ -705,7 +771,7 @@ void Alerter::WriteEventLog(const std::string& line, const std::string& severity
 void Alerter::Close() {
     std::lock_guard<std::mutex> lock(m_mutex);
     if (m_fileHandle != nullptr) {
-        CloseHandle(static_cast<HANDLE>(m_fileHandle));
+        m_segments.Close();
         m_fileHandle = nullptr;
     }
     m_opened = false;

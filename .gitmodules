@@ -1,0 +1,3 @@
+[submodule "iMonitorSDK"]
+	path = iMonitorSDK
+	url = https://github.com/wecooperate/iMonitorSDK.git

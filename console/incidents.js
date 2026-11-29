@@ -28,12 +28,17 @@ const { resolveWithinBase } = require('./path_guard');
 const MAX_INCIDENTS = 1000;
 const MAX_RECORDS_SCANNED = 200000;
 const MAX_INCIDENT_FILE_BYTES = 256 * 1024 * 1024;
-const MAX_INCIDENT_RECORD_BYTES = 64 * 1024;
+const MAX_INCIDENT_RECORD_BYTES = 8 * 1024 * 1024;
 const MAX_INCIDENT_STATES = 50000;
 const MAX_STAGES = 32;
+const MAX_ALERT_REFERENCES = 32;
 const MAX_LIST = 64;
 const FIELD_MAX = 512;
+const UINT64_MAX_DECIMAL = '18446744073709551615';
 const SEVERITY_RANK = Object.freeze({ info: 0, low: 1, medium: 2, high: 3, critical: 4 });
+function isAlertReference(value) {
+    return typeof value === 'string' && /^ia-[0-9a-f]{32}-[1-9][0-9]{0,19}$/.test(value);
+}
 function sameFile(left, right) {
     return left.dev === right.dev && left.ino === right.ino && left.size === right.size &&
         left.mtimeNs === right.mtimeNs && left.ctimeNs === right.ctimeNs;
@@ -85,6 +90,30 @@ function asInt(value, fallback = 0) {
     return Math.trunc(num);
 }
 
+function asFiletime100ns(value) {
+    if (value === undefined || value === null) return '0';
+    let decimal;
+    if (typeof value === 'string') {
+        if (!/^(0|[1-9][0-9]*)$/.test(value)) return null;
+        decimal = value;
+    } else if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) {
+        /* Safe JSON-number timestamps are accepted only for old history. */
+        decimal = String(value);
+    } else {
+        return null;
+    }
+    if (decimal.length > UINT64_MAX_DECIMAL.length ||
+        (decimal.length === UINT64_MAX_DECIMAL.length && decimal > UINT64_MAX_DECIMAL))
+        return null;
+    return decimal;
+}
+
+function compareFiletime100ns(left, right) {
+    const a = BigInt(left);
+    const b = BigInt(right);
+    return a < b ? -1 : a > b ? 1 : 0;
+}
+
 /* Bounded string list: drops non-strings, caps length and entry count. */
 function asTextList(value, maxEntries = MAX_LIST) {
     if (!Array.isArray(value)) return [];
@@ -101,13 +130,16 @@ function normalizeStage(raw) {
     if (!raw || typeof raw !== 'object') return null;
     const tactic = asText(raw.tactic, 64);
     if (!tactic) return null;
+    const firstSeen100ns = asFiletime100ns(raw.firstSeen100ns);
+    const lastSeen100ns = asFiletime100ns(raw.lastSeen100ns);
+    if (firstSeen100ns === null || lastSeen100ns === null) return null;
     return {
         tactic,
         rule: asText(raw.rule, 64),
         severity: asText(raw.severity, 16),
         alertCount: asInt(raw.alertCount),
-        firstSeen100ns: asInt(raw.firstSeen100ns),
-        lastSeen100ns: asInt(raw.lastSeen100ns),
+        firstSeen100ns,
+        lastSeen100ns,
     };
 }
 
@@ -125,6 +157,14 @@ function normalizeIncident(raw) {
         }
     }
     const severity = asText(raw.severity, 16);
+    const firstSeen100ns = asFiletime100ns(raw.firstSeen100ns);
+    const lastSeen100ns = asFiletime100ns(raw.lastSeen100ns);
+    if (firstSeen100ns === null || lastSeen100ns === null) return null;
+    const refs = raw.alertRefs;
+    if (refs !== undefined && (!Array.isArray(refs) || refs.length > MAX_ALERT_REFERENCES ||
+        !refs.every(isAlertReference) || new Set(refs).size !== refs.length)) return null;
+    const reason = asText(raw.reason, 64);
+    const mergedInto = asText(raw.merged_into, 64);
     return {
         id,
         host: asText(raw.host, 256),
@@ -133,23 +173,39 @@ function normalizeIncident(raw) {
         severity: Object.prototype.hasOwnProperty.call(SEVERITY_RANK, severity) ? severity : 'info',
         score: Math.max(0, Math.min(100, asInt(raw.score))),
         alertCount: Math.max(0, asInt(raw.alertCount)),
-        firstSeen100ns: asInt(raw.firstSeen100ns),
-        lastSeen100ns: asInt(raw.lastSeen100ns),
+        firstSeen100ns,
+        lastSeen100ns,
         rules: asTextList(raw.rules),
         tactics: asTextList(raw.tactics).map(t => t.slice(0, 64)),
         stages,
+        ...(reason ? { reason } : {}),
+        ...(mergedInto ? { mergedInto } : {}),
+        ...(refs === undefined ? {} : { alertRefs: refs.slice() }),
     };
+}
+
+function incidentState(raw) {
+    const kind = asText(raw.kind, 16);
+    if (kind === 'open' || kind === 'update') return 'open';
+    if (kind === 'merged') return 'merged';
+    return 'closed';
 }
 
 /**
  * Read incidents.jsonl and return the latest state of every incident.
  *
- * `kind` on the last record per incident determines open vs closed: a chain
- * that was opened but never closed is `open`, otherwise `closed`. A broken
- * chain or torn append never contributes records to the returned state.
+ * `open` and `update` records produce live state, `merged` records retain the
+ * terminal victim identity and survivor reference, and `incident` records
+ * produce closed state. Historical `open`/`incident` records remain readable.
+ * A broken chain or torn append never contributes records to returned state.
  */
 function loadIncidents(dataDir, options = {}) {
     const file = options.file || incidentFile(dataDir);
+    if (fs.existsSync(`${file}.segments.json`)) return {
+        incidents: [], malformed: 0, scanned: 0, exists: true,
+        integrity: { status: 'unreadable', reason: 'segmented_ledger_requires_async_reader' },
+        completeness: { status: 'unavailable', reason: 'segmented_ledger_requires_async_reader' },
+    };
     const maxIncidents = options.maxIncidents || MAX_INCIDENTS;
     const latest = new Map();
     let malformed = 0;
@@ -185,7 +241,7 @@ function loadIncidents(dataDir, options = {}) {
         if (!incident) { malformed += 1; continue; }
         latest.set(incident.id, {
             incident,
-            kind: asText(parsed.kind, 16) === 'open' ? 'open' : 'closed',
+            kind: incidentState(parsed),
         });
     }
 
@@ -203,8 +259,8 @@ function loadIncidents(dataDir, options = {}) {
     }
     /* Sort the full replay before applying the service capacity limit. */
     incidents.sort((left, right) => {
-        if (left.lastSeen100ns !== right.lastSeen100ns)
-            return left.lastSeen100ns > right.lastSeen100ns ? -1 : 1;
+        const byLastSeen = compareFiletime100ns(left.lastSeen100ns, right.lastSeen100ns);
+        if (byLastSeen !== 0) return -byLastSeen;
         if (left.id === right.id) return 0;
         return left.id < right.id ? -1 : 1;
     });
@@ -279,14 +335,15 @@ async function loadIncidentsAsync(dataDir, options = {}) {
             }
             latest.set(incident.id, {
                 incident,
-                kind: asText(raw.kind, 16) === 'open' ? 'open' : 'closed',
+                kind: incidentState(raw),
             });
         },
     });
     const integrity = asyncIntegrity(verification);
     const scanned = verification.total || 0;
     const complete = () => ({
-        status: 'complete',
+        status: verification.history === 'retained_range' ? 'retained_range' : 'complete',
+        history: verification.history || 'complete',
         scanned,
         limit: maxRecords,
     });
@@ -327,8 +384,8 @@ async function loadIncidentsAsync(dataDir, options = {}) {
     for (const entry of latest.values())
         incidents.push({ ...entry.incident, state: entry.kind });
     incidents.sort((left, right) => {
-        if (left.lastSeen100ns !== right.lastSeen100ns)
-            return left.lastSeen100ns > right.lastSeen100ns ? -1 : 1;
+        const byLastSeen = compareFiletime100ns(left.lastSeen100ns, right.lastSeen100ns);
+        if (byLastSeen !== 0) return -byLastSeen;
         if (left.id === right.id) return 0;
         return left.id < right.id ? -1 : 1;
     });
@@ -365,7 +422,7 @@ function findIncident(dataDir, id, options = {}) {
 function buildGraph(incident) {
     if (!incident) return null;
     const ordered = [...incident.stages].sort(
-        (left, right) => left.firstSeen100ns - right.firstSeen100ns);
+        (left, right) => compareFiletime100ns(left.firstSeen100ns, right.firstSeen100ns));
 
     const nodes = ordered.map((stage, index) => ({
         id: `stage-${index}`,
@@ -407,7 +464,10 @@ function buildGraph(incident) {
 function filterIncidents(incidents, filters = {}) {
     let result = incidents;
     if (filters.severity) result = result.filter(i => i.severity === filters.severity);
-    if (filters.state) result = result.filter(i => i.state === filters.state);
+    if (filters.state === 'closed')
+        result = result.filter(i => i.state !== 'open');
+    else if (filters.state)
+        result = result.filter(i => i.state === filters.state);
     if (filters.host) {
         const needle = filters.host.toLowerCase();
         result = result.filter(i => i.host.toLowerCase().includes(needle));
@@ -468,6 +528,7 @@ module.exports = {
     filterIncidents,
     summarize,
     normalizeIncident,
+    isAlertReference,
     MAX_INCIDENTS,
     MAX_RECORDS_SCANNED,
     MAX_INCIDENT_FILE_BYTES,

@@ -257,6 +257,39 @@ test('reopening the same incident ignores older detail and graph responses', asy
     assert.doesNotMatch(app.elements.get('incidentChainBody').innerHTML, /Old chain/);
 });
 
+test('stage timeline sorts adjacent uint64 FILETIME strings without Number precision loss', async () => {
+    const calls = [];
+    const stages = [
+        { tactic: 'later-stage', firstSeen100ns: '9007199254740993',
+            lastSeen100ns: '9007199254740993' },
+        { tactic: 'earlier-stage', firstSeen100ns: '9007199254740992',
+            lastSeen100ns: '9007199254740992' },
+    ];
+    const app = harness(url => {
+        calls.push(url);
+        if (url === '/api/incidents?limit=100&offset=0')
+            return Promise.resolve(response(200, page(['precise'], 1)));
+        if (url === '/api/incidents/precise')
+            return Promise.resolve(response(200, { incident: {
+                ...incident('precise'), firstSeen100ns: '9007199254740992',
+                lastSeen100ns: '9007199254740993', stages,
+            } }));
+        if (url === '/api/incidents/precise/graph')
+            return Promise.resolve(response(200, { graph: { nodes: [], edges: [] } }));
+        throw new Error(`unexpected incident UI request: ${url}`);
+    });
+    app.trigger('tab', 'click');
+    await settle();
+    app.clickIncident(0);
+    await settle();
+
+    const html = app.elements.get('incidentDetailBody').innerHTML;
+    assert.ok(html.indexOf('earlier-stage') < html.indexOf('later-stage'), html);
+    assert.match(html, /"firstSeen100ns": "9007199254740992"/);
+    assert.match(html, /"lastSeen100ns": "9007199254740993"/);
+    assert.ok(calls.includes('/api/incidents/precise'));
+});
+
 test('closing an incident invalidates late detail and graph responses, then allows reopening', async t => {
     const outcomes = ['success', 'unauthorized', 'http-error', 'network-error'];
     for (const surface of ['detail', 'graph']) {

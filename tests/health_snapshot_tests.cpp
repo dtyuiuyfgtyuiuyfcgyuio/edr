@@ -11,6 +11,7 @@
 #include "event_bus.h"
 #include "collector.h"
 #include "health_heartbeat.h"
+#include "response_health_components.h"
 #include "json_lite.h"
 #include "reporter.h"
 #include "syslog_forwarder.h"
@@ -99,7 +100,9 @@ void TestComponentLimitBoundaryAndNullBus() {
     HS_CHECK(nullBus.find("bus_dropped")->type == jsonlite::Type::Null);
     for (const char* key : {"bus_capacity", "bus_high_watermark", "bus_in_flight",
          "bus_overflow_dropped", "bus_consumer_failed", "bus_abandoned",
-         "bus_consumed", "bus_deduplicated", "bus_oldest_pending_ms"}) {
+         "bus_consumed", "bus_deduplicated", "bus_oldest_pending_ms",
+         "bus_byte_capacity", "bus_max_event_bytes", "bus_pending_bytes",
+         "bus_high_watermark_bytes", "bus_byte_evicted", "bus_oversized_dropped"}) {
         HS_CHECK(nullBus.find(key) != nullptr);
         HS_CHECK(nullBus.find(key)->type == jsonlite::Type::Null);
     }
@@ -115,18 +118,29 @@ void TestEventBusLossBreakdown() {
     auto sample = jsonlite::parse(heartbeat.Snapshot());
     for (const char* key : {"bus_capacity", "bus_high_watermark", "bus_in_flight",
          "bus_overflow_dropped", "bus_consumer_failed", "bus_abandoned",
-         "bus_consumed", "bus_deduplicated", "bus_oldest_pending_ms"})
+         "bus_consumed", "bus_deduplicated", "bus_oldest_pending_ms",
+         "bus_byte_capacity", "bus_max_event_bytes", "bus_pending_bytes",
+         "bus_high_watermark_bytes", "bus_byte_evicted", "bus_oversized_dropped"})
         HS_CHECK(sample.find(key) != nullptr);
     HS_CHECK(sample.find("bus_capacity")->asNumber() == 1);
     HS_CHECK(sample.find("bus_high_watermark")->asNumber() == 1);
     HS_CHECK(sample.find("bus_pending")->asNumber() == 1);
     HS_CHECK(sample.find("bus_overflow_dropped")->asNumber() == 1);
     HS_CHECK(sample.find("bus_consumer_failed")->asNumber() == 0);
+    HS_CHECK(sample.find("bus_byte_capacity")->asNumber() ==
+             static_cast<double>(edr::EventBus::kDefaultByteCapacity));
+    HS_CHECK(sample.find("bus_max_event_bytes")->asNumber() ==
+             static_cast<double>(edr::EventBus::kDefaultMaxEventBytes));
+    HS_CHECK(sample.find("bus_pending_bytes")->asNumber() > 0);
+    HS_CHECK(sample.find("bus_high_watermark_bytes")->asNumber() > 0);
+    HS_CHECK(sample.find("bus_byte_evicted")->asNumber() == 0);
+    HS_CHECK(sample.find("bus_oversized_dropped")->asNumber() == 0);
     bus.Stop();
     sample = jsonlite::parse(heartbeat.Snapshot());
     HS_CHECK(sample.find("bus_dropped")->asNumber() == 2);
     HS_CHECK(sample.find("bus_abandoned")->asNumber() == 1);
     HS_CHECK(sample.find("bus_pending")->asNumber() == 0);
+    HS_CHECK(sample.find("bus_pending_bytes")->asNumber() == 0);
     HS_CHECK(sample.find("bus_oldest_pending_ms")->asNumber() == 0);
 }
 
@@ -429,6 +443,45 @@ void TestReporterDeliveryResultsReachHeartbeatIndependently() {
     HS_CHECK(sample.find("event_reporter_last_success_100ns")->asString().size() >= 17);
 }
 
+void TestResponseHealthSnapshotsMapToComponentsAndJson() {
+    edr::AutoResponder::HealthStatus autoResponse;
+    autoResponse.queueDropped = 5;
+    autoResponse.queueCapacity = 64;
+    const auto autoComponent = edr::MakeAutoResponderHealthComponent(autoResponse);
+    HS_CHECK(autoComponent.name == "auto_response");
+    HS_CHECK(autoComponent.state == "degraded");
+    HS_CHECK(autoComponent.countersAvailable);
+    HS_CHECK(autoComponent.counters.at("queue_dropped") == 5);
+    HS_CHECK(autoComponent.counters.at("queue_capacity") == 64);
+
+    edr::ResponseServerHealth listener;
+    listener.state = "failed";
+    listener.listenerFailures = 2;
+    listener.lastError = ERROR_NOT_ENOUGH_MEMORY;
+    const auto responseComponent = edr::MakeResponseServerHealthComponent(listener);
+    HS_CHECK(responseComponent.name == "response_server");
+    HS_CHECK(responseComponent.state == "failed");
+    HS_CHECK(responseComponent.countersAvailable);
+    HS_CHECK(responseComponent.counters.at("listener_failures") == 2);
+    HS_CHECK(responseComponent.counters.at("last_error_win32") == ERROR_NOT_ENOUGH_MEMORY);
+    for (const auto* storageState : {"quota_exhausted", "manifest_exhausted", "warning"}) {
+        auto blocked = listener;
+        blocked.state = "listening";
+        blocked.storageState = storageState;
+        blocked.auditAvailable = true;
+        blocked.auditWritable = false;
+        HS_CHECK(edr::MakeResponseServerHealthComponent(blocked).state == storageState);
+    }
+
+    const auto sample = Snapshot({autoComponent, responseComponent});
+    const auto& components = sample.find("components")->array;
+    HS_CHECK(components.size() == 2);
+    HS_CHECK(components[0].find("counters")->find("queue_dropped")->asNumber() == 5);
+    HS_CHECK(components[1].find("state")->asString() == "failed");
+    HS_CHECK(components[1].find("counters")->find("last_error_win32")->asNumber() ==
+             ERROR_NOT_ENOUGH_MEMORY);
+}
+
 } // namespace
 
 void RunHealthSnapshotTests() {
@@ -451,4 +504,5 @@ void RunHealthSnapshotTests() {
     TestReporterSpoolFailuresStayPerReporter();
     TestSyslogHealthDistinguishesDisabledAndFailed();
     TestReporterDeliveryResultsReachHeartbeatIndependently();
+    TestResponseHealthSnapshotsMapToComponentsAndJson();
 }

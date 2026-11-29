@@ -34,11 +34,39 @@ void TestSuspiciousTask() {
 void TestRepeatedDeletion() {
     edr::ScheduledTaskDetector detector(true, 300, 128);
     const uint64_t base = 2000000000ULL;
-    detector.Enrich(Task("TASK_REGISTERED", "\\Temp\\UpdateTask", "SYSTEM", base));
+    edr::Event registered = Task("TASK_REGISTERED", "\\Temp\\UpdateTask", "SYSTEM", base);
+    detector.Enrich(registered);
     edr::Event event = Task("TASK_DELETED", "\\Temp\\UpdateTask", "SYSTEM", base + 1);
     detector.Enrich(event);
     ST_CHECK(event.fields.at(edr::field::kScheduledTaskScore) == "80");
     ST_CHECK(event.fields.at(edr::field::kScheduledTaskVerdict) == "SUSPICIOUS");
+}
+void TestCapacityPreservesUnrelatedRecentTask() {
+    edr::ScheduledTaskDetector detector(true, 300, 2);
+    auto a = Task("TASK_REGISTERED", "A", "SYSTEM", 100);
+    auto b = Task("TASK_REGISTERED", "B", "SYSTEM", 101);
+    auto refreshA = Task("TASK_REGISTERED", "A", "SYSTEM", 102);
+    detector.Enrich(a); detector.Enrich(b); detector.Enrich(refreshA);
+    auto deletedB = Task("TASK_DELETED", "B", "SYSTEM", 103);
+    detector.Enrich(deletedB);
+    ST_CHECK(deletedB.fields.at(edr::field::kScheduledTaskScore) == "80");
+}
+void TestOutOfOrderDeletePreservesLaterRegistration() {
+    edr::ScheduledTaskDetector detector(true, 300, 2);
+    auto registered = Task("TASK_REGISTERED", "A", "SYSTEM", 200);
+    auto older = Task("TASK_DELETED", "A", "SYSTEM", 100);
+    auto newer = Task("TASK_DELETED", "A", "SYSTEM", 201);
+    detector.Enrich(registered); detector.Enrich(older); detector.Enrich(newer);
+    ST_CHECK(older.fields.find(edr::field::kScheduledTaskScore) == older.fields.end());
+    ST_CHECK(newer.fields.at(edr::field::kScheduledTaskScore) == "80");
+}
+void TestOlderArrivalDoesNotEvictRecentTask() {
+    edr::ScheduledTaskDetector detector(true, 300, 1);
+    auto recent = Task("TASK_REGISTERED", "A", "SYSTEM", 200);
+    auto older = Task("TASK_REGISTERED", "B", "SYSTEM", 100);
+    auto deleted = Task("TASK_DELETED", "A", "SYSTEM", 201);
+    detector.Enrich(recent); detector.Enrich(older); detector.Enrich(deleted);
+    ST_CHECK(deleted.fields.at(edr::field::kScheduledTaskScore) == "80");
 }
 void TestDisabled() {
     edr::ScheduledTaskDetector detector(false, 300, 128);
@@ -50,5 +78,8 @@ void TestDisabled() {
 void RunScheduledTaskDetectorTests() {
     TestSuspiciousTask();
     TestRepeatedDeletion();
+    TestCapacityPreservesUnrelatedRecentTask();
+    TestOutOfOrderDeletePreservesLaterRegistration();
+    TestOlderArrivalDoesNotEvictRecentTask();
     TestDisabled();
 }

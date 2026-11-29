@@ -54,6 +54,17 @@ public:
         m_kernelQueueCounterObserved.store(true);
     }
 
+    void ResetKernelStats() noexcept {
+        m_kernelQueueCounterObserved.store(false);
+        m_kernelLossCountersObserved.store(false);
+    }
+
+    void ObserveKernelLossCounters(const EDR_DRIVER_LOSS_COUNTERS& stats) noexcept {
+        m_kernelLossCounters.store((static_cast<uint64_t>(stats.corrupt_slots) << 32) |
+            stats.policy_pin_failures);
+        m_kernelLossCountersObserved.store(true);
+    }
+
     CollectorHealthSnapshot Snapshot(
         const std::string& stoppedState = "stopped",
         uint64_t activeWatches = 0,
@@ -94,6 +105,12 @@ public:
                                     m_kernelQueueDropped.load());
             sample.counters.emplace("kernel_queue_dropped_counter_bits", 32);
         }
+        if (m_kernelLossCountersObserved.load()) {
+            const auto stats = m_kernelLossCounters.load();
+            sample.counters.emplace("kernel_queue_corrupt_slots", stats >> 32);
+            sample.counters.emplace("kernel_policy_pin_failures", static_cast<uint32_t>(stats));
+            sample.counters.emplace("kernel_loss_counter_bits", 32);
+        }
         return sample;
     }
 
@@ -110,6 +127,8 @@ private:
     std::atomic<unsigned> m_sourceState{0};
     std::atomic<bool> m_kernelQueueCounterObserved{false};
     std::atomic<uint32_t> m_kernelQueueDropped{0};
+    std::atomic<bool> m_kernelLossCountersObserved{false};
+    std::atomic<uint64_t> m_kernelLossCounters{0};
 };
 
 inline void ObserveDriverStatsHealth(CollectorRuntimeHealth& health,

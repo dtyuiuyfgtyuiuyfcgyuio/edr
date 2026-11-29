@@ -1,4 +1,5 @@
 #include <windows.h>
+#include "audit_ledger_test_cleanup.h"
 #include <aclapi.h>
 #include <sddl.h>
 
@@ -49,6 +50,8 @@
 #include "driver_load_detector_tests.h"
 #include "canary_detector_tests.h"
 #include "hook_persistence_detector_tests.h"
+#include "firewall_tamper_detector_tests.h"
+#include "scheduled_task_detector_tests.h"
 #include "task_abuse_detector_tests.h"
 #include "masquerade_detector_tests.h"
 #include "accessibility_hijack_detector_tests.h"
@@ -1387,7 +1390,7 @@ static void TestResponseServerQuarantineDryRun() {
     CHECK(contents.str().find("\"effective_mode\":\"dry_run\"") != std::string::npos);
     CHECK(contents.str().find("\"status\":\"accepted\"") != std::string::npos);
     CHECK(contents.str().find("C:\\\\Temp\\\\dry-run.bin") != std::string::npos);
-    DeleteFileA(path.c_str());
+    RemoveAuditLedgerTestFiles(path);
 }
 
 static void TestResponseKeyAuditAndReplay() {
@@ -1435,7 +1438,7 @@ static void TestResponseKeyAuditAndReplay() {
 static void TestResponseLedgerWriteFailureState() {
     const std::string path = "edr-native-write-failure-" +
         std::to_string(GetCurrentProcessId()) + ".jsonl";
-    DeleteFileA(path.c_str());
+    RemoveAuditLedgerTestFiles(path);
     std::string error;
     ResponseActionRequest request;
     request.requestId = "aaaaaaaa-1234-1234-1234-123456789abc";
@@ -1482,7 +1485,7 @@ static void TestResponseLedgerWriteFailureState() {
     CHECK(ledger.Outcome(result, error));
     CHECK(writes == 4 && ledger.State().writable);
     ledger.Close();
-    DeleteFileA(path.c_str());
+    RemoveAuditLedgerTestFiles(path);
 
     ResponseAuditLedger partial([](HANDLE file, const std::string& line) {
         DWORD written = 0;
@@ -1500,7 +1503,7 @@ static void TestResponseLedgerWriteFailureState() {
     CHECK(!partial.Open(path, error));
     CHECK(!partial.State().available);
     CHECK(ReadWholeFile(path) == truncated);
-    DeleteFileA(path.c_str());
+    RemoveAuditLedgerTestFiles(path);
 }
 
 static void TestResponseLedgerReadinessState() {
@@ -1538,7 +1541,7 @@ static void TestResponseLedgerReadinessState() {
     state = ledger.State();
     CHECK(state.available && !state.pending && state.writable);
     ledger.Close();
-    DeleteFileA(path.c_str());
+    RemoveAuditLedgerTestFiles(path);
 }
 
 static void TestResponseAuditOutcomeCorrelation() {
@@ -1606,6 +1609,9 @@ static void TestResponseAuditOutcomeCorrelation() {
 
     /* Older flat records had no record_type or chain fields; they remain
      * readable as a legacy prefix and can be followed by chained records. */
+    // A separate legacy fixture must also start without the previous ledger's
+    // committed manifest; replacing that ledger in place is corruption.
+    RemoveAuditLedgerTestFiles(path);
     contents = "{\"timestamp\":\"134348719355421281\",\"action\":\"terminate\","
                "\"effective_mode\":\"dry_run\",\"status\":\"accepted\","
                "\"requestId\":\"" + firstId + "\",\"target\":{\"pid\":1,"
@@ -1616,7 +1622,7 @@ static void TestResponseAuditOutcomeCorrelation() {
         CHECK(ledger.Open(path, error));
         CHECK(ledger.Contains(firstId));
     }
-    DeleteFileA(path.c_str());
+    RemoveAuditLedgerTestFiles(path);
 }
 
 static void TestResponseServerFailsClosedWithoutKey() {
@@ -1658,7 +1664,7 @@ static void TestResponseServerExecuteStopRace() {
     ResponseActionResult result;
     CHECK(!server.ExecuteTerminate({}, result));
     DeleteFileA(keyPath.c_str());
-    DeleteFileA(auditPath.c_str());
+    RemoveAuditLedgerTestFiles(auditPath);
 }
 
 static void TestConfigEnableSysmon() {
@@ -7292,7 +7298,7 @@ static void TestResponseActionTreeSeams() {
         request.preIsolationCallback = [&](std::string&) {
             CHECK(actionAudit.attempts == 1);
             ++isolationCalls;
-            return true;
+            return HostIsolationChange::Confirmed;
         };
         request.preSnapshotCallback = [&](const std::string&, uint32_t) {
             CHECK(actionAudit.attempts == 1);
@@ -7336,7 +7342,7 @@ static void TestResponseActionTreeSeams() {
                                                          snapshotCalls, audit);
         request.preIsolationCallback = [](std::string& error) {
             error = "isolation unavailable";
-            return false;
+            return HostIsolationChange::Rejected;
         };
         result = executor.Execute(request);
     }
@@ -7354,6 +7360,21 @@ static void TestResponseActionTreeSeams() {
     }
     CHECK(result.status == "isolation_failed" && !platform.terminateCalled);
     CHECK(audit.attempts == 1 && audit.outcomes == 1);
+
+    /* A hook can commit externally before throwing: its outcome is unknown,
+     * not a confirmed rejection, and no process operation may follow. */
+    platform = FakeResponsePlatform(); audit = FakeResponseAudit();
+    {
+        ResponseActionExecutor executor(platform, audit, emergency, 1);
+        ResponseActionRequest request = requestWithHooks(isolationCalls,
+                                                         snapshotCalls, audit);
+        request.preIsolationCallback = [](std::string&) -> HostIsolationChange {
+            throw std::runtime_error("isolation readback unavailable");
+        };
+        result = executor.Execute(request);
+    }
+    CHECK(result.status == "outcome_unknown" && !platform.terminateCalled);
+    CHECK(snapshotCalls == 0 && audit.attempts == 1 && audit.outcomes == 1);
 
     platform = FakeResponsePlatform(); audit = FakeResponseAudit();
     {
@@ -8120,7 +8141,7 @@ static void TestAutoResponseAuditFailure() {
     for (const std::string action : {std::string("terminate"), std::string("delete_file")}) {
         const std::string path = "edr-native-auto-audit-" + action + "-" +
             std::to_string(GetCurrentProcessId()) + ".jsonl";
-        DeleteFileA(path.c_str());
+        RemoveAuditLedgerTestFiles(path);
         Alerter alerter(path, false, false);
         CHECK(alerter.Open());
         int calls = 0;
@@ -8155,7 +8176,7 @@ static void TestAutoResponseAuditFailure() {
         CHECK(log.find("\"auto_response_audit_written\":\"false\"") != std::string::npos);
         const std::string actual = action == "terminate" ? "terminated" : "deleted";
         CHECK(log.find("\"auto_response_action_status\":\"" + actual + "\"") != std::string::npos);
-        DeleteFileA(path.c_str());
+        RemoveAuditLedgerTestFiles(path);
     }
 }
 
@@ -8215,7 +8236,7 @@ static void TestAutoResponderGating() {
             if (mode == 3)
                 CHECK(log.find("\"auto_response_evidence_path\":\"snapshot.txt\"") !=
                       std::string::npos);
-            DeleteFileA(path.c_str());
+            RemoveAuditLedgerTestFiles(path);
         }
     }
 
@@ -8251,7 +8272,7 @@ static void TestAutoResponderGating() {
         CHECK(ReadWholeFile(path).find(
             "\"auto_response_status\":\"hash_unavailable\"") !=
             std::string::npos);
-        DeleteFileA(path.c_str());
+        RemoveAuditLedgerTestFiles(path);
     }
 
     /* terminate-action alert: executes exactly once with the event identity. */
@@ -8286,7 +8307,7 @@ static void TestAutoResponderGating() {
         CHECK(log.find("\"auto_response_request_id\":\"" + request.requestId +
                        "\"") != std::string::npos);
         CHECK(CountOccurrences(log, "\"auto_response_mode\":\"real\"") == 1);
-        DeleteFileA(path.c_str());
+        RemoveAuditLedgerTestFiles(path);
     }
 
     /* tree settings configured on the responder are plumbed into the request. */
@@ -8312,7 +8333,7 @@ static void TestAutoResponderGating() {
         const ResponseActionRequest& request = fake.requests.front();
         CHECK(request.maxTreeSize == 6);
         CHECK(request.suspendBeforeTerminate);
-        DeleteFileA(path.c_str());
+        RemoveAuditLedgerTestFiles(path);
     }
 
     /* alert/log actions never execute; below-threshold is skipped silently. */
@@ -8341,7 +8362,7 @@ static void TestAutoResponderGating() {
         CHECK(fake.Calls() == 0);
         std::string log = ReadWholeFile(path);
         CHECK(log.find("auto_response_status") == std::string::npos);
-        DeleteFileA(path.c_str());
+        RemoveAuditLedgerTestFiles(path);
     }
 
     /* Executor exceptions produce a follow-up and do not kill the worker. */
@@ -8374,7 +8395,7 @@ static void TestAutoResponderGating() {
             "\"auto_response_status\":\"executor_exception\"") == 1);
         CHECK(CountOccurrences(log,
             "\"auto_response_status\":\"terminated\"") == 1);
-        DeleteFileA(path.c_str());
+        RemoveAuditLedgerTestFiles(path);
     }
 
     /* pid==0 or createTime==0: identity_unavailable follow-up, no executor. */
@@ -8404,7 +8425,7 @@ static void TestAutoResponderGating() {
         CHECK(CountOccurrences(log,
             "\"auto_response_status\":\"identity_unavailable\"") == 2);
         CHECK(log.find("auto_response_request_id") == std::string::npos);
-        DeleteFileA(path.c_str());
+        RemoveAuditLedgerTestFiles(path);
     }
 
     /* rate limit: 4/minute; the 5th and 6th are rate_limited follow-ups. */
@@ -8433,7 +8454,7 @@ static void TestAutoResponderGating() {
         CHECK(CountOccurrences(log, "\"auto_response_status\":\"terminated\"") == 4);
         CHECK(CountOccurrences(log,
             "\"auto_response_status\":\"rate_limited\"") == 2);
-        DeleteFileA(path.c_str());
+        RemoveAuditLedgerTestFiles(path);
     }
 
     /* bounded queue (capacity 64): newest enqueues are dropped and counted. */
@@ -8462,11 +8483,14 @@ static void TestAutoResponderGating() {
             SetEvent(fake.gate);
             responder.Stop();
             dropped = responder.DroppedCount();
+            const auto health = responder.GetHealthStatus();
+            CHECK(health.queueCapacity == 64);
+            CHECK(health.queueDropped == dropped);
         }
         alerter.Close();
         CloseHandle(fake.gate);
         CHECK(dropped >= 5); /* 6 when the worker had not dequeued yet */
-        DeleteFileA(path.c_str());
+        RemoveAuditLedgerTestFiles(path);
     }
 }
 
@@ -8510,11 +8534,23 @@ static void TestAutoResponseLedgerRestart() {
     std::string error;
     CHECK(reopened.Open(auditPath, error));
     reopened.Close();
-    DeleteFileA(auditPath.c_str());
+    RemoveAuditLedgerTestFiles(auditPath);
     DeleteFileA(alertsPath.c_str());
 }
 
 int main(int argc, char** argv) {
+    /* The spool crash-boundary tests re-execute this binary as a child with
+     * --reporter-spool-crash <stage> <dir>. Dispatch that mode before any
+     * other test so the child reaches the injected checkpoint instead of
+     * running the full suite. */
+    if (argc == 4 && std::strcmp(argv[1], "--reporter-spool-crash") == 0) {
+        try { RunReporterSpoolTests(); }
+        catch (const std::exception& error) {
+            std::cerr << error.what() << "\n";
+            return 1;
+        }
+        return 1;
+    }
     if (argc == 2 && std::strcmp(argv[1], "--browser-extension") == 0) {
         try {
             TestBrowserExtensionConfigStrictAtomic();
@@ -8788,6 +8824,8 @@ RUN_SUITE(RunMemoryScannerDetectorTests);
 RUN_SUITE(RunDriverLoadDetectorTests);
 RUN_SUITE(RunCanaryDetectorTests);
 RUN_SUITE(RunHookPersistenceDetectorTests);
+RUN_SUITE(RunFirewallTamperDetectorTests);
+RUN_SUITE(RunScheduledTaskDetectorTests);
 RUN_SUITE(RunTaskAbuseDetectorTests);
 RUN_SUITE(RunMasqueradeDetectorTests);
 RUN_SUITE(RunAccessibilityHijackDetectorTests);
@@ -9083,6 +9121,8 @@ TestAmsiConfigStrictAtomic();
     RunCanaryDetectorTests();
     RunHookPersistenceDetectorTests();
     RunMasqueradeDetectorTests();
+    RunFirewallTamperDetectorTests();
+    RunScheduledTaskDetectorTests();
     RunTaskAbuseDetectorTests();
     RunRegModifyDetectorTests();
     RunWmiExecDetectorTests();

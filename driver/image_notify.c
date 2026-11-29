@@ -23,6 +23,7 @@
 #include "edrdrv.h"
 
 static EDR_QUEUE* volatile g_ImageQueue;
+static BOOLEAN g_ImageNotifyRegistered;
 
 /*
  * Copy a UNICODE_STRING into a bounded WCHAR buffer with explicit
@@ -102,9 +103,14 @@ NTSTATUS EdrImageNotifyRegister(_In_ EDR_QUEUE* Q)
 {
     NTSTATUS status;
 
+    if (g_ImageNotifyRegistered || g_ImageQueue != NULL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
     g_ImageQueue = Q;
     status = PsSetLoadImageNotifyRoutine(EdrImageNotify);
-    if (!NT_SUCCESS(status)) {
+    if (NT_SUCCESS(status)) {
+        g_ImageNotifyRegistered = TRUE;
+    } else {
         g_ImageQueue = NULL;
     }
     return status;
@@ -120,8 +126,17 @@ NTSTATUS EdrImageNotifyRegister(_In_ EDR_QUEUE* Q)
  * kernel just does not find the entry to remove. Must be called at
  * PASSIVE_LEVEL (same requirement as the unload path).
  */
-VOID EdrImageNotifyStop(VOID)
+NTSTATUS EdrImageNotifyStop(VOID)
 {
-    PsRemoveLoadImageNotifyRoutine(EdrImageNotify);
-    g_ImageQueue = NULL;
+    NTSTATUS status;
+
+    if (!g_ImageNotifyRegistered) {
+        return STATUS_SUCCESS;
+    }
+    status = PsRemoveLoadImageNotifyRoutine(EdrImageNotify);
+    if (NT_SUCCESS(status)) {
+        g_ImageNotifyRegistered = FALSE;
+        g_ImageQueue = NULL;
+    }
+    return status;
 }

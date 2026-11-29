@@ -161,7 +161,14 @@ std::string HealthHeartbeat::Snapshot(uint64_t uptimeSeconds) const {
     const std::pair<const char*, uint64_t> busMetrics[] = {
         {"capacity", bus.capacity}, {"high_watermark", bus.highWatermark},
         {"in_flight", bus.inFlight}, {"overflow_dropped", bus.overflowDropped},
-        {"consumer_failed", bus.consumerFailed}, {"abandoned", bus.abandoned},
+        {"byte_capacity", bus.byteCapacity},
+        {"max_event_bytes", bus.maxEventBytes},
+        {"pending_bytes", bus.pendingBytes},
+        {"high_watermark_bytes", bus.highWatermarkBytes},
+        {"byte_evicted", bus.byteEvicted},
+        {"oversized_dropped", bus.oversizedDropped},
+        {"consumer_failed", bus.consumerFailed},
+        {"maintenance_failed", bus.maintenanceFailed}, {"abandoned", bus.abandoned},
         {"consumed", bus.consumed}, {"deduplicated", bus.deduplicated},
         {"oldest_pending_ms", bus.oldestPendingMs},
     };

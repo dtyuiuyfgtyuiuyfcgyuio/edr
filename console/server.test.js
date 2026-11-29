@@ -66,6 +66,73 @@ async function fixture(t, env = {}, options = {}) {
     return { ...runtime, base, dataDir, send };
 }
 
+test('retained event history HTTP requires read role and reports expired cursors or unreadable evidence', async t => {
+    const runtime = await fixture(t, { EDR_READ_API_KEY: 'reader', EDR_INGEST_API_KEY: 'writer' });
+    const file = path.join(runtime.dataDir, 'events.jsonl');
+    fs.writeFileSync(file, '{"eventId":"current"}\n');
+    fs.writeFileSync(file + '.1', '{"eventId":"older-1"}\n{"eventId":"older-2"}\n');
+    assert.equal((await runtime.send('/api/events/history')).status, 401);
+    assert.equal((await runtime.send('/api/events/history', { key: 'writer' })).status, 401);
+    const first = await (await runtime.send('/api/events/history?limit=1', { key: 'reader' })).json();
+    assert.equal(first.events[0].eventId, 'current');
+    assert.equal(first.completeness.includes_rotated_history, true);
+    const second = await (await runtime.send(`/api/events/history?limit=1&cursor=${first.next_cursor}`, { key: 'reader' })).json();
+    assert.equal(second.events[0].eventId, 'older-2');
+    fs.appendFileSync(file, '{"eventId":"new"}\n');
+    assert.equal((await runtime.send(`/api/events/history?cursor=${first.next_cursor}`, { key: 'reader' })).status, 409);
+    fs.writeFileSync(file, 'broken');
+    assert.equal((await runtime.send('/api/events/history', { key: 'reader' })).status, 503);
+});
+
+test('threat intel retries upstream failures and caches the recovered result', async t => {
+    const responses = [429, 500, 200];
+    const upstream = t.mock.method(globalThis, 'fetch', async url => {
+        assert.match(String(url), /^https:\/\/www\.virustotal\.com\//);
+        const status = responses.shift();
+        assert.ok(status, 'a successful lookup must be cached');
+        return new Response(JSON.stringify(status === 200
+            ? { data: { attributes: { last_analysis_stats: { malicious: 1 } } } }
+            : { error: { message: 'simulated transient failure' } }), { status });
+    });
+    const runtime = await fixture(t, { EDR_THREAT_INTEL_API_KEY: 'test-only' });
+    const query = '/api/threat-intel/lookup?domain=transient-recovery.invalid';
+    assert.equal((await (await runtime.send(query)).json()).status, 429);
+    assert.equal((await (await runtime.send(query)).json()).status, 500);
+    assert.equal((await (await runtime.send(query)).json()).malicious, 1);
+    assert.equal((await (await runtime.send(query)).json()).cached, true);
+    assert.equal(upstream.mock.callCount(), 3);
+});
+
+test('alert and event cursors continue after append and reject expired or malformed anchors', async t => {
+    const runtime = await fixture(t, { EDR_READ_API_KEY: 'reader', EDR_INGEST_API_KEY: 'writer' });
+    const read = { key: 'reader' };
+    for (const [route, field] of [['alerts', 'id'], ['events', 'eventId']]) {
+        const write = async number => {
+            const timestamp = `2026-11-05T00:00:0${number}.000Z`;
+            const body = route === 'alerts'
+                ? { id: `record-${number}`, timestamp, rule: 'EDR-TEST', severity: 'high', event: { type: 'PROCESS_START' } }
+                : { eventId: `record-${number}`, timestamp, type: 'PROCESS_START' };
+            const response = await runtime.send(route === 'alerts' ? '/ingest' : '/ingest/events',
+                { method: 'POST', key: 'writer', body });
+            assert.equal(response.status, 200);
+        };
+        const page = `/api/${route}?limit=1`;
+        await write(1);
+        await write(2);
+        const first = await (await runtime.send(page, read)).json();
+        assert.equal(first[route][0][field], 'record-2');
+        assert.match(first.next_cursor, /^[0-9a-f]{32}$/);
+        await write(3);
+        const second = await (await runtime.send(`${page}&cursor=${first.next_cursor}`, read)).json();
+        assert.equal(second[route][0][field], 'record-1');
+        assert.equal(second.next_cursor, null);
+        assert.equal((await runtime.send(`${page}&cursor=invalid`, read)).status, 400);
+        const expired = await runtime.send(`${page}&cursor=${'0'.repeat(32)}`, read);
+        assert.equal(expired.status, 409);
+        assert.equal((await expired.json()).code, 'cursor_expired');
+    }
+});
+
 test('incident queries fail closed after chained record tampering and retain read role', async t => {
     const runtime = await fixture(t, { EDR_READ_API_KEY: 'reader', EDR_INGEST_API_KEY: 'writer' });
     const file = path.join(runtime.dataDir, 'incidents.jsonl');
@@ -82,6 +149,52 @@ test('incident queries fail closed after chained record tampering and retain rea
         assert.equal(body.integrity.status, 'broken');
         assert.equal(JSON.stringify(body).includes('host-b'), false);
     }
+});
+
+test('alert list returns records and trust metadata from one verified ledger snapshot', async t => {
+    const runtime = await fixture(t, { EDR_READ_API_KEY: 'reader', EDR_INGEST_API_KEY: 'writer' });
+    const file = path.join(runtime.dataDir, 'alerts.jsonl');
+    appendChainedRecord(file, { id: 'alert-1', rule: 'EDR-CHAIN', severity: 'high',
+        timestamp: '2026-10-01T00:00:00.000Z', event: { type: 'PROCESS_START' } });
+
+    const verified = await runtime.send('/api/alerts', { key: 'reader' });
+    assert.equal(verified.status, 200);
+    const body = await verified.json();
+    assert.equal(body.alerts[0].id, 'alert-1');
+    assert.equal(body.chain_trust.status, 'verified');
+    assert.equal(body.completeness.status, 'complete');
+
+    fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('EDR-CHAIN', 'EDR-TAMPERED'));
+    const broken = await runtime.send('/api/alerts', { key: 'reader' });
+    assert.equal(broken.status, 503);
+    const failure = await broken.json();
+    assert.equal(failure.chain_trust.status, 'broken');
+    assert.equal(failure.completeness.status, 'unavailable');
+    assert.equal(failure.alerts, undefined, 'untrusted alert rows must not be returned');
+});
+
+test('alert list exposes legacy trust and rejects an incomplete physical tail', async t => {
+    const runtime = await fixture(t, { EDR_READ_API_KEY: 'reader' });
+    const file = path.join(runtime.dataDir, 'alerts.jsonl');
+    fs.writeFileSync(file, `${JSON.stringify({ id: 'legacy-1', rule: 'EDR-OLD', severity: 'medium',
+        timestamp: '2026-10-01T00:00:00.000Z' })}\n`);
+    const legacy = await runtime.send('/api/alerts', { key: 'reader' });
+    assert.equal(legacy.status, 200);
+    assert.equal((await legacy.json()).chain_trust.status, 'legacy');
+
+    appendChainedRecord(file, { id: 'chain-2', rule: 'EDR-CHAINED', severity: 'low',
+        timestamp: '2026-10-02T00:00:00.000Z' });
+    const mixed = await runtime.send('/api/alerts', { key: 'reader' });
+    assert.equal(mixed.status, 200);
+    assert.equal((await mixed.json()).chain_trust.status, 'mixed');
+
+    fs.appendFileSync(file, JSON.stringify({ id: 'partial', rule: 'EDR-PARTIAL' }));
+    const partial = await runtime.send('/api/alerts', { key: 'reader' });
+    assert.equal(partial.status, 503);
+    const partialBody = await partial.json();
+    assert.equal(partialBody.chain_trust.status, 'broken');
+    assert.equal(partialBody.completeness.status, 'unavailable');
+    assert.match(partialBody.chain_trust.issues.join(' '), /incomplete tail/);
 });
 
 test('incident queries expose missing and legacy integrity states', async t => {
@@ -102,6 +215,35 @@ test('incident queries expose missing and legacy integrity states', async t => {
     assert.equal(mixed.incidents.length, 2);
     assert.equal((await runtime.send('/api/incidents/INC-OLD', { key: 'reader' })).status, 200);
     assert.equal((await runtime.send('/api/incidents/INC-NEW', { key: 'reader' })).status, 200);
+});
+
+test('incident detail resolves bounded alert references and distinguishes historical and unreadable evidence', async t => {
+    const runtime = await fixture(t);
+    const found = 'ia-' + 'a'.repeat(32) + '-1';
+    const missing = 'ia-' + 'a'.repeat(32) + '-2';
+    const incidentFile = path.join(runtime.dataDir, 'incidents.jsonl');
+    const alertsFile = path.join(runtime.dataDir, 'alerts.jsonl');
+    const times = { firstSeen100ns: '134000000000000000', lastSeen100ns: '134000000000000001' };
+    appendChainedRecord(incidentFile, { id: 'INC-OLD', kind: 'open', ...times });
+    appendChainedRecord(incidentFile, { id: 'INC-NEW', kind: 'closed', alertCount: 3,
+        alertRefs: [found, missing], ...times });
+    appendChainedRecord(alertsFile, { alert_ref: found, rule: 'EDR-REF', severity: 'high',
+        timestamp: '2026-11-05T01:00:00Z', event: { type: 'PROCESS_START' } });
+
+    const old = await (await runtime.send('/api/incidents/INC-OLD')).json();
+    assert.equal(old.alert_evidence.status, 'historical');
+    const recent = await (await runtime.send('/api/incidents/INC-NEW')).json();
+    assert.equal(recent.alert_evidence.status, 'partial');
+    assert.equal(recent.alert_evidence.chain_trust.status, 'verified');
+    assert.equal(recent.alert_evidence.omitted, 1);
+    assert.deepEqual(recent.alert_evidence.references.map(row => [row.reference, row.status]),
+        [[found, 'retained'], [missing, 'not_in_window']]);
+    assert.equal(recent.alert_evidence.references[0].rule, 'EDR-REF');
+
+    fs.writeFileSync(alertsFile, fs.readFileSync(alertsFile, 'utf8').replace('EDR-REF', 'EDR-CHANGED'));
+    const unreadable = await (await runtime.send('/api/incidents/INC-NEW')).json();
+    assert.equal(unreadable.alert_evidence.status, 'unavailable');
+    assert.deepEqual(unreadable.alert_evidence.references, []);
 });
 
 test('incident queries reject a parseable unfinished append', async t => {
@@ -247,7 +389,7 @@ test('audit chain verification endpoint reports bounded stream limit failures', 
     assert.equal(verified.legacyPrefix, 0);
     assert.ok(Array.isArray(verified.issues));
 
-    fs.writeFileSync(file, `${JSON.stringify({ rule: 'too-large', value: 'x'.repeat(70 * 1024) })}\n`);
+    fs.writeFileSync(file, `${JSON.stringify({ rule: 'too-large', value: 'x'.repeat(8 * 1024 * 1024 + 1) })}\n`);
 
     const response = await runtime.send('/api/audit/chain/verify?file=alerts', { key: 'reader' });
     assert.equal(response.status, 503);
@@ -1099,7 +1241,6 @@ test('response audit is admin-only, filtered, paginated, newest-first, durable, 
                 url: 'https://example.invalid/?api_key=query-secret&safe=1' },
             items: [{ clientSecret: 'array-secret', safe: 'array-retained' }],
         }),
-        '{broken-json',
         JSON.stringify({
             timestamp: '2026-07-30T11:00:00.000Z', action: 'quarantine', status: 'quarantined',
             effective_mode: 'real', reason: 'second', target: { path: 'C:\\sample.exe' },
@@ -1138,11 +1279,11 @@ test('response audit is admin-only, filtered, paginated, newest-first, durable, 
     let response = await get('?limit=2&offset=0');
     assert.equal(response.status, 200);
     let body = await response.json();
-    assert.equal(body.total, 3); /* malformed JSONL is skipped */
+    assert.equal(body.total, 3);
     assert.deepEqual(body.records.map(record => record.status), ['outcome_unknown', 'quarantined']);
     assert.equal(body.total_within_scan_window, 3);
-    assert.equal(body.integrity.malformed_count, 1);
-    assert.equal(body.integrity.window_truncated, false);
+    assert.equal(body.chain_trust.status, 'legacy');
+    assert.equal(body.completeness.status, 'complete');
     assert.equal(body.has_more, true);
     assert.ok(body.supported_statuses.includes('termination_pending'));
     assert.ok(body.supported_statuses.includes('rollback_failed'));
@@ -1315,9 +1456,11 @@ test('response audit route returns unavailable for an unreadable ledger path', a
     fs.mkdirSync(runtime.files.audit);
     const response = await runtime.send('/api/response/audit', { key: 'admin-key' });
     assert.equal(response.status, 503);
-    assert.deepEqual(await response.json(), {
-        error: 'response audit ledger unavailable', status: 'unavailable',
-    });
+    const body = await response.json();
+    assert.equal(body.error, 'ledger verification unavailable');
+    assert.equal(body.code, 'ledger_unavailable');
+    assert.equal(body.chain_trust.status, 'unreadable');
+    assert.equal(body.completeness.status, 'unavailable');
 });
 
 test('response audit async scan yields while parsing a large captured window', async t => {
@@ -1344,18 +1487,13 @@ test('response audit async scan yields while parsing a large captured window', a
     assert.ok(ticks > 0, 'the event loop should run while reading and parsing the audit window');
 });
 
-test('response audit API scans a bounded tail of a sparse large ledger', async t => {
+test('response audit API rejects a ledger above the full verification byte budget', async t => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'edr-console-audit-sparse-'));
     const file = path.join(dataDir, 'audit.jsonl');
-    const size = LIMITS.auditScanBytes + 4 * 1024 * 1024;
-    const tail = Buffer.from(`\n${JSON.stringify({
-        timestamp: '2026-07-30T12:00:00.000Z', action: 'terminate',
-        status: 'termination_pending', reason: 'tail record',
-    })}\n`, 'utf8');
+    const size = LIMITS.auditVerifyBytes + 1;
     const descriptor = fs.openSync(file, 'w+');
     try {
         fs.ftruncateSync(descriptor, size);
-        fs.writeSync(descriptor, tail, 0, tail.length, size - tail.length);
     } finally {
         fs.closeSync(descriptor);
     }
@@ -1369,12 +1507,11 @@ test('response audit API scans a bounded tail of a sparse large ledger', async t
     const response = await localHttpRequest(
         `http://127.0.0.1:${runtime.server.address().port}/api/response/audit`,
         { headers: { 'x-api-key': 'admin-key' } });
-    assert.equal(response.status, 200);
+    assert.equal(response.status, 503);
     const body = await response.json();
-    assert.equal(body.records[0].status, 'termination_pending');
-    assert.equal(body.integrity.window_truncated, true);
-    assert.ok(body.integrity.scanned_bytes <= LIMITS.auditScanBytes);
-    assert.equal(body.has_more, false);
+    assert.equal(body.chain_trust.status, 'limit_exceeded');
+    assert.equal(body.completeness.reason, 'file_bytes');
+    assert.equal(body.completeness.status, 'unavailable');
 });
 
 test('response GUI locks ambiguous submissions until explicit reconciliation', () => {
@@ -1390,6 +1527,82 @@ test('response GUI locks ambiguous submissions until explicit reconciliation', (
 test('response audit fails closed when the admin key is not configured', async t => {
     const runtime = await fixture(t, { EDR_READ_API_KEY: 'read-key' });
     assert.equal((await runtime.send('/api/response/audit', { key: 'read-key' })).status, 503);
+});
+
+test('response audit reports legacy trust explicitly and rejects malformed or incomplete ledgers', async t => {
+    const runtime = await fixture(t, { EDR_ADMIN_API_KEY: 'admin-key' });
+    const file = runtime.files.audit;
+    fs.writeFileSync(file, `${JSON.stringify({ action: 'terminate', status: 'planned',
+        timestamp: '2026-10-01T00:00:00.000Z' })}\n`);
+    let response = await runtime.send('/api/response/audit', { key: 'admin-key' });
+    assert.equal(response.status, 200);
+    let body = await response.json();
+    assert.equal(body.chain_trust.status, 'legacy');
+    assert.equal(body.completeness.status, 'complete');
+    assert.equal(body.records.length, 1);
+
+    appendChainedRecord(file, { action: 'terminate', status: 'planned',
+        timestamp: '2026-10-02T00:00:00.000Z', reason: 'chained' });
+    response = await runtime.send('/api/response/audit', { key: 'admin-key' });
+    assert.equal(response.status, 200);
+    body = await response.json();
+    assert.equal(body.chain_trust.status, 'mixed');
+    assert.equal(body.records.length, 2);
+
+    fs.writeFileSync(file, '{malformed}\n');
+    response = await runtime.send('/api/response/audit', { key: 'admin-key' });
+    assert.equal(response.status, 503);
+    body = await response.json();
+    assert.equal(body.chain_trust.status, 'broken');
+    assert.equal(body.completeness.status, 'unavailable');
+    assert.equal(body.records, undefined);
+
+    fs.writeFileSync(file, `${JSON.stringify({ action: 'terminate', status: 'planned' })}`);
+    response = await runtime.send('/api/response/audit', { key: 'admin-key' });
+    assert.equal(response.status, 503);
+    body = await response.json();
+    assert.equal(body.chain_trust.status, 'broken');
+    assert.equal(body.completeness.status, 'unavailable');
+    assert.match(body.chain_trust.issues.join(' '), /incomplete tail/);
+});
+
+test('alert and response queries map snapshot changes and scan limits to 503 without records', async t => {
+    const seen = [];
+    const ledgerReaders = {
+        verifyFileStream: async (file, options) => {
+            seen.push({ file: path.basename(file), maxFileBytes: options.maxFileBytes,
+                maxRecordBytes: options.maxRecordBytes, maxRecords: options.maxRecords });
+            options.onRecord({ id: 'must-not-escape', action: 'terminate', status: 'planned' }, 1,
+                { start: 0, fileBytes: 32 });
+            return {
+                valid: false, status: file.endsWith('alerts.jsonl') ? 'unreadable' : 'limit_exceeded',
+                reason: file.endsWith('alerts.jsonl') ? 'snapshot_changed' : undefined,
+                limit: file.endsWith('audit.jsonl') ? 'record_count' : undefined,
+                brokenAt: null, total: 1, legacyPrefix: 0, issues: [], issueCount: 0,
+                issuesTruncated: false, scannedBytes: 32, fileBytes: 32,
+            };
+        },
+    };
+    const runtime = await fixture(t, { EDR_READ_API_KEY: 'reader', EDR_ADMIN_API_KEY: 'admin-key' },
+        { ledgerReaders });
+
+    const alerts = await runtime.send('/api/alerts', { key: 'reader' });
+    assert.equal(alerts.status, 503);
+    const alertFailure = await alerts.json();
+    assert.equal(alertFailure.chain_trust.reason, 'snapshot_changed');
+    assert.equal(alertFailure.alerts, undefined);
+
+    const response = await runtime.send('/api/response/audit', { key: 'admin-key' });
+    assert.equal(response.status, 503);
+    const responseFailure = await response.json();
+    assert.equal(responseFailure.completeness.reason, 'record_count');
+    assert.equal(responseFailure.records, undefined);
+    assert.deepEqual(seen, [
+        { file: 'alerts.jsonl', maxFileBytes: LIMITS.auditVerifyBytes,
+            maxRecordBytes: LIMITS.auditLineBytes, maxRecords: LIMITS.auditVerifyRecords },
+        { file: 'audit.jsonl', maxFileBytes: LIMITS.auditVerifyBytes,
+            maxRecordBytes: LIMITS.auditLineBytes, maxRecords: LIMITS.auditVerifyRecords },
+    ]);
 });
 
 test('stats timeseries buckets alerts into continuous hour windows', async t => {
@@ -1793,7 +2006,7 @@ test('alert export supports assignee, priority, rule, and time filters', async t
     const csv = await res.text();
     /* localHttpRequest().text() decodes UTF-8 and consumes the BOM; the server emits
      * \uFEFF for Excel compatibility, so accept both forms. */
-    assert.ok(csv.startsWith('timestamp,rule') || csv.startsWith('\uFEFFtimestamp,rule'));
+    assert.ok(csv.startsWith('"timestamp","rule"') || csv.startsWith('\uFEFF"timestamp","rule"'));
     assert.ok(csv.includes('EDR-EXPORT-A'));
     assert.ok(!csv.includes('EDR-EXPORT-B'));
     assert.ok(csv.includes('carol'));
@@ -2011,14 +2224,92 @@ test('coverage gaps export supports severity/tactic/since filtering and strict v
     // tactic filter
     body = await (await runtime.send('/api/rules/coverage/gaps/export?tactic=Execution', { key: 'read-key' })).json();
     assert.ok(body.gaps.length > 0);
+    assert.equal(body.gaps.some(gap => gap.technique === 'T1003'), false,
+        'a technique covered by a different tactic must not become a global reference gap');
+    const filteredCoverage = await (await runtime.send('/api/rules/coverage?tactic=Execution', { key: 'read-key' })).json();
+    assert.equal(filteredCoverage.referenceGaps.includes('T1003'), false,
+        'coverage summary filters must not turn another tactic’s catalog coverage into a gap');
     // since filter (only alerts >= since count as fired, so neverFired changes but gaps derived from catalog still filtered by catalog side)
     body = await (await runtime.send('/api/rules/coverage/gaps/export?since=2026-09-01T00:00:00Z', { key: 'read-key' })).json();
     assert.ok(body.gaps.length > 0);
     // csv format also respects filters
-    const csv = await (await runtime.send('/api/rules/coverage/gaps/export?format=csv&severity=high', { key: 'read-key' })).text();
-    assert.ok(csv.startsWith('technique,configKey') || csv.startsWith('\uFEFFtechnique,configKey'));
+    const csvResponse = await runtime.send('/api/rules/coverage/gaps/export?format=csv', { key: 'read-key' });
+    const csv = await csvResponse.text();
+    assert.equal(csvResponse.headers.get('content-type'), 'text/csv; charset=utf-8');
+    assert.match(csvResponse.headers.get('content-disposition'), /gaps_export\.csv/);
+    assert.match(csv, /"rowType","technique","configKey","detector","ruleIds","ruleId"/);
+    assert.match(csv, /never_fired/);
+    assert.match(csv, /reference_gap/);
+    const filteredCsv = await (await runtime.send(
+        '/api/rules/coverage/gaps/export?format=csv&tactic=Execution&since=2026-09-01T00%3A00%3A00Z',
+        { key: 'read-key' })).text();
+    assert.match(filteredCsv, /"never_fired","T1059\.001",,,,"EDR-GAP-A"/);
+    assert.doesNotMatch(filteredCsv, /EDR-GAP-B/);
+    assert.doesNotMatch(filteredCsv, /"reference_gap","T1003"/);
     // illegal since 400
     assert.equal((await runtime.send('/api/rules/coverage/gaps/export?since=not-a-date', { key: 'read-key' })).status, 400);
     // unknown key 400
     assert.equal((await runtime.send('/api/rules/coverage/gaps/export?unknown=1', { key: 'read-key' })).status, 400);
+});
+
+test('all CSV exports escape formula-like text and leave JSON routes unchanged', async t => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'edr-console-csv-'));
+    t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+    const rulesPath = path.join(dataDir, 'rules.json');
+    fs.writeFileSync(rulesPath, JSON.stringify({ rules: [
+        { id: '=1+1', severity: 'high', mitre_attack: ['T1059.001'], mitre_tactic: ['Execution'], match: {} },
+    ] }));
+    const runtime = await fixture(t, {
+        EDR_INGEST_API_KEY: 'sensor-key', EDR_READ_API_KEY: 'read-key',
+    }, { rulesPath });
+    await runtime.send('/ingest', { method: 'POST', key: 'sensor-key', body: {
+        rule: 'EDR-TEST', severity: 'high', timestamp: '2026-10-01T00:00:00Z',
+        event: { type: 'PROCESS_START', output: '=1+1 事件🌐' },
+    } });
+    await runtime.send('/ingest/events', { method: 'POST', key: 'sensor-key', body: {
+        eventId: 'evt-1', sourceId: 'sensor-a', type: 'CUSTOM', timestamp: '2026-10-01T00:00:01Z',
+        raw: { output: '@SUM(1,2)' },
+    } });
+
+    const alertsCsv = await runtime.send('/api/export/alerts', { key: 'read-key' });
+    const eventsCsv = await runtime.send('/api/export/events', { key: 'read-key' });
+    const coverageCsv = await runtime.send('/api/rules/coverage?format=csv', { key: 'read-key' });
+    const gapsCsv = await runtime.send('/api/rules/coverage/gaps/export?format=csv', { key: 'read-key' });
+    const bodies = await Promise.all([alertsCsv.text(), eventsCsv.text(), coverageCsv.text(), gapsCsv.text()]);
+    for (const response of [alertsCsv, eventsCsv, coverageCsv, gapsCsv]) {
+        assert.equal(response.headers.get('content-type'), 'text/csv; charset=utf-8');
+    }
+    assert.match(bodies[0], /"'=1\+1 事件🌐"/);
+    assert.match(bodies[0], /事件🌐/);
+    assert.match(bodies[1], /"'@SUM\(1,2\)"/);
+    assert.match(bodies[2], /"'=1\+1"/);
+    assert.match(bodies[3], /"'=1\+1"/);
+
+    const coverageJson = await runtime.send('/api/rules/coverage', { key: 'read-key' });
+    const gapsJson = await runtime.send('/api/rules/coverage/gaps/export', { key: 'read-key' });
+    assert.equal(coverageJson.headers.get('content-type'), 'application/json; charset=utf-8');
+    assert.equal(gapsJson.headers.get('content-type'), 'application/json; charset=utf-8');
+    assert.ok(Array.isArray((await coverageJson.json()).referenceGaps));
+    assert.deepEqual(Object.keys(await gapsJson.json()).sort(), ['gaps', 'neverFired', 'referenceGaps', 'total']);
+});
+
+test('process list, tree, and hunt expose bounded inventory metadata and keep PID instances distinct', async t => {
+    const runtime = await fixture(t, { EDR_INGEST_API_KEY: 'sensor-key', EDR_READ_API_KEY: 'read-key' });
+    const accepted = await runtime.send('/ingest/events', { method: 'POST', key: 'sensor-key', body: [
+        { eventId: 'same-pid-old', type: 'PROCESS_START', timestamp: '2026-10-01T00:00:00Z',
+            host: 'host-a', boot_id: 'boot-a', pid: 42, start_time: '2026-10-01T00:00:00Z' },
+        { eventId: 'same-pid-new', type: 'PROCESS_START', timestamp: '2026-10-01T00:00:01Z',
+            host: 'host-a', boot_id: 'boot-a', pid: 42, start_time: '2026-10-01T00:00:01Z' },
+    ] });
+    assert.equal(accepted.status, 200);
+    const processes = await (await runtime.send('/api/processes', { key: 'read-key' })).json();
+    assert.equal(processes.length, 2);
+    assert.notEqual(processes[0].processKey, processes[1].processKey);
+    assert.deepEqual(processes[0].inventory, { retained: 2, evicted: 0, truncated: false });
+    const tree = await (await runtime.send('/api/process-tree', { key: 'read-key' })).json();
+    assert.equal(tree.length, 2, 'different process start times with the same PID remain separate roots');
+    assert.deepEqual(tree[0].inventory, { retained: 2, evicted: 0, truncated: false });
+    const hunt = await (await runtime.send(
+        `/api/process-hunt?processKey=${encodeURIComponent(processes[0].processKey)}`, { key: 'read-key' })).json();
+    assert.deepEqual(hunt.inventory, { retained: 2, evicted: 0, truncated: false });
 });

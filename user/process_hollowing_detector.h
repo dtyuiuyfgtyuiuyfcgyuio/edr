@@ -3,13 +3,13 @@
  *
  * Masquerading/staging proxy over PROCESS_START events: a protected system
  * binary basename (svchost.exe, lsass.exe, ...) launched from outside the
- * trusted system directory prefixes, optionally staged in a user-writable
+ * trusted system directories, optionally staged in a user-writable
  * location or spawned by an unusual parent, is scored and the event is
  * stamped with hollow_score/hollow_reasons/hollow_base/hollow_path/
  * hollow_parent. This is a path/parent heuristic proxy only; it makes no
  * claim about the process address space. State is a bounded, time-expiring
- * LRU keyed by pid@lowercase-full-image-path that suppresses duplicate
- * stamps within the dedup window. Enrichment is best-effort and never
+ * LRU keyed by strong process-instance identity; events without one are not
+ * deduplicated. Enrichment is best-effort and never
  * throws.
  *
  * Thread-safety: no internal synchronization; only the single EventBus

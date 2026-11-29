@@ -18,29 +18,20 @@
  * (and \Registry\Machine generally). Matches end at a path-component
  * boundary so, for example, Run does not match Runner.
  *
- * Safety: OBJECT_NAME_INFORMATION is written into a callback-local nonpaged
- * block while the callback object is known-alive. No name is dereferenced
- * after the callback returns, and no query is made above PASSIVE_LEVEL.
+ * Safety: the key object name is obtained via CmCallbackGetKeyObjectIDEx,
+ * whose buffer is owned by the configuration manager while the callback
+ * holds the reference (released with CmCallbackReleaseKeyObjectIDEx before
+ * returning). The callback performs no pool allocation on the unfiltered
+ * hot path: uninteresting keys exit after the pure-name interest test. No
+ * name is dereferenced after the callback returns, and no query is made
+ * above PASSIVE_LEVEL.
  */
 #include "edrdrv.h"
 
-/* ObQueryNameString lives in <ntifs.h>, which cannot be combined with
- * <ntddk.h>; declare it locally (signature copied from ntifs.h). */
-NTKERNELAPI
-NTSTATUS
-ObQueryNameString(
-    _In_ PVOID Object,
-    _Out_writes_bytes_opt_(Length) POBJECT_NAME_INFORMATION ObjectNameInfo,
-    _In_ ULONG Length,
-    _Out_ PULONG ReturnLength
-    );
-
 static EDR_QUEUE* g_RegQueue;
 static LARGE_INTEGER g_RegCookie;
+static BOOLEAN g_RegNotifyRegistered;
 static WCHAR g_Altitude[] = L"388000"; /* numeric string, arbitrary altitude */
-
-#define EDR_REG_NAME_BYTES 1024u
-
 static BOOLEAN PathContainsComponentCaseInsensitive(
     _In_reads_(HaystackChars) const WCHAR* Haystack,
     _In_ SIZE_T HaystackChars,
@@ -138,13 +129,8 @@ static NTSTATUS EdrRegistryCallback(_In_ PVOID CallbackContext,
     PVOID object = NULL;
     const WCHAR* valueName = NULL;
     USHORT valueNameBytes = 0;
-    UCHAR* nameBlock = NULL;
-    OBJECT_NAME_INFORMATION* nameInfo;
-    ULONG returned = 0;
-    ULONG_PTR blockStart;
-    ULONG_PTR blockEnd;
-    ULONG_PTR nameStart;
-    ULONG_PTR nameEnd;
+    PCUNICODE_STRING keyName = NULL;
+    const WCHAR* keyPath = NULL;
     USHORT nameBytes = 0;
     NTSTATUS status;
     USHORT eventType = 0;
@@ -200,33 +186,26 @@ static NTSTATUS EdrRegistryCallback(_In_ PVOID CallbackContext,
         return STATUS_SUCCESS;
     }
 
-    nameBlock = (UCHAR*)ExAllocatePool2(POOL_FLAG_NON_PAGED,
-                                        EDR_REG_NAME_BYTES, EDR_POOL_TAG);
-    if (nameBlock == NULL) {
+    /* CM-owned name: no caller pool allocation on the unfiltered hot path. */
+    status = CmCallbackGetKeyObjectIDEx(&g_RegCookie, object, NULL, &keyName, 0);
+    if (!NT_SUCCESS(status) || keyName == NULL || keyName->Buffer == NULL) {
         return STATUS_SUCCESS;
     }
-    nameInfo = (OBJECT_NAME_INFORMATION*)nameBlock;
-    status = ObQueryNameString(object, nameInfo, EDR_REG_NAME_BYTES, &returned);
-    if (!NT_SUCCESS(status) || nameInfo->Name.Buffer == NULL) {
-        goto Cleanup;
+    nameBytes = keyName->Length;
+    keyPath = keyName->Buffer;
+    if (nameBytes == 0 || (nameBytes & (sizeof(WCHAR) - 1u)) != 0) {
+        CmCallbackReleaseKeyObjectIDEx(keyName);
+        return STATUS_SUCCESS;
     }
 
-    nameBytes = nameInfo->Name.Length;
-    blockStart = (ULONG_PTR)nameBlock;
-    blockEnd = blockStart + EDR_REG_NAME_BYTES;
-    nameStart = (ULONG_PTR)nameInfo->Name.Buffer;
-    if ((nameBytes & (sizeof(WCHAR) - 1u)) != 0 ||
-        nameStart < blockStart || nameStart > blockEnd ||
-        (ULONG_PTR)nameBytes > blockEnd - nameStart) {
-        goto Cleanup;
-    }
-    nameEnd = nameStart + nameBytes;
-    if (nameEnd < nameStart || nameEnd > blockEnd || nameBytes == 0) {
-        goto Cleanup;
+    /* Interest filter runs before any event construction; uninteresting
+     * keys leave here without touching the queue or an allocator. */
+    if (!RegPathIsInteresting(keyPath, nameBytes / sizeof(WCHAR))) {
+        CmCallbackReleaseKeyObjectIDEx(keyName);
+        return STATUS_SUCCESS;
     }
 
-    if (RegPathIsInteresting(nameInfo->Name.Buffer,
-                             nameBytes / sizeof(WCHAR))) {
+    {
         EDR_EVENT_HEADER hdr;
         UCHAR payload[EDR_SLOT_SIZE - sizeof(EDR_EVENT_HEADER)];
         EDR_TLV_HEADER tlv;
@@ -243,7 +222,7 @@ static NTSTATUS EdrRegistryCallback(_In_ PVOID CallbackContext,
         tlv.tag = EDR_TAG_REG_KEY;
         tlv.len = nameBytes;
         memcpy(payload, &tlv, sizeof(tlv));
-        memcpy(payload + sizeof(tlv), nameInfo->Name.Buffer, nameBytes);
+        memcpy(payload + sizeof(tlv), keyPath, nameBytes);
         payloadBytes = (ULONG)sizeof(tlv) + nameBytes;
 
         /* For REG_DELETE events, include the REG_OPERATION tag. */
@@ -275,8 +254,8 @@ static NTSTATUS EdrRegistryCallback(_In_ PVOID CallbackContext,
 
         EdrQueuePush(g_RegQueue, &hdr, payload, payloadBytes);
     }
-Cleanup:
-    ExFreePoolWithTag(nameBlock, EDR_POOL_TAG);
+
+    CmCallbackReleaseKeyObjectIDEx(keyName);
     return STATUS_SUCCESS;
 }
 
@@ -286,12 +265,19 @@ NTSTATUS EdrRegNotifyRegister(_In_ PDRIVER_OBJECT DriverObject,
     UNICODE_STRING altitude;
     NTSTATUS status;
 
+    if (g_RegNotifyRegistered || g_RegQueue != NULL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    g_RegCookie.QuadPart = 0;
     g_RegQueue = Q;
     RtlInitUnicodeString(&altitude, g_Altitude);
     status = CmRegisterCallbackEx(EdrRegistryCallback, &altitude, DriverObject,
                                   NULL, &g_RegCookie, NULL);
-    if (!NT_SUCCESS(status)) {
+    if (NT_SUCCESS(status)) {
+        g_RegNotifyRegistered = TRUE;
+    } else {
         g_RegQueue = NULL;
+        g_RegCookie.QuadPart = 0;
     }
     return status;
 }
@@ -300,12 +286,14 @@ NTSTATUS EdrRegNotifyUnregister(VOID)
 {
     NTSTATUS status;
 
-    if (g_RegQueue == NULL) {
+    if (!g_RegNotifyRegistered) {
         return STATUS_SUCCESS;
     }
     status = CmUnRegisterCallback(g_RegCookie);
     if (NT_SUCCESS(status)) {
-        g_RegQueue = NULL; /* only clear ownership after success */
+        g_RegNotifyRegistered = FALSE;
+        g_RegQueue = NULL; /* clear ownership only after successful removal */
+        g_RegCookie.QuadPart = 0;
     }
     return status;
 }

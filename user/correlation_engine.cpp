@@ -21,6 +21,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include "alerter.h"
 #include "edr_event.h"
@@ -30,6 +31,7 @@ namespace edr {
 namespace {
 
 constexpr uint64_t kFiletimeTicksPerSecond = 10000000ULL;
+constexpr size_t kMaxIncidentAlertReferences = 32;
 
 std::string NewRunId() {
     unsigned char bytes[16] = {};
@@ -220,6 +222,7 @@ CorrelationEngine::CorrelationEngine(bool enabled, uint32_t windowSeconds,
     : m_enabled(enabled),
       m_window100ns(static_cast<uint64_t>(windowSeconds) *
                     kFiletimeTicksPerSecond),
+      m_arrivalWindow(std::chrono::seconds(windowSeconds)),
       m_stateCapacity(std::max<size_t>(1, stateCapacity)),
       m_minAlertsToClose(minAlertsToClose) {
     if (!m_enabled) return;
@@ -328,18 +331,40 @@ void CorrelationEngine::PurgeExpired(uint64_t now100ns) {
         if (now100ns >= last && now100ns - last > m_window100ns)
             expired.push_back(entry.first);
     }
-    for (const std::string& id : expired) {
-        auto found = m_incidents.find(id);
-        if (found != m_incidents.end() && m_callback &&
-            found->second.incident.alertCount >= m_minAlertsToClose)
-            Emit(found->second);
-        Retire(id);
-    }
+    std::sort(expired.begin(), expired.end());
+    for (const std::string& id : expired) CloseAndRetire(id, "expired");
 }
 
 void CorrelationEngine::FlushExpired(uint64_t now100ns) {
     m_latestTime100ns = std::max(m_latestTime100ns, now100ns);
     PurgeExpired(m_latestTime100ns);
+}
+
+void CorrelationEngine::FlushIdle(
+    std::chrono::steady_clock::time_point now) {
+    std::vector<std::string> expired;
+    for (const auto& entry : m_incidents) {
+        const auto lastArrival = entry.second.lastArrival;
+        if (lastArrival != std::chrono::steady_clock::time_point{} &&
+            now >= lastArrival && now - lastArrival > m_arrivalWindow)
+            expired.push_back(entry.first);
+    }
+    std::sort(expired.begin(), expired.end());
+    for (const std::string& id : expired) CloseAndRetire(id, "expired");
+}
+
+void CorrelationEngine::FlushAll(const std::string& reason) {
+    std::vector<std::pair<uint64_t, std::string>> open;
+    open.reserve(m_incidents.size());
+    for (const auto& entry : m_incidents) {
+        open.emplace_back(entry.second.incident.lastSeen100ns, entry.first);
+    }
+    std::sort(open.begin(), open.end(),
+        [](const auto& left, const auto& right) {
+            if (left.first != right.first) return left.first < right.first;
+            return left.second < right.second;
+        });
+    for (const auto& entry : open) CloseAndRetire(entry.second, reason);
 }
 
 void CorrelationEngine::EvictOldestAlias() {
@@ -364,6 +389,30 @@ void CorrelationEngine::Retire(const std::string& incidentId) {
         else
             ++it;
     }
+}
+
+void CorrelationEngine::CloseAndRetire(const std::string& incidentId,
+                                       const std::string& reason) {
+    auto found = m_incidents.find(incidentId);
+    if (found == m_incidents.end()) return;
+
+    const Incident incident = found->second.incident;
+    EmitLifecycle(IncidentLifecycleKind::Closed, incident, reason);
+    if (incident.alertCount >= m_minAlertsToClose) Emit(incident);
+    Retire(incidentId);
+}
+
+void CorrelationEngine::EmitLifecycle(IncidentLifecycleKind kind,
+                                      const Incident& incident,
+                                      const std::string& reason,
+                                      const std::string& mergedInto) {
+    if (!m_lifecycleCallback) return;
+    IncidentLifecycleEvent event;
+    event.kind = kind;
+    event.incident = incident;
+    event.reason = reason;
+    event.mergedInto = mergedInto;
+    m_lifecycleCallback(event);
 }
 
 void CorrelationEngine::ReindexEntities(const std::string& sourceId,
@@ -396,6 +445,10 @@ bool CorrelationEngine::MergeIncidents(const std::string& targetId,
         target.lastSeen100ns = source.lastSeen100ns;
 
     target.alertCount += source.alertCount;
+    const size_t referenceCount = std::min(source.alertRefs.size(),
+        kMaxIncidentAlertReferences - target.alertRefs.size());
+    target.alertRefs.insert(target.alertRefs.end(), source.alertRefs.begin(),
+        source.alertRefs.begin() + referenceCount);
     if (SeverityGreater(source.severity, target.severity))
         target.severity = source.severity;
     if (target.primaryImage.empty()) target.primaryImage = source.primaryImage;
@@ -423,8 +476,10 @@ bool CorrelationEngine::MergeIncidents(const std::string& targetId,
             existing.alertCount += stage.alertCount;
             if (stage.firstSeen100ns != 0 &&
                 (existing.firstSeen100ns == 0 ||
-                 stage.firstSeen100ns < existing.firstSeen100ns))
+                 stage.firstSeen100ns < existing.firstSeen100ns)) {
                 existing.firstSeen100ns = stage.firstSeen100ns;
+                existing.ruleId = stage.ruleId;
+            }
             if (stage.lastSeen100ns > existing.lastSeen100ns)
                 existing.lastSeen100ns = stage.lastSeen100ns;
             if (SeverityGreater(stage.severity, existing.severity))
@@ -445,18 +500,21 @@ bool CorrelationEngine::MergeIncidents(const std::string& targetId,
     return true;
 }
 
-void CorrelationEngine::Emit(const IncidentState& state) {
-    if (m_callback) m_callback(state.incident);
+void CorrelationEngine::Emit(const Incident& incident) {
+    if (m_callback) m_callback(incident);
 }
 
 void CorrelationEngine::EvictOldest() {
     if (m_incidents.size() <= m_stateCapacity) return;
     auto oldest = std::min_element(m_incidents.begin(), m_incidents.end(),
         [](const auto& left, const auto& right) {
-            return left.second.incident.lastSeen100ns <
-                   right.second.incident.lastSeen100ns;
+            if (left.second.incident.lastSeen100ns !=
+                right.second.incident.lastSeen100ns)
+                return left.second.incident.lastSeen100ns <
+                       right.second.incident.lastSeen100ns;
+            return left.first < right.first;
         });
-    if (oldest != m_incidents.end()) Retire(oldest->first);
+    if (oldest != m_incidents.end()) CloseAndRetire(oldest->first, "evicted");
 }
 
 std::vector<Incident> CorrelationEngine::Snapshot(size_t limit) const {
@@ -512,8 +570,13 @@ CorrelationAnnotation CorrelationEngine::Observe(const Alert& alert) {
         incidentId = matches.front();
         for (size_t i = 1; i < matches.size(); ++i) {
             const std::string& victim = matches[i];
-            if (MergeIncidents(incidentId, victim) && m_callback)
-                m_callback(m_incidents[incidentId].incident);
+            auto source = m_incidents.find(victim);
+            if (source == m_incidents.end()) continue;
+            const Incident victimIncident = source->second.incident;
+            if (MergeIncidents(incidentId, victim)) {
+                EmitLifecycle(IncidentLifecycleKind::Merged, victimIncident,
+                              "merged", incidentId);
+            }
         }
     }
 
@@ -533,10 +596,15 @@ CorrelationAnnotation CorrelationEngine::Observe(const Alert& alert) {
     }
 
     IncidentState& state = m_incidents[incidentId];
+    state.lastArrival = std::chrono::steady_clock::now();
     Incident& incident = state.incident;
     incident.firstSeen100ns = std::min(incident.firstSeen100ns, now);
     incident.lastSeen100ns = std::max(incident.lastSeen100ns, now);
     incident.alertCount += 1;
+    if (incident.alertRefs.size() < kMaxIncidentAlertReferences) {
+        annotation.alertReference = "ia-" + m_runId + "-" + std::to_string(++m_alertSequence);
+        incident.alertRefs.push_back(annotation.alertReference);
+    }
     if (!event.processIdentity.empty()) {
         incident.primaryImage = incident.primaryImage.empty()
                                     ? BestLabel(event)
@@ -568,7 +636,10 @@ CorrelationAnnotation CorrelationEngine::Observe(const Alert& alert) {
             incident.tactics.push_back(tactic);
         } else {
             IncidentStage& stage = incident.stages[found->second];
-            stage.firstSeen100ns = std::min(stage.firstSeen100ns, now);
+            if (now < stage.firstSeen100ns) {
+                stage.firstSeen100ns = now;
+                stage.ruleId = alert.ruleId;
+            }
             stage.lastSeen100ns = std::max(stage.lastSeen100ns, now);
             stage.alertCount += 1;
             if (SeverityGreater(alert.severity, stage.severity))
@@ -607,8 +678,11 @@ CorrelationAnnotation CorrelationEngine::Observe(const Alert& alert) {
 
     /* Announce a brand-new chain only after its first alert is fully folded,
      * so a sink sees a populated incident rather than an empty shell. */
-    if (created && m_openedCallback) {
-        m_openedCallback(incident);
+    if (created) {
+        EmitLifecycle(IncidentLifecycleKind::Open, incident);
+        if (m_openedCallback) m_openedCallback(incident);
+    } else {
+        EmitLifecycle(IncidentLifecycleKind::Update, incident);
     }
 
     EvictOldest();
@@ -630,10 +704,11 @@ std::string IncidentToJson(const Incident& incident) {
     line += std::to_string(incident.score);
     line += ",\"alertCount\":";
     line += std::to_string(incident.alertCount);
-    line += ",\"firstSeen100ns\":";
+    line += ",\"firstSeen100ns\":\"";
     line += std::to_string(incident.firstSeen100ns);
-    line += ",\"lastSeen100ns\":";
+    line += "\",\"lastSeen100ns\":\"";
     line += std::to_string(incident.lastSeen100ns);
+    line += "\"";
 
     auto appendStringArray = [&](const char* key,
                                  const std::vector<std::string>& values) {
@@ -652,6 +727,7 @@ std::string IncidentToJson(const Incident& incident) {
     };
     appendStringArray("rules", incident.rules);
     appendStringArray("tactics", incident.tactics);
+    appendStringArray("alertRefs", incident.alertRefs);
 
     line += ",\"stages\":[";
     for (size_t i = 0; i < incident.stages.size(); ++i) {
@@ -665,10 +741,11 @@ std::string IncidentToJson(const Incident& incident) {
         line += jsonlite::escape(stage.severity);
         line += "\",\"alertCount\":";
         line += std::to_string(stage.alertCount);
-        line += ",\"firstSeen100ns\":";
+        line += ",\"firstSeen100ns\":\"";
         line += std::to_string(stage.firstSeen100ns);
-        line += ",\"lastSeen100ns\":";
+        line += "\",\"lastSeen100ns\":\"";
         line += std::to_string(stage.lastSeen100ns);
+        line += "\"";
         line += "}";
     }
     line += "]}";

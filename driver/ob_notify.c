@@ -15,7 +15,9 @@
  * (process + thread) under a single altitude. Windows 8.1+ is required;
  * this driver targets Windows 10 1607 (RS1), so the API is available.
  */
+#include <ntifs.h>
 #include "edrdrv.h"
+#include "protected_access.h"
 
 /* Object type pointers imported through the WDK declarations. */
 static POBJECT_TYPE* g_PsProcessType = NULL;
@@ -24,6 +26,35 @@ static POBJECT_TYPE* g_PsThreadType = NULL;
 static PVOID g_ObRegistrationHandle = NULL;
 static EDR_QUEUE* g_ObQueue;
 static WCHAR g_ObAltitude[] = L"360000";
+static volatile PEPROCESS g_ProtectedProcess = NULL;
+static KSPIN_LOCK g_ProtectedProcessLock;
+
+VOID EdrObProtectionInitialize(VOID)
+{
+    KeInitializeSpinLock(&g_ProtectedProcessLock);
+}
+
+static BOOLEAN EdrCurrentProcessIsSystem(VOID)
+{
+    PACCESS_TOKEN token;
+    PTOKEN_USER user = NULL;
+    SID_IDENTIFIER_AUTHORITY ntAuthority = SECURITY_NT_AUTHORITY;
+    __declspec(align(4)) UCHAR systemSidStorage[SECURITY_MAX_SID_SIZE];
+    PSID systemSid = (PSID)systemSidStorage;
+    BOOLEAN isSystem = FALSE;
+
+    token = PsReferencePrimaryToken(PsGetCurrentProcess());
+    if (token == NULL) return FALSE;
+    if (NT_SUCCESS(SeQueryInformationToken(token, TokenUser,
+                                            (PVOID*)&user)) && user != NULL &&
+        NT_SUCCESS(RtlInitializeSid(systemSid, &ntAuthority, 1))) {
+        *RtlSubAuthoritySid(systemSid, 0) = SECURITY_LOCAL_SYSTEM_RID;
+        isSystem = RtlEqualSid(user->User.Sid, systemSid);
+    }
+    if (user != NULL) ExFreePool(user);
+    PsDereferencePrimaryToken(token);
+    return isSystem;
+}
 
 /*
  * Pre-operation callback: captures process/thread handle OPEN operations.
@@ -44,12 +75,47 @@ EdrObPreHandleCreate(_In_ PVOID RegistrationContext,
 
     UNREFERENCED_PARAMETER(RegistrationContext);
 
+    /* Protection applies to CREATE and DUPLICATE independently of telemetry. */
+    if (OperationInfo->Parameters != NULL &&
+        (OperationInfo->ObjectType == *g_PsProcessType ||
+         OperationInfo->ObjectType == *g_PsThreadType)) {
+        PEPROCESS targetProcess = NULL;
+        ACCESS_MASK* desiredAccess = NULL;
+        PEPROCESS protectedProcess;
+        KIRQL oldIrql;
+        BOOLEAN targetIsProtected = FALSE;
+        if (OperationInfo->Operation == OB_OPERATION_HANDLE_CREATE) {
+            desiredAccess = &OperationInfo->Parameters->CreateHandleInformation.DesiredAccess;
+        } else if (OperationInfo->Operation == OB_OPERATION_HANDLE_DUPLICATE) {
+            desiredAccess = &OperationInfo->Parameters->DuplicateHandleInformation.DesiredAccess;
+        }
+        if (desiredAccess != NULL) {
+            if (OperationInfo->ObjectType == *g_PsProcessType) {
+                targetProcess = (PEPROCESS)OperationInfo->Object;
+            } else {
+                targetProcess = IoThreadToProcess((PETHREAD)OperationInfo->Object);
+            }
+            KeAcquireSpinLock(&g_ProtectedProcessLock, &oldIrql);
+            protectedProcess = (PEPROCESS)g_ProtectedProcess;
+            targetIsProtected = targetProcess != NULL &&
+                                targetProcess == protectedProcess;
+            KeReleaseSpinLock(&g_ProtectedProcessLock, oldIrql);
+            /* SCM stop controls remain available to administrators; this
+             * blocks direct user-mode process/thread termination handles. */
+            *desiredAccess = (ACCESS_MASK)EdrProtectedAccessMask(
+                *desiredAccess, targetIsProtected,
+                OperationInfo->KernelHandle,
+                PsGetCurrentProcess() == targetProcess,
+                OperationInfo->ObjectType == *g_PsProcessType);
+        }
+    }
+
     if (g_ObQueue == NULL ||
         !EdrQueueIsEnabled(g_ObQueue, EDR_ENABLE_OBJECT_HANDLE)) {
         return OB_PREOP_SUCCESS;
     }
 
-    /* Only monitor CREATE, not DUPLICATE. */
+    /* Existing telemetry only reports handle CREATE operations. */
     if (OperationInfo->Operation != OB_OPERATION_HANDLE_CREATE) {
         return OB_PREOP_SUCCESS;
     }
@@ -128,6 +194,10 @@ NTSTATUS EdrObNotifyRegister(_In_ EDR_QUEUE* Q)
     UNICODE_STRING altitude;
     NTSTATUS status;
 
+    if (g_ObRegistrationHandle != NULL || g_ObQueue != NULL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    g_ObRegistrationHandle = NULL;
     g_ObQueue = Q;
 
     g_PsProcessType = PsProcessType;
@@ -149,13 +219,15 @@ NTSTATUS EdrObNotifyRegister(_In_ EDR_QUEUE* Q)
 
     /* Process handle create. */
     opRegs[0].ObjectType = g_PsProcessType;
-    opRegs[0].Operations = OB_OPERATION_HANDLE_CREATE;
+    opRegs[0].Operations = OB_OPERATION_HANDLE_CREATE |
+                           OB_OPERATION_HANDLE_DUPLICATE;
     opRegs[0].PreOperation = EdrObPreHandleCreate;
     opRegs[0].PostOperation = NULL;
 
     /* Thread handle create (reports the owning process PID). */
     opRegs[1].ObjectType = g_PsThreadType;
-    opRegs[1].Operations = OB_OPERATION_HANDLE_CREATE;
+    opRegs[1].Operations = OB_OPERATION_HANDLE_CREATE |
+                           OB_OPERATION_HANDLE_DUPLICATE;
     opRegs[1].PreOperation = EdrObPreHandleCreate;
     opRegs[1].PostOperation = NULL;
 
@@ -166,12 +238,72 @@ NTSTATUS EdrObNotifyRegister(_In_ EDR_QUEUE* Q)
     return status;
 }
 
+NTSTATUS EdrObProtectCurrentProcess(VOID)
+{
+    PEPROCESS process;
+    PEPROCESS previous;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !EdrCurrentProcessIsSystem())
+        return STATUS_ACCESS_DENIED;
+    if (g_ObRegistrationHandle == NULL) return STATUS_DEVICE_NOT_READY;
+    process = PsGetCurrentProcess();
+    ObReferenceObject(process);
+    {
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&g_ProtectedProcessLock, &oldIrql);
+        previous = (PEPROCESS)g_ProtectedProcess;
+        if (previous == NULL) g_ProtectedProcess = process;
+        KeReleaseSpinLock(&g_ProtectedProcessLock, oldIrql);
+    }
+    if (previous != NULL) {
+        ObDereferenceObject(process);
+        return previous == process ? STATUS_SUCCESS : STATUS_DEVICE_BUSY;
+    }
+    return STATUS_SUCCESS;
+}
+
+VOID EdrObUnprotectProcess(_In_ PEPROCESS Process)
+{
+    PEPROCESS previous;
+    KIRQL oldIrql;
+    if (Process == NULL) return;
+    KeAcquireSpinLock(&g_ProtectedProcessLock, &oldIrql);
+    previous = (PEPROCESS)g_ProtectedProcess;
+    if (previous == Process) g_ProtectedProcess = NULL;
+    KeReleaseSpinLock(&g_ProtectedProcessLock, oldIrql);
+    if (previous == Process) ObDereferenceObject(previous);
+}
+
+BOOLEAN EdrObIsCurrentProcessProtected(VOID)
+{
+    BOOLEAN protected;
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&g_ProtectedProcessLock, &oldIrql);
+    protected = g_ProtectedProcess == PsGetCurrentProcess();
+    KeReleaseSpinLock(&g_ProtectedProcessLock, oldIrql);
+    return protected;
+}
+
+BOOLEAN EdrObCallbacksRegistered(VOID)
+{
+    return g_ObRegistrationHandle != NULL;
+}
+
 NTSTATUS EdrObNotifyUnregister(VOID)
 {
     if (g_ObRegistrationHandle != NULL) {
         ObUnRegisterCallbacks(g_ObRegistrationHandle);
         g_ObRegistrationHandle = NULL;
     }
+    if (g_ProtectedProcess != NULL) {
+        PEPROCESS protectedProcess;
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&g_ProtectedProcessLock, &oldIrql);
+        protectedProcess = (PEPROCESS)g_ProtectedProcess;
+        g_ProtectedProcess = NULL;
+        KeReleaseSpinLock(&g_ProtectedProcessLock, oldIrql);
+        if (protectedProcess != NULL) ObDereferenceObject(protectedProcess);
+    }
+    /* ObUnRegisterCallbacks is VOID and returns only after unregistering. */
     g_ObQueue = NULL;
     return STATUS_SUCCESS;
 }

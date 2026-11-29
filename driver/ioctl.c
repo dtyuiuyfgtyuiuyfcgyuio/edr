@@ -24,8 +24,8 @@ static NTSTATUS EdrDispatchCreateLocked(_In_ PEDR_DEVICE_EXTENSION Ext,
     if (EdrGetLifecycleState() != EDR_STATE_RUNNING ||
         !Ext->Published || Ext->Quiescing) {
         status = STATUS_DEVICE_NOT_READY;
-    } else if (!EdrDeviceOpenLifetimeAcquire(Ext, Stack->FileObject)) {
-        status = STATUS_INSUFFICIENT_RESOURCES;
+    } else {
+        status = EdrDeviceOpenLifetimeAcquire(Ext, Stack->FileObject);
     }
     Irp->IoStatus.Status = status;
     Irp->IoStatus.Information = 0;
@@ -126,6 +126,35 @@ NTSTATUS EdrDispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject,
     }
 
     switch (code) {
+    case IOCTL_EDR_REGISTER_PROTECTED_PROCESS:
+        if (stack->Parameters.DeviceIoControl.InputBufferLength != 0 ||
+            stack->Parameters.DeviceIoControl.OutputBufferLength != 0) {
+            status = STATUS_INVALID_PARAMETER;
+        } else {
+            status = EdrObProtectCurrentProcess();
+        }
+        break;
+
+    case IOCTL_EDR_QUERY_PROTECTION: {
+        EDR_PROTECTION_STATUS_V1* result =
+            (EDR_PROTECTION_STATUS_V1*)Irp->AssociatedIrp.SystemBuffer;
+        if (stack->Parameters.DeviceIoControl.OutputBufferLength !=
+                sizeof(*result) ||
+            stack->Parameters.DeviceIoControl.InputBufferLength != 0 ||
+            result == NULL) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            RtlZeroMemory(result, sizeof(*result));
+            result->version = EDR_PROTECTION_STATUS_VERSION;
+            result->size = sizeof(*result);
+            result->callback_registered = EdrObCallbacksRegistered() ? 1u : 0u;
+            result->current_process_protected =
+                EdrObIsCurrentProcessProtected() ? 1u : 0u;
+            info = sizeof(*result);
+        }
+        break;
+    }
+
     case IOCTL_EDR_FETCH_EVENT:
         if (Irp->AssociatedIrp.SystemBuffer == NULL ||
             stack->Parameters.DeviceIoControl.OutputBufferLength == 0) {
@@ -146,11 +175,12 @@ NTSTATUS EdrDispatchDeviceControl(_In_ PDEVICE_OBJECT DeviceObject,
         } else if (table == NULL || size != sizeof(EDR_POLICY_V1)) {
             status = STATUS_INVALID_PARAMETER;
         } else {
-            status = EdrPolicyReplace(table, size);
+            status = EdrPolicyReplaceForQueue(table, size, &ext->Queue);
             if (NT_SUCCESS(status)) {
-                /* Mirror the committed generation's bits into the queue
-                 * mask (ioctl owns ConfigMask; policy.c never does). */
-                ext->Queue.ConfigMask = EdrPolicyGetEnableMask();
+                /* Queue.ConfigMask is synchronized atomically inside
+                 * EdrPolicyReplaceForQueue under g_PolicyMutex + Queue.Lock. */
+
+                (void)ext;
             }
         }
         break;

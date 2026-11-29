@@ -51,7 +51,8 @@ function parseHuntSummary(line) {
     /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value) &&
     Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
   const count = value => Number.isSafeInteger(value) && value >= 0;
-  const reasons = new Set([null, 'byte_cap', 'timeout', 'match_cap', 'missing_file']);
+  const reasons = new Set([null, 'byte_cap', 'timeout', 'match_cap', 'missing_file',
+    'missing_segment', 'snapshot_changed', 'truncated_tail', 'cancelled']);
   if (!timestamp(parsed.started_at) || !timestamp(parsed.finished_at) ||
       !boundedString(parsed.events_file, 255) ||
       !count(parsed.ioc_count) || !count(parsed.scanned_lines) || !count(parsed.scanned_bytes) ||
@@ -65,6 +66,25 @@ function parseHuntSummary(line) {
   if (parsed.stopped_reason === 'missing_file' &&
       (parsed.scanned_lines !== 0 || parsed.scanned_bytes !== 0 ||
        parsed.malformed_lines !== 0 || parsed.matched_lines !== 0 || parsed.match_count !== 0)) return null;
+  const metadata = {};
+  if (parsed.read_bytes !== undefined || parsed.segments !== undefined || parsed.completeness !== undefined) {
+    if (!count(parsed.read_bytes) || !Array.isArray(parsed.segments) || parsed.segments.length > 11 ||
+        !parsed.completeness || !['complete', 'partial'].includes(parsed.completeness.status) ||
+        parsed.completeness.range !== 'configured_retained_window' ||
+        !reasons.has(parsed.completeness.reason)) return null;
+    const segments = [];
+    for (const segment of parsed.segments) {
+      if (!segment || !/^events\.jsonl(?:\.(?:[1-9]|10))?$/.test(segment.file) ||
+          !count(segment.bytes) || !count(segment.read_bytes) || !count(segment.scanned_bytes) ||
+          !reasons.has(segment.stopped_reason)) return null;
+      segments.push({ file: segment.file, bytes: segment.bytes, read_bytes: segment.read_bytes,
+        scanned_bytes: segment.scanned_bytes, stopped_reason: segment.stopped_reason });
+    }
+    metadata.read_bytes = parsed.read_bytes;
+    metadata.segments = segments;
+    metadata.completeness = { status: parsed.completeness.status,
+      reason: parsed.completeness.reason, range: parsed.completeness.range };
+  }
   return {
     hunt_id: parsed.hunt_id,
     started_at: parsed.started_at,
@@ -78,6 +98,7 @@ function parseHuntSummary(line) {
     truncated: parsed.truncated,
     stopped_reason: parsed.stopped_reason,
     match_count: parsed.match_count,
+    ...metadata,
   };
 }
 

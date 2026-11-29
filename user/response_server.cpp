@@ -22,6 +22,10 @@ namespace {
 constexpr DWORD kIoTimeoutMs = 5000;
 constexpr size_t kReplayLimit = 50000;
 constexpr size_t kReplayRecordLimit = 8 * 1024 * 1024;
+constexpr uint64_t kMaximumResponseAttemptLineBytes =
+    static_cast<uint64_t>(kResponseMaxPayload) + 512ull;
+constexpr uint64_t kMaximumResponseCheckpointBytes =
+    static_cast<uint64_t>(kReplayLimit) * 67ull + 512ull;
 constexpr DWORD kReplayReadChunkSize = 64 * 1024;
 constexpr double kMaxSafeChainSequence = 9007199254740991.0;
 
@@ -155,6 +159,19 @@ static bool IsHexDigestLedger(const std::string& value) {
               (ch >= 'A' && ch <= 'F'))) return false;
     }
     return true;
+}
+
+static bool HasUnsafeNumberLedger(const jsonlite::Value& value) {
+    if (value.type == jsonlite::Type::Number) {
+        return !std::isfinite(value.number) ||
+            (std::floor(value.number) == value.number &&
+             std::fabs(value.number) > kMaxSafeChainSequence);
+    }
+    for (const auto& child : value.array)
+        if (HasUnsafeNumberLedger(child)) return true;
+    for (const auto& child : value.object)
+        if (HasUnsafeNumberLedger(child.second)) return true;
+    return false;
 }
 
 bool Decimal(const std::string& value, uint64_t& result, bool nonzero) {
@@ -404,6 +421,11 @@ std::string JsonIsolationResponse(const ResponseIsolationResult& result) {
 
 std::string JsonIsolationStatusResponse(const HostIsolationStatus& status,
                                         const std::string& requestId) {
+    if (!status.known) {
+        return "{\"version\":1,\"ok\":false,\"status\":\"state_unknown\",\"isolated\":null,"
+            "\"requestId\":\"" + jsonlite::escape(requestId) + "\",\"error\":\"" +
+            jsonlite::escape(status.error) + "\"}";
+    }
     std::string fields;
     if (status.isolated) {
         fields = ",\"managementIp\":\"" + jsonlite::escape(status.managementIp) +
@@ -880,54 +902,75 @@ ResponseAuditLedger::ResponseAuditLedger(WriteFn writeFn)
 ResponseAuditLedger::~ResponseAuditLedger() { Close(); }
 
 bool ResponseAuditLedger::AppendLine(const std::string& line) {
-    if (writeFn_) {
-        try {
-            if (writeFn_(file_, line)) return true;
-        } catch (...) {
+    segments_.ClearCapacityRejected();
+    bool attempt = false;
+    bool outcome = false;
+    try {
+        const auto record = jsonlite::parse(line);
+        const auto* sequence = record.find("chain_seq");
+        const auto* recordType = record.find("record_type");
+        attempt = recordType && recordType->type == jsonlite::Type::String &&
+            recordType->str == "attempt";
+        outcome = recordType && recordType->type == jsonlite::Type::String &&
+            recordType->str == "outcome";
+        if (!sequence || sequence->type != jsonlite::Type::Number ||
+            !std::isfinite(sequence->number) ||
+            std::floor(sequence->number) != sequence->number ||
+            sequence->number < 1.0 ||
+            sequence->number > kMaxSafeChainSequence) {
+            SetLastError(ERROR_ARITHMETIC_OVERFLOW);
+            return false;
         }
-        SetLastError(ERROR_WRITE_FAULT);
+        // A real attempt authorizes an action only when its outcome can
+        // still be represented by the same exact-integer chain contract.
+        if (recordType && recordType->type == jsonlite::Type::String &&
+            recordType->str == "attempt" && sequence->number >= kMaxSafeChainSequence) {
+            SetLastError(ERROR_ARITHMETIC_OVERFLOW);
+            return false;
+        }
+    } catch (...) {
+        SetLastError(ERROR_INVALID_DATA);
         return false;
     }
-    DWORD written = 0;
-    if (!WriteFile(file_, line.data(), static_cast<DWORD>(line.size()),
-                   &written, nullptr)) return false;
-    if (written != line.size()) {
-        SetLastError(ERROR_WRITE_FAULT);
-        return false;
-    }
-    return FlushFileBuffers(file_) != FALSE;
+    const uint64_t reserveFollowing = attempt && segments_.QuotaEnabled()
+        ? AuditLedgerSegments::kMaximumLineBytes : 0;
+    const bool consumeReservation = outcome && segments_.QuotaEnabled();
+    std::string segmentError;
+    bool appended = segments_.Append(line, segmentError, writeFn_,
+        reserveFollowing, consumeReservation);
+    file_ = segments_.Handle();
+    if (!appended) SetLastError(segments_.CapacityRejected()
+        ? ERROR_DISK_FULL : ERROR_WRITE_FAULT);
+    return appended;
 }
 
-bool ResponseAuditLedger::Open(const std::string& path, std::string& error) {
+bool ResponseAuditLedger::Open(const std::string& path, std::string& error,
+                               uint64_t maxRecords, uint64_t maxBytes) {
     std::lock_guard<std::mutex> lock(mutex_);
     CloseLocked();
     if (path.empty()) { error = "response audit path is empty"; return false; }
-    std::wstring wide = Utf8ToWide(path);
+    auto secureOpen = [&](const std::string& filePath, std::string& openError) -> HANDLE {
+    std::string& error = openError;
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    std::wstring wide = Utf8ToWide(filePath);
     DWORD existing = GetFileAttributesW(wide.c_str());
     if (existing != INVALID_FILE_ATTRIBUTES &&
         (existing & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
         error = "response audit must be a regular non-reparse file";
-        return false;
+        return INVALID_HANDLE_VALUE;
     }
-    file_ = CreateFileW(wide.c_str(), GENERIC_READ | FILE_APPEND_DATA,
+    handle = CreateFileW(wide.c_str(), GENERIC_READ | FILE_APPEND_DATA,
         FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (file_ == INVALID_HANDLE_VALUE) { error = WinError("open response audit"); return false; }
+    if (handle == INVALID_HANDLE_VALUE) { error = WinError("open response audit"); return INVALID_HANDLE_VALUE; }
     BY_HANDLE_FILE_INFORMATION info = {};
-    if (!GetFileInformationByHandle(file_, &info) ||
+    if (!GetFileInformationByHandle(handle, &info) || info.nNumberOfLinks != 1 ||
         (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
-        error = "response audit must be a regular local file"; CloseLocked(); return false;
+        error = "response audit must be a regular local file"; CloseHandle(handle); return INVALID_HANDLE_VALUE;
     }
-    if (!ProtectLocalFile(wide, true, error)) { CloseLocked(); return false; }
-    LARGE_INTEGER size = {};
-    if (!GetFileSizeEx(file_, &size)) { error = WinError("size response audit"); CloseLocked(); return false; }
-    if (size.QuadPart < 0) {
-        error = "response audit has an invalid file size";
-        CloseLocked();
-        return false;
-    }
-    LARGE_INTEGER offset = {};
-    if (!SetFilePointerEx(file_, offset, nullptr, FILE_BEGIN)) { error = WinError("seek response audit"); CloseLocked(); return false; }
+    if (!ProtectLocalFile(wide, true, error)) { CloseHandle(handle); return INVALID_HANDLE_VALUE; }
+    return handle;
+    };
     std::string line;
     std::deque<std::string> replayRecentIds;
     std::unordered_set<std::string> replayIdSet;
@@ -957,10 +1000,19 @@ bool ResponseAuditLedger::Open(const std::string& path, std::string& error) {
         const auto* chainSeq = value.find("chain_seq");
         const auto* chainPrev = value.find("chain_prev");
         const auto* chainHash = value.find("chain_hash");
+        const auto* type = value.find("record_type");
         const bool hasChain = chainSeq || chainPrev || chainHash;
         if (!hasChain) {
             if (chainedHistory) throw std::runtime_error("mixed chain history");
         } else {
+            if (type && type->type == jsonlite::Type::String &&
+                type->str == "outcome") {
+                const auto* id = value.find("requestId");
+                if (!id || id->type != jsonlite::Type::String ||
+                    !ValidRequestId(id->str))
+                    throw std::runtime_error(
+                        "chained response outcome requires an explicit valid requestId");
+            }
             if (!chainSeq || !chainPrev || !chainHash ||
                 chainSeq->type != jsonlite::Type::Number ||
                 chainPrev->type != jsonlite::Type::String ||
@@ -980,30 +1032,18 @@ bool ResponseAuditLedger::Open(const std::string& path, std::string& error) {
             value.object.erase("chain_seq");
             value.object.erase("chain_prev");
             value.object.erase("chain_hash");
+            if (HasUnsafeNumberLedger(value))
+                throw std::runtime_error(
+                    "response audit contains an unsafe integer payload; exact integers require decimal strings");
             std::string payloadHash = Sha256HexLedger(StableJsonLedger(value));
-            if (ChainHashForLedger(sequence, expectedChainPrev, payloadHash) != chainHashValue) {
-                /* Releases before outcome.requestId was persisted can be
-                 * replayed safely: the pending attempt supplies the only
-                 * unambiguous identity, and restoring it also lets the
-                 * historical payload hash verify. */
-                const auto* type = value.find("record_type");
-                if (!value.find("requestId") && pendingAttempt &&
-                    type && type->type == jsonlite::Type::String &&
-                    type->str == "outcome" && !pendingRequestId.empty()) {
-                    value.object.emplace("requestId",
-                                          jsonlite::Value::makeString(pendingRequestId));
-                    payloadHash = Sha256HexLedger(StableJsonLedger(value));
-                }
-                if (ChainHashForLedger(sequence, expectedChainPrev, payloadHash) != chainHashValue)
-                    throw std::runtime_error("chain hash");
-            }
+            if (ChainHashForLedger(sequence, expectedChainPrev, payloadHash) != chainHashValue)
+                throw std::runtime_error("chain hash");
             chainedHistory = true;
             expectedChainPrev = chainHashValue;
             if (expectedChainSeq == std::numeric_limits<uint64_t>::max())
                 throw std::runtime_error("chain overflow");
             ++expectedChainSeq;
         }
-        const auto* type = value.find("record_type");
         if (!type) {
             const auto* id = value.find("requestId");
             if (pendingAttempt || !id || id->type != jsonlite::Type::String ||
@@ -1039,6 +1079,17 @@ bool ResponseAuditLedger::Open(const std::string& path, std::string& error) {
     };
     /* Preserve read compatibility with pre-chain records as a contiguous
      * prefix; after the first chained line, all later records are verified. */
+    const auto replaySegment = [&](HANDLE replayFile, uint64_t& sequence, std::string& previous, std::string& error) {
+    if (!chainedHistory && sequence > 0) {
+        expectedChainSeq = sequence + 1;
+        expectedChainPrev = previous;
+        chainedHistory = true;
+    }
+    LARGE_INTEGER size{}, offset{};
+    if (!GetFileSizeEx(replayFile, &size) || size.QuadPart < 0 ||
+        !SetFilePointerEx(replayFile, offset, nullptr, FILE_BEGIN)) {
+        error = "response segment replay seek/size failed"; return false;
+    }
     std::array<char, kReplayReadChunkSize> readBuffer = {};
     LONGLONG remaining = size.QuadPart;
     while (remaining > 0) {
@@ -1046,14 +1097,12 @@ bool ResponseAuditLedger::Open(const std::string& path, std::string& error) {
             (std::min<LONGLONG>)(remaining,
                                   static_cast<LONGLONG>(readBuffer.size())));
         DWORD read = 0;
-        if (!ReadFile(file_, readBuffer.data(), requestSize, &read, nullptr)) {
+        if (!ReadFile(replayFile, readBuffer.data(), requestSize, &read, nullptr)) {
             error = WinError("read response audit");
-            CloseLocked();
             return false;
         }
         if (read == 0) {
             error = "response audit changed or ended before its replay snapshot";
-            CloseLocked();
             return false;
         }
         remaining -= read;
@@ -1064,15 +1113,13 @@ bool ResponseAuditLedger::Open(const std::string& path, std::string& error) {
                     processLine(line);
                 } catch (...) {
                     error = "response audit contains malformed ordering or JSONL";
-                    CloseLocked();
-                    return false;
+                            return false;
                 }
                 line.clear();
             } else {
                 if (line.size() >= kReplayRecordLimit) {
                     error = "response audit record exceeds the safe replay limit";
-                    CloseLocked();
-                    return false;
+                            return false;
                 }
                 line.push_back(ch);
             }
@@ -1080,15 +1127,258 @@ bool ResponseAuditLedger::Open(const std::string& path, std::string& error) {
     }
     if (!line.empty()) {
         error = "response audit ends with an incomplete JSONL record";
-        CloseLocked();
         return false;
     }
     LARGE_INTEGER finalSize = {};
-    if (!GetFileSizeEx(file_, &finalSize) || finalSize.QuadPart != size.QuadPart) {
+    if (!GetFileSizeEx(replayFile, &finalSize) || finalSize.QuadPart != size.QuadPart) {
         error = "response audit changed while it was being replayed";
-        CloseLocked();
         return false;
     }
+    sequence = expectedChainSeq - 1; previous = expectedChainPrev;
+    return true;
+    };
+    const auto verifyCheckpoint = [&](const jsonlite::Value& manifest,
+                                      uint64_t coverageFirstSeq,
+                                      const std::string& coverageFirstPrevHash,
+                                      std::string& cpError) -> bool {
+        const auto* cp = manifest.find("checkpoint");
+        if (!cp || cp->type != jsonlite::Type::Object) {
+            cpError = "native replay requires complete retained history or a verified response checkpoint; restore missing request state before enabling writes";
+            return false;
+        }
+        uint64_t uptoSeq = 0;
+        if (!audit_segments::IsCanonicalDecimal(cp->find("upto_seq"), uptoSeq) ||
+            uptoSeq + 1 != coverageFirstSeq) {
+            cpError = "response checkpoint upto_seq does not match coverage.first_seq - 1";
+            return false;
+        }
+        const auto* uptoHash = cp->find("upto_hash");
+        if (!uptoHash || uptoHash->type != jsonlite::Type::String ||
+            uptoHash->str != coverageFirstPrevHash) {
+            cpError = "response checkpoint upto_hash does not match coverage.first_prev_hash";
+            return false;
+        }
+        const auto* pending = cp->find("pending_attempt");
+        if (!pending || pending->type != jsonlite::Type::Bool || pending->boolean) {
+            cpError = "response checkpoint cannot have an unresolved pending attempt";
+            return false;
+        }
+        const auto* reqIds = cp->find("request_ids");
+        if (!reqIds || reqIds->type != jsonlite::Type::Array ||
+            reqIds->array.size() > kReplayLimit) {
+            cpError = "response checkpoint request_ids is missing or exceeds limit";
+            return false;
+        }
+        // A checkpoint in the manifest is not an authenticated statement of
+        // request IDs. Reconstruct it from the preserved archive before it can
+        // authorize new response actions; never trust the ID list by itself.
+        const auto* archives = manifest.find("archived_segments");
+        if (!archives || archives->type != jsonlite::Type::Array || archives->array.empty()) {
+            cpError = "response checkpoint requires its archived segments";
+            return false;
+        }
+        uint64_t replayedSeq = 0;
+        std::string replayedPrev(64, '0');
+        for (const auto& descriptor : archives->array) {
+            const auto archivePath = segments_.Directory() /
+                std::filesystem::u8path(descriptor.object.at("file").str);
+            auto parent = std::filesystem::absolute(archivePath).parent_path();
+            while (!parent.empty()) {
+                const DWORD attributes = GetFileAttributesW(parent.c_str());
+                if (attributes == INVALID_FILE_ATTRIBUTES ||
+                    (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                    cpError = "response checkpoint archive parent is unavailable or a reparse point";
+                    return false;
+                }
+                const auto next = parent.parent_path();
+                if (next == parent) break;
+                parent = next;
+            }
+            HANDLE file = CreateFileW(archivePath.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (file == INVALID_HANDLE_VALUE) {
+                cpError = "response checkpoint archive is unavailable"; return false;
+            }
+            BY_HANDLE_FILE_INFORMATION info{};
+            const bool regular = GetFileType(file) == FILE_TYPE_DISK &&
+                GetFileInformationByHandle(file, &info) && info.nNumberOfLinks == 1 &&
+                !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
+            const bool valid = regular &&
+                AuditLedgerSegments::VerifyArchivedSnapshot(file, descriptor, cpError) &&
+                replaySegment(file, replayedSeq, replayedPrev, cpError);
+            CloseHandle(file);
+            if (!valid) {
+                if (cpError.empty()) cpError = "response checkpoint archive is invalid";
+                return false;
+            }
+            if (std::to_string(replayedSeq) != descriptor.object.at("last_seq").str ||
+                replayedPrev != descriptor.object.at("last_hash").str) {
+                cpError = "response checkpoint archive range mismatch"; return false;
+            }
+        }
+        if (pendingAttempt || replayedSeq != uptoSeq || replayedPrev != uptoHash->str ||
+            replayRecentIds.size() != reqIds->array.size()) {
+            cpError = "response checkpoint does not match archived history"; return false;
+        }
+        for (size_t i = 0; i < reqIds->array.size(); ++i) {
+            const auto& item = reqIds->array[i];
+            if (item.type != jsonlite::Type::String || item.str != replayRecentIds[i]) {
+                cpError = "response checkpoint request IDs do not match archived history";
+                return false;
+            }
+        }
+        expectedChainSeq = coverageFirstSeq;
+        expectedChainPrev = coverageFirstPrevHash;
+        chainedHistory = true;
+        return true;
+    };
+    const auto buildCheckpoint = [this](const jsonlite::Value& manifest,
+                                        const std::vector<jsonlite::Value>& archivingSegments,
+                                        uint64_t uptoSeq,
+                                        const std::string& uptoHash,
+                                        jsonlite::Value& checkpointOut,
+                                        std::string& cpError) -> bool {
+        std::deque<std::string> cpRecentIds;
+        std::unordered_set<std::string> cpIdSet;
+        auto rememberCpId = [&](const std::string& id) {
+            if (!cpIdSet.insert(id).second) return false;
+            cpRecentIds.push_back(id);
+            if (cpRecentIds.size() > kReplayLimit) {
+                cpIdSet.erase(cpRecentIds.front());
+                cpRecentIds.pop_front();
+            }
+            return true;
+        };
+        uint64_t cpExpectedSeq = 1;
+        std::string cpExpectedPrev(64, '0');
+        bool cpChained = false;
+        if (const auto* prevCp = manifest.find("checkpoint");
+            prevCp && prevCp->type == jsonlite::Type::Object) {
+            uint64_t prevUpto = 0;
+            if (!audit_segments::IsCanonicalDecimal(prevCp->find("upto_seq"), prevUpto)) {
+                cpError = "invalid prior checkpoint upto_seq";
+                return false;
+            }
+            cpExpectedSeq = prevUpto + 1;
+            cpExpectedPrev = prevCp->object.at("upto_hash").str;
+            cpChained = true;
+            for (const auto& item : prevCp->object.at("request_ids").array) {
+                if (item.type != jsonlite::Type::String || !ValidRequestId(item.str) ||
+                    !rememberCpId(item.str)) {
+                    cpError = "invalid prior checkpoint request_ids";
+                    return false;
+                }
+            }
+        }
+        bool cpPending = false;
+        std::string cpPendingId, cpPendingAction;
+        for (const auto& segDesc : archivingSegments) {
+            const auto segPath = segments_.Directory() /
+                std::filesystem::u8path(segDesc.object.at("file").str);
+            HANDLE h = CreateFileW(segPath.c_str(), GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (h == INVALID_HANDLE_VALUE) {
+                cpError = "could not open response segment for checkpoint build";
+                return false;
+            }
+            std::string segLine;
+            std::array<char, kReplayReadChunkSize> buf{};
+            DWORD bytesRead = 0;
+            bool ok = true;
+            while (ok && ReadFile(h, buf.data(), static_cast<DWORD>(buf.size()), &bytesRead, nullptr) && bytesRead > 0) {
+                for (DWORD i = 0; i < bytesRead; ++i) {
+                    if (buf[i] == '\n') {
+                        if (!segLine.empty() && segLine.back() == '\r') segLine.pop_back();
+                        try {
+                            auto val = jsonlite::parse(segLine);
+                            const auto* cs = val.find("chain_seq");
+                            const auto* cp = val.find("chain_prev");
+                            const auto* ch = val.find("chain_hash");
+                            if (cs || cp || ch) {
+                                if (!cs || !cp || !ch || cs->type != jsonlite::Type::Number ||
+                                    static_cast<uint64_t>(cs->number) != cpExpectedSeq ||
+                                    cp->str != cpExpectedPrev) {
+                                    ok = false; break;
+                                }
+                                cpChained = true;
+                                cpExpectedPrev = ch->str;
+                                ++cpExpectedSeq;
+                            } else if (cpChained) {
+                                ok = false; break;
+                            }
+                            const auto* type = val.find("record_type");
+                            if (!type) {
+                                const auto* id = val.find("requestId");
+                                if (cpPending || !id || !ValidRequestId(id->str) || !rememberCpId(id->str)) {
+                                    ok = false; break;
+                                }
+                            } else if (type->str == "attempt") {
+                                const auto* id = val.find("requestId");
+                                const auto* act = val.find("action");
+                                if (cpPending || !id || !ValidRequestId(id->str) || !act || act->str.empty() ||
+                                    !rememberCpId(id->str)) {
+                                    ok = false; break;
+                                }
+                                cpPending = true;
+                                cpPendingId = id->str;
+                                cpPendingAction = act->str;
+                            } else if (type->str == "outcome") {
+                                const auto* id = val.find("requestId");
+                                const auto* act = val.find("action");
+                                if (!cpPending || !id || id->str != cpPendingId || !act || act->str != cpPendingAction) {
+                                    ok = false; break;
+                                }
+                                cpPending = false;
+                                cpPendingId.clear();
+                                cpPendingAction.clear();
+                            } else {
+                                ok = false; break;
+                            }
+                        } catch (...) {
+                            ok = false; break;
+                        }
+                        segLine.clear();
+                    } else {
+                        segLine.push_back(buf[i]);
+                    }
+                }
+            }
+            CloseHandle(h);
+            if (!ok || !segLine.empty()) {
+                cpError = "failed to replay response segment for checkpoint build";
+                return false;
+            }
+        }
+        if (cpPending) {
+            cpError = "cannot archive response segment with unresolved pending attempt";
+            return false;
+        }
+        if (cpExpectedSeq - 1 != uptoSeq || cpExpectedPrev != uptoHash) {
+            cpError = "response checkpoint anchor mismatch";
+            return false;
+        }
+        checkpointOut = jsonlite::Value::makeObject();
+        checkpointOut.object["upto_seq"] = jsonlite::Value::makeString(std::to_string(uptoSeq));
+        checkpointOut.object["upto_hash"] = jsonlite::Value::makeString(uptoHash);
+        checkpointOut.object["pending_attempt"] = jsonlite::Value::makeBool(false);
+        auto idsArr = jsonlite::Value::makeArray();
+        for (const auto& id : cpRecentIds) {
+            idsArr.array.push_back(jsonlite::Value::makeString(id));
+        }
+        checkpointOut.object["request_ids"] = std::move(idsArr);
+        return true;
+    };
+    segments_.SetCheckpointCallbacks(verifyCheckpoint, buildCheckpoint);
+    if (!segments_.Open(path, "responses", secureOpen, replaySegment, error,
+                        maxRecords, maxBytes)) {
+        CloseLocked(); return false;
+    }
+    if (pendingAttempt && !segments_.RestoreAppendReservation(
+            AuditLedgerSegments::kMaximumLineBytes, error)) {
+        CloseLocked(); return false;
+    }
+    file_ = segments_.Handle();
     ids_.swap(replayIdSet);
     recentIds_.swap(replayRecentIds);
     pendingAttempt_ = pendingAttempt;
@@ -1119,7 +1409,7 @@ bool ResponseAuditLedger::Attempt(const ResponseActionRequest& request,
     uint64_t seq=auditChainSeq_+1; std::string prev=auditChainPrev_; std::string ch=ChainHashForLedger(seq,prev,payloadHash);
     std::string line = base.substr(0,base.size()-1)+",\"chain_seq\":"+std::to_string(seq)+",\"chain_prev\":\""+prev+"\",\"chain_hash\":\""+ch+"\"}\r\n";
     if (!AppendLine(line)) {
-        writeFailed_ = true;
+        if (!segments_.CapacityRejected()) writeFailed_ = true;
         error = WinError("append response attempt"); return false;
     }
     ids_.insert(request.requestId);
@@ -1162,7 +1452,7 @@ bool ResponseAuditLedger::Outcome(const ResponseActionResult& result,
     uint64_t seq=auditChainSeq_+1; std::string prev=auditChainPrev_; std::string ch=ChainHashForLedger(seq,prev,payloadHash);
     std::string line = base.substr(0,base.size()-1)+",\"chain_seq\":"+std::to_string(seq)+",\"chain_prev\":\""+prev+"\",\"chain_hash\":\""+ch+"\"}\r\n";
     if (!AppendLine(line)) {
-        writeFailed_ = true;
+        if (!segments_.CapacityRejected()) writeFailed_ = true;
         error = WinError("append response outcome"); return false;
     }
     pendingAttempt_ = false;
@@ -1192,7 +1482,7 @@ bool ResponseAuditLedger::AttemptAction(const ResponseActionRequest& request,
     uint64_t seq=auditChainSeq_+1; std::string prev=auditChainPrev_; std::string ch=ChainHashForLedger(seq,prev,payloadHash);
     std::string line = base.substr(0,base.size()-1)+",\"chain_seq\":"+std::to_string(seq)+",\"chain_prev\":\""+prev+"\",\"chain_hash\":\""+ch+"\"}\r\n";
     if (!AppendLine(line)) {
-        writeFailed_ = true;
+        if (!segments_.CapacityRejected()) writeFailed_ = true;
         error = WinError("append response attempt"); return false;
     }
     ids_.insert(request.requestId);
@@ -1232,7 +1522,7 @@ bool ResponseAuditLedger::OutcomeAction(const ResponseActionResult& result,
     uint64_t seq=auditChainSeq_+1; std::string prev=auditChainPrev_; std::string ch=ChainHashForLedger(seq,prev,payloadHash);
     std::string line = base.substr(0,base.size()-1)+",\"chain_seq\":"+std::to_string(seq)+",\"chain_prev\":\""+prev+"\",\"chain_hash\":\""+ch+"\"}\r\n";
     if (!AppendLine(line)) {
-        writeFailed_ = true;
+        if (!segments_.CapacityRejected()) writeFailed_ = true;
         error = WinError("append response outcome"); return false;
     }
     pendingAttempt_ = false;
@@ -1259,7 +1549,7 @@ bool ResponseAuditLedger::AttemptQuarantine(const QuarantineRequest& request,
     uint64_t seq=auditChainSeq_+1; std::string prev=auditChainPrev_; std::string ch=ChainHashForLedger(seq,prev,payloadHash);
     std::string line = base.substr(0,base.size()-1)+",\"chain_seq\":"+std::to_string(seq)+",\"chain_prev\":\""+prev+"\",\"chain_hash\":\""+ch+"\"}\r\n";
     if (!AppendLine(line)) {
-        writeFailed_ = true;
+        if (!segments_.CapacityRejected()) writeFailed_ = true;
         error = WinError("append quarantine attempt"); return false;
     }
     ids_.insert(request.requestId);
@@ -1299,7 +1589,7 @@ bool ResponseAuditLedger::OutcomeQuarantine(const QuarantineRequest& request,
     uint64_t seq=auditChainSeq_+1; std::string prev=auditChainPrev_; std::string ch=ChainHashForLedger(seq,prev,payloadHash);
     std::string line = base.substr(0,base.size()-1)+",\"chain_seq\":"+std::to_string(seq)+",\"chain_prev\":\""+prev+"\",\"chain_hash\":\""+ch+"\"}\r\n";
     if (!AppendLine(line)) {
-        writeFailed_ = true;
+        if (!segments_.CapacityRejected()) writeFailed_ = true;
         error = WinError("append quarantine outcome"); return false;
     }
     pendingAttempt_ = false;
@@ -1351,7 +1641,7 @@ bool ResponseAuditLedger::AttemptRestore(const QuarantineRestoreRequest& request
         ",\"chain_prev\":\"" + previous + "\",\"chain_hash\":\"" +
         chainHash + "\"}\r\n";
     if (!AppendLine(line)) {
-        writeFailed_ = true;
+        if (!segments_.CapacityRejected()) writeFailed_ = true;
         error = WinError("append quarantine restore attempt");
         return false;
     }
@@ -1416,7 +1706,7 @@ bool ResponseAuditLedger::OutcomeRestore(const QuarantineRestoreRequest& request
         ",\"chain_prev\":\"" + previous + "\",\"chain_hash\":\"" +
         chainHash + "\"}\r\n";
     if (!AppendLine(line)) {
-        writeFailed_ = true;
+        if (!segments_.CapacityRejected()) writeFailed_ = true;
         error = WinError("append quarantine restore outcome");
         return false;
     }
@@ -1446,7 +1736,7 @@ bool ResponseAuditLedger::AttemptIsolation(const ResponseRequest& request,
     uint64_t seq=auditChainSeq_+1; std::string prev=auditChainPrev_; std::string ch=ChainHashForLedger(seq,prev,payloadHash);
     std::string line = base.substr(0,base.size()-1)+",\"chain_seq\":"+std::to_string(seq)+",\"chain_prev\":\""+prev+"\",\"chain_hash\":\""+ch+"\"}\r\n";
     if (!AppendLine(line)) {
-        writeFailed_ = true;
+        if (!segments_.CapacityRejected()) writeFailed_ = true;
         error = WinError("append isolation attempt"); return false;
     }
     ids_.insert(request.requestId);
@@ -1485,7 +1775,7 @@ bool ResponseAuditLedger::OutcomeIsolation(const ResponseRequest& request,
     uint64_t seq=auditChainSeq_+1; std::string prev=auditChainPrev_; std::string ch=ChainHashForLedger(seq,prev,payloadHash);
     std::string line = base.substr(0,base.size()-1)+",\"chain_seq\":"+std::to_string(seq)+",\"chain_prev\":\""+prev+"\",\"chain_hash\":\""+ch+"\"}\r\n";
     if (!AppendLine(line)) {
-        writeFailed_ = true;
+        if (!segments_.CapacityRejected()) writeFailed_ = true;
         error = WinError("append isolation outcome"); return false;
     }
     pendingAttempt_ = false;
@@ -1512,7 +1802,7 @@ bool ResponseAuditLedger::AttemptDeleteFile(const DeleteFileRequest& request,
     uint64_t seq=auditChainSeq_+1; std::string prev=auditChainPrev_; std::string ch=ChainHashForLedger(seq,prev,payloadHash);
     std::string line = base.substr(0,base.size()-1)+",\"chain_seq\":"+std::to_string(seq)+",\"chain_prev\":\""+prev+"\",\"chain_hash\":\""+ch+"\"}\r\n";
     if (!AppendLine(line)) {
-        writeFailed_ = true;
+        if (!segments_.CapacityRejected()) writeFailed_ = true;
         error = WinError("append delete_file attempt"); return false;
     }
     ids_.insert(request.requestId);
@@ -1549,7 +1839,7 @@ bool ResponseAuditLedger::OutcomeDeleteFile(const DeleteFileResult& result,
     uint64_t seq=auditChainSeq_+1; std::string prev=auditChainPrev_; std::string ch=ChainHashForLedger(seq,prev,payloadHash);
     std::string line = base.substr(0,base.size()-1)+",\"chain_seq\":"+std::to_string(seq)+",\"chain_prev\":\""+prev+"\",\"chain_hash\":\""+ch+"\"}\r\n";
     if (!AppendLine(line)) {
-        writeFailed_ = true;
+        if (!segments_.CapacityRejected()) writeFailed_ = true;
         error = WinError("append delete_file outcome"); return false;
     }
     pendingAttempt_ = false;
@@ -1584,7 +1874,7 @@ bool ResponseAuditLedger::AcceptDryRun(const ResponseRequest& request,
     uint64_t seq=auditChainSeq_+1; std::string prev=auditChainPrev_; std::string ch=ChainHashForLedger(seq,prev,payloadHash);
     std::string line = base.substr(0,base.size()-1)+",\"chain_seq\":"+std::to_string(seq)+",\"chain_prev\":\""+prev+"\",\"chain_hash\":\""+ch+"\"}\r\n";
     if (!AppendLine(line)) {
-        writeFailed_ = true;
+        if (!segments_.CapacityRejected()) writeFailed_ = true;
         error = WinError("append response audit"); return false;
     }
     ids_.insert(request.requestId);
@@ -1602,12 +1892,63 @@ bool ResponseAuditLedger::Contains(const std::string& requestId) const {
     return ids_.find(requestId) != ids_.end();
 }
 
+bool ResponseAuditLedger::RetainHotSegments(size_t maxRetained, std::string& error) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (file_ == INVALID_HANDLE_VALUE || writeFailed_) {
+        error = "response audit is not open or write failed";
+        return false;
+    }
+    return segments_.RetainHotSegments(maxRetained, error, false);
+}
+
+void ResponseAuditLedger::SetMaxRetainedSegments(size_t maxRetained) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    segments_.SetMaxRetainedSegments(maxRetained);
+}
+
+void ResponseAuditLedger::SetStorageLimits(size_t maxRetainedSegments,
+                                          uint64_t maxTotalBytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    segments_.SetStorageLimits(maxRetainedSegments, maxTotalBytes);
+}
+
 ResponseAuditState ResponseAuditLedger::State() const {
     std::lock_guard<std::mutex> lock(mutex_);
     ResponseAuditState state;
     state.available = file_ != INVALID_HANDLE_VALUE && !writeFailed_;
     state.pending = pendingAttempt_;
     state.writable = state.available && !state.pending;
+    const auto segments = segments_.Snapshot();
+    state.segmented = segments.available;
+    state.segmentSequence = segments.sequence;
+    state.segmentRecords = segments.records;
+    state.segmentBytes = segments.bytes;
+    state.segmentRecordLimit = segments.recordLimit;
+    state.segmentByteLimit = segments.byteLimit;
+    state.totalBytes = segments.totalBytes;
+    state.quotaBytes = segments.quotaBytes;
+    state.manifestBytes = segments.manifestBytes;
+    state.quotaWarning = segments.quotaWarning;
+    state.manifestWarning = segments.manifestWarning;
+    state.storageState = segments.storageState;
+    state.sealedSegments = segments.sealedSegments;
+    state.archivedSegments = segments.archivedSegments;
+    state.coverageStatus = segments.coverageStatus;
+    if (state.available && !state.pending && segments_.QuotaEnabled()) {
+        std::string admissionError;
+        if (!segments_.CanReserveAppend(
+                kMaximumResponseAttemptLineBytes,
+                AuditLedgerSegments::kMaximumLineBytes,
+                kMaximumResponseCheckpointBytes, admissionError)) {
+            state.writable = false;
+            state.storageState = admissionError.find("manifest") !=
+                std::string::npos ? "manifest_exhausted" : "quota_exhausted";
+        }
+    }
+    state.writable = state.writable && state.storageState != "failed" &&
+        state.storageState != "unavailable" &&
+        state.storageState != "quota_exhausted" &&
+        state.storageState != "manifest_exhausted";
     return state;
 }
 
@@ -1617,7 +1958,7 @@ void ResponseAuditLedger::Close() {
 }
 
 void ResponseAuditLedger::CloseLocked() {
-    if (file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
+    segments_.Close();
     file_ = INVALID_HANDLE_VALUE;
     ids_.clear();
     recentIds_.clear();
@@ -1628,10 +1969,17 @@ void ResponseAuditLedger::CloseLocked() {
 }
 
 struct ResponseServer::Impl {
+    enum ListenerState : uint32_t { Stopped = 0, Starting = 1, Listening = 2, Failed = 3 };
     HANDLE pipe = INVALID_HANDLE_VALUE;
     HANDLE stopEvent = nullptr;
     std::atomic<bool> stopping{false};
     std::thread worker;
+    EventCreateFn eventCreate;
+    PipeConnectFn pipeConnect;
+    ServeConnectionFn serveConnection;
+    std::atomic<uint32_t> listenerState{Stopped};
+    std::atomic<uint64_t> listenerFailures{0};
+    std::atomic<uint32_t> listenerLastError{ERROR_SUCCESS};
     std::vector<unsigned char> key;
     ResponseAuditLedger ledger;
     NativeResponseActionPlatform platform;
@@ -1650,6 +1998,13 @@ struct ResponseServer::Impl {
     std::wstring selfBase;
     IsolationHandler isolationHandler;
     IsolationStatusHandler isolationStatusHandler;
+
+    void MarkListenerFailure(DWORD error) {
+        if (error == ERROR_SUCCESS) error = ERROR_GEN_FAILURE;
+        listenerLastError.store(error);
+        listenerFailures.fetch_add(1);
+        listenerState.store(Failed);
+    }
 
     void Send(HANDLE connection, const std::string& payload) {
         std::vector<unsigned char> frame;
@@ -1713,6 +2068,15 @@ struct ResponseServer::Impl {
             response += audit.pending ? "true" : "false";
             response += ",\"writable\":";
             response += audit.writable ? "true" : "false";
+            response += ",\"storage_state\":\"";
+            response += jsonlite::escape(audit.storageState);
+            response += "\",\"storage_total_bytes\":\"";
+            response += std::to_string(audit.totalBytes);
+            response += "\",\"storage_quota_bytes\":\"";
+            response += std::to_string(audit.quotaBytes);
+            response += "\",\"manifest_bytes\":\"";
+            response += std::to_string(audit.manifestBytes);
+            response += "\"";
             response += "}}";
             Send(pipe, response); return;
         }
@@ -2023,24 +2387,56 @@ struct ResponseServer::Impl {
     void Run() {
         while (!stopping.load()) {
             OVERLAPPED ov = {};
-            ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-            if (!ov.hEvent) break;
-            BOOL connected = ConnectNamedPipe(pipe, &ov);
+            ov.hEvent = eventCreate ? eventCreate() : CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (!ov.hEvent) {
+                MarkListenerFailure(GetLastError());
+                break;
+            }
+            BOOL connected = pipeConnect ? pipeConnect(pipe, &ov)
+                                         : ConnectNamedPipe(pipe, &ov);
             DWORD error = connected ? ERROR_SUCCESS : GetLastError();
             if (connected || error == ERROR_PIPE_CONNECTED) SetEvent(ov.hEvent);
-            else if (!connected && error != ERROR_IO_PENDING) { CloseHandle(ov.hEvent); break; }
+            else if (!connected && error != ERROR_IO_PENDING) {
+                MarkListenerFailure(error);
+                CloseHandle(ov.hEvent);
+                break;
+            }
+            listenerState.store(Listening);
             HANDLE waits[] = {ov.hEvent, stopEvent};
             DWORD wait = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
-            if (wait == WAIT_OBJECT_0 && !stopping.load()) ServeConnection();
-            else CancelIoEx(pipe, &ov);
-            WaitForSingleObject(ov.hEvent, INFINITE);
+            if (wait == WAIT_OBJECT_0 && !stopping.load()) {
+                if (serveConnection) serveConnection();
+                else ServeConnection();
+            }
+            else if (wait == WAIT_OBJECT_0 + 1 || stopping.load()) CancelIoEx(pipe, &ov);
+            else {
+                MarkListenerFailure(wait == WAIT_FAILED ? GetLastError() : ERROR_INVALID_FUNCTION);
+                CancelIoEx(pipe, &ov);
+            }
+            const DWORD completion = WaitForSingleObject(ov.hEvent, INFINITE);
+            if (completion != WAIT_OBJECT_0 && !stopping.load() &&
+                listenerState.load() != Failed)
+                MarkListenerFailure(completion == WAIT_FAILED ? GetLastError() : ERROR_INVALID_FUNCTION);
             CloseHandle(ov.hEvent);
             DisconnectNamedPipe(pipe);
+            if (listenerState.load() == Failed) break;
+        }
+        if (stopping.load()) {
+            if (listenerState.load() != Failed) listenerState.store(Stopped);
+        } else if (listenerState.load() != Failed) {
+            MarkListenerFailure(ERROR_GEN_FAILURE);
         }
     }
 };
 
-ResponseServer::ResponseServer() : impl_(new Impl) {}
+ResponseServer::ResponseServer(EventCreateFn eventCreate,
+                               PipeConnectFn pipeConnect,
+                               ServeConnectionFn serveConnection)
+    : impl_(new Impl) {
+    impl_->eventCreate = std::move(eventCreate);
+    impl_->pipeConnect = std::move(pipeConnect);
+    impl_->serveConnection = std::move(serveConnection);
+}
 ResponseServer::~ResponseServer() { Stop(); }
 
 bool ResponseServer::ExecuteTerminate(const ResponseActionRequest& request,
@@ -2089,6 +2485,41 @@ void ResponseServer::SetIsolationStatusHandler(IsolationStatusHandler handler) {
     impl_->isolationStatusHandler = std::move(handler);
 }
 
+void ResponseServer::SetAuditStorageLimits(size_t maxRetainedSegments,
+                                           uint64_t maxTotalBytes) {
+    impl_->ledger.SetStorageLimits(maxRetainedSegments, maxTotalBytes);
+}
+
+ResponseServerHealth ResponseServer::HealthSnapshot() const {
+    ResponseServerHealth health;
+    switch (impl_->listenerState.load()) {
+    case Impl::Starting: health.state = "starting"; break;
+    case Impl::Listening: health.state = "listening"; break;
+    case Impl::Failed: health.state = "failed"; break;
+    default: health.state = "stopped"; break;
+    }
+    health.listenerFailures = impl_->listenerFailures.load();
+    health.lastError = impl_->listenerLastError.load();
+    const auto audit = impl_->ledger.State();
+    health.auditAvailable = audit.available;
+    health.auditWritable = audit.writable;
+    health.auditPending = audit.pending;
+    health.auditSegmented = audit.segmented;
+    health.auditSegmentSequence = audit.segmentSequence;
+    health.auditSegmentRecords = audit.segmentRecords;
+    health.auditSegmentBytes = audit.segmentBytes;
+    health.auditSegmentRecordLimit = audit.segmentRecordLimit;
+    health.auditSegmentByteLimit = audit.segmentByteLimit;
+    health.totalBytes = audit.totalBytes;
+    health.quotaBytes = audit.quotaBytes;
+    health.manifestBytes = audit.manifestBytes;
+    health.quotaWarning = audit.quotaWarning;
+    health.manifestWarning = audit.manifestWarning;
+    health.storageState = audit.storageState;
+    health.auditSealedSegments = audit.sealedSegments;
+    return health;
+}
+
 bool ResponseServer::Start(const std::string& pipeName,
                            const std::string& keyFile,
                            const std::string& auditPath,
@@ -2099,13 +2530,16 @@ bool ResponseServer::Start(const std::string& pipeName,
                            uint32_t maxTreeSize,
                            bool enableDeleteFile,
                            bool enableProcessSuspend,
-                           bool enableProcessResume) {
+                           bool enableProcessResume,
+                           uint64_t auditMaxRecords,
+                           uint64_t auditMaxBytes) {
     Stop();
     if (pipeName.rfind(R"(\\.\pipe\)", 0) != 0 || pipeName.size() > 240) {
         error = "response pipe name must be a bounded local pipe path"; return false;
     }
     if (!LoadResponseCommandKey(keyFile, impl_->key, error) ||
-        !impl_->ledger.Open(auditPath, error)) return false;
+        !impl_->ledger.Open(auditPath, error, auditMaxRecords, auditMaxBytes))
+        return false;
     if (enableProcessTermination || enableDeleteFile || enableProcessSuspend || enableProcessResume) {
         std::wstring selfPath;
         DWORD identityError = ERROR_SUCCESS;
@@ -2172,8 +2606,13 @@ bool ResponseServer::Start(const std::string& pipeName,
         impl_->quarantineExecutor = std::move(quarantineExecutor);
     }
     impl_->stopping.store(false);
+    impl_->listenerLastError.store(ERROR_SUCCESS);
+    impl_->listenerState.store(Impl::Starting);
     try { impl_->worker = std::thread([this] { impl_->Run(); }); }
-    catch (...) { error = "create response server thread failed"; Stop(); return false; }
+    catch (...) {
+        impl_->listenerState.store(Impl::Stopped);
+        error = "create response server thread failed"; Stop(); return false;
+    }
     return true;
 }
 
@@ -2186,6 +2625,8 @@ void ResponseServer::Stop() {
     if (impl_->stopEvent) CloseHandle(impl_->stopEvent);
     impl_->pipe = INVALID_HANDLE_VALUE;
     impl_->stopEvent = nullptr;
+    if (impl_->listenerState.load() != Impl::Failed)
+        impl_->listenerState.store(Impl::Stopped);
     {
         std::lock_guard<std::mutex> lock(impl_->executeMutex);
         impl_->realTermination = false;

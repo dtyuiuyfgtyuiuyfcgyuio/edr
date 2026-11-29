@@ -63,6 +63,7 @@ bool HasTokenBounded(const std::string& lower, const char* needle) {
  * applet name or from System32 is a normal Control Panel launch and
  * stays silent. */
 const char* const kPayloadLocations[] = {
+    "..\\",                  /* parent traversal bypass */
     "\\\\",                  /* UNC path */
     "\\appdata\\",
     "\\temp\\",

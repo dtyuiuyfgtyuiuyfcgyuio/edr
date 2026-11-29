@@ -10,27 +10,50 @@ internal static class Program
     private static int? lastAlertCount;
 
     [STAThread]
-    private static void Main()
+    private static void Main(string[] args)
     {
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
 
-        var consoleUrl = Environment.GetEnvironmentVariable("EDR_CONSOLE_URL") ?? "http://localhost:8080";
+        var consoleUrl = GetConsoleUrl(args) ??
+            Environment.GetEnvironmentVariable("EDR_CONSOLE_URL") ?? "http://127.0.0.1:8080";
         var apiKey = Environment.GetEnvironmentVariable("EDR_READ_API_KEY") ??
             Environment.GetEnvironmentVariable("EDR_API_KEY") ?? string.Empty;
 
-        EdrApiClient apiClient;
+        Uri? consoleAddress = null;
+        string? configurationError = null;
         try
         {
-            apiClient = new EdrApiClient(consoleUrl, apiKey);
+            consoleAddress = ConsoleAddressPolicy.CreateBaseAddress(consoleUrl);
         }
-        catch (ArgumentException)
+        catch (ArgumentException exception)
         {
-            apiClient = new EdrApiClient("http://localhost:8080", apiKey);
+            configurationError = exception.Message;
         }
 
-        using (apiClient)
+        while (consoleAddress is null)
+        {
+            using var dialog = new ConnectionSettingsForm(consoleUrl, apiKey, configurationError);
+            if (dialog.ShowDialog() != DialogResult.OK)
+            {
+                return;
+            }
+
+            consoleUrl = dialog.ConsoleAddress;
+            apiKey = dialog.ApiKey;
+            try
+            {
+                consoleAddress = ConsoleAddressPolicy.CreateBaseAddress(consoleUrl);
+                configurationError = null;
+            }
+            catch (ArgumentException exception)
+            {
+                configurationError = exception.Message;
+            }
+        }
+
+        using var apiClient = new EdrApiClient(consoleAddress.AbsoluteUri, apiKey);
         using (mainWindow = new Form1(apiClient))
         {
             InitializeTray();
@@ -45,6 +68,13 @@ internal static class Program
             tray.Dispose();
             tray = null;
         }
+    }
+
+    internal static string? GetConsoleUrl(string[] args)
+    {
+        const string prefix = "--console-url=";
+        var option = args.FirstOrDefault(argument => argument.StartsWith(prefix, StringComparison.Ordinal));
+        return option is null ? null : option[prefix.Length..];
     }
 
     private static void InitializeTray()

@@ -476,7 +476,8 @@ constexpr DWORD kEscalationSettleMs = 3000;
  * that carries and validates creation identity. */
 [[maybe_unused]] bool DriverKill(uint32_t pid) {
     if (pid == 0) return false;
-    HANDLE device = CreateFileW(L"\\\\.\\edrdrv", GENERIC_WRITE, 0,
+    HANDLE device = CreateFileW(L"\\\\.\\edrdrv", GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE,
                                 nullptr, OPEN_EXISTING, 0, nullptr);
     if (device == INVALID_HANDLE_VALUE) return false;
     DWORD returned = 0;
@@ -1099,15 +1100,16 @@ ResponseActionResult ResponseActionExecutor::ExecuteTree(
      * only after root policy/identity checks and the durable attempt record. */
     if (request.isolateBeforeTerminate) {
         std::string isoError;
-        bool isolated = false;
+        auto change = HostIsolationChange::Rejected;
         try {
-            isolated = request.preIsolationCallback &&
-                request.preIsolationCallback(isoError);
+            if (request.preIsolationCallback)
+                change = request.preIsolationCallback(isoError);
         } catch (...) {
-            isolated = false;
+            change = HostIsolationChange::Unknown;
         }
-        if (!isolated) {
-            result.status = "isolation_failed";
+        if (change != HostIsolationChange::Confirmed) {
+            result.status = change == HostIsolationChange::Unknown
+                ? "outcome_unknown" : "isolation_failed";
             result.win32Error = ERROR_SERVICE_SPECIFIC_ERROR;
             auditEarlyOutcome();
             return result;

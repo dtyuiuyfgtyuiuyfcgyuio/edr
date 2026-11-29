@@ -63,6 +63,9 @@ console/events.jsonl
 console/*.err
 console/*.out
 *.jsonl
+!tests/fixtures/alert_chain_v1_safe.jsonl
+!tests/fixtures/alert_chain_v1_unsafe.jsonl
+!tests/fixtures/alert_chain_v1_unsafe_matching.jsonl
 !rules/*.json
 !config/*.json
 edr_task.xml
@@ -100,6 +103,7 @@ vm_screenshot*.png
 /.omo/
 /.pi/
 /.workbuddy/
+/.zcode/
 .repo_memory/
 .avlcode/
 .cache/
@@ -125,5 +129,7 @@ __pycache__/
 /deploy/vm_package/driver/*.cat
 /console/tray/bin/
 /console/tray/obj/
+/console/tray/tests/bin/
+/console/tray/tests/obj/
 /dist/
 *.csproj.user

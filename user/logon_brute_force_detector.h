@@ -1,9 +1,10 @@
 /*
  * logon_brute_force_detector.h - Logon brute-force detector.
  *
- * Correlates LOGON_FAILURE events (Security 4625) per (src_ip, target_user)
+ * Correlates LOGON_FAILURE events (Security 4625) per endpoint, normalized
+ * source IP, domain, account and reliable SID namespace
  * key into a rolling window. When at least minFailures failed logons occur for
- * the same source IP and target user within windowSeconds, the current event
+ * the same attributed identity within windowSeconds, the current event
  * is stamped with logon_brute_score/logon_brute_failures/
  * logon_brute_target_user/logon_brute_src_ip/logon_brute_window_seconds and the
  * key's failure counter resets, so each alert represents a fresh batch of at
@@ -26,6 +27,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <unordered_map>
 
@@ -53,6 +55,7 @@ private:
         uint32_t failures = 0;
         uint64_t suppressUntil100ns = 0;
         uint64_t lastSeen100ns = 0;
+        std::deque<uint64_t> recentFailures;
     };
 
     void PurgeExpired(uint64_t now100ns);
@@ -64,6 +67,7 @@ private:
     size_t m_stateCapacity;
     uint32_t m_minFailures;
     uint64_t m_dedup100ns;
+    std::string m_localEndpoint;
     std::unordered_map<std::string, KeyState> m_keys;
 };
 

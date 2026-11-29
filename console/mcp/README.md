@@ -1,8 +1,10 @@
 # Console Investigation MCP
 
-A dependency-free MCP server that exposes the EDR web console's **read-only**
-investigation surface to an assistant. Hand-rolled JSON-RPC 2.0 over stdio, no
-third-party packages — same shape as `tools/ghidra-mcp`.
+An MCP server that exposes the EDR web console's **read-only** investigation
+surface to an assistant. It uses the official `@modelcontextprotocol/sdk`
+package (pinned to 1.32.2) for JSON-RPC, protocol version negotiation,
+initialization, and stdio transport handling. The stdio transport retains a
+4 MiB maximum message buffer.
 
 It wraps `console/server.js` and nothing else. It does not detect, does not
 detect anything new, and does not execute responses.
@@ -40,6 +42,7 @@ echoed back in a tool result.
 
 ```powershell
 cd console\mcp
+npm ci            # Node.js 20 or newer
 npm start          # speaks MCP on stdio
 npm test           # node --test
 ```

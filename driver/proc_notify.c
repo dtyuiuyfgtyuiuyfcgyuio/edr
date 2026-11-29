@@ -27,6 +27,7 @@ PsGetProcessImageFileName(
     );
 
 static EDR_QUEUE* g_ProcQueue;
+static BOOLEAN g_ProcNotifyRegistered;
 
 typedef struct _EDR_TLV_BUILDER {
     UCHAR Buf[EDR_SLOT_SIZE - sizeof(EDR_EVENT_HEADER)];
@@ -134,7 +135,10 @@ static VOID EdrProcessNotify(_Inout_ PEPROCESS Process,
     BOOLEAN truncImage = FALSE;
     BOOLEAN truncParent = FALSE;
 
-    UNREFERENCED_PARAMETER(Process);
+    if (CreateInfo == NULL) {
+        /* Drop the exact referenced object, never a process found by PID. */
+        EdrObUnprotectProcess(Process);
+    }
 
     if (g_ProcQueue == NULL ||
         !EdrQueueIsEnabled(g_ProcQueue, EDR_ENABLE_PROCESS)) {
@@ -182,9 +186,14 @@ NTSTATUS EdrProcNotifyRegister(_In_ EDR_QUEUE* Q)
 {
     NTSTATUS status;
 
+    if (g_ProcNotifyRegistered || g_ProcQueue != NULL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
     g_ProcQueue = Q;
     status = PsSetCreateProcessNotifyRoutineEx(EdrProcessNotify, FALSE);
-    if (!NT_SUCCESS(status)) {
+    if (NT_SUCCESS(status)) {
+        g_ProcNotifyRegistered = TRUE;
+    } else {
         g_ProcQueue = NULL;
     }
     return status;
@@ -194,12 +203,13 @@ NTSTATUS EdrProcNotifyUnregister(VOID)
 {
     NTSTATUS status;
 
-    if (g_ProcQueue == NULL) {
+    if (!g_ProcNotifyRegistered) {
         return STATUS_SUCCESS;
     }
     status = PsSetCreateProcessNotifyRoutineEx(EdrProcessNotify, TRUE);
     if (NT_SUCCESS(status)) {
-        g_ProcQueue = NULL; /* only clear ownership after success */
+        g_ProcNotifyRegistered = FALSE;
+        g_ProcQueue = NULL; /* successful remove drains callbacks */
     }
     return status;
 }

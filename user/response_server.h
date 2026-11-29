@@ -17,6 +17,7 @@
 #include "response_actions.h"
 #include "quarantine_actions.h"
 #include "host_isolation.h"
+#include "audit_ledger_segments.h"
 
 namespace edr {
 
@@ -72,6 +73,43 @@ struct ResponseAuditState {
     bool available = false;
     bool pending = false;
     bool writable = false;
+    bool segmented = false;
+    uint64_t segmentSequence = 0;
+    uint64_t segmentRecords = 0;
+    uint64_t segmentBytes = 0;
+    uint64_t segmentRecordLimit = 0;
+    uint64_t segmentByteLimit = 0;
+    uint64_t totalBytes = 0;
+    uint64_t quotaBytes = 0;
+    uint64_t manifestBytes = 0;
+    bool quotaWarning = false;
+    bool manifestWarning = false;
+    std::string storageState = "unavailable";
+    uint64_t sealedSegments = 0;
+    uint64_t archivedSegments = 0;
+    std::string coverageStatus = "complete";
+};
+
+struct ResponseServerHealth {
+    std::string state;
+    uint64_t listenerFailures = 0;
+    uint32_t lastError = ERROR_SUCCESS;
+    bool auditAvailable = false;
+    bool auditWritable = false;
+    bool auditPending = false;
+    bool auditSegmented = false;
+    uint64_t auditSegmentSequence = 0;
+    uint64_t auditSegmentRecords = 0;
+    uint64_t auditSegmentBytes = 0;
+    uint64_t auditSegmentRecordLimit = 0;
+    uint64_t auditSegmentByteLimit = 0;
+    uint64_t totalBytes = 0;
+    uint64_t quotaBytes = 0;
+    uint64_t manifestBytes = 0;
+    bool quotaWarning = false;
+    bool manifestWarning = false;
+    std::string storageState = "unavailable";
+    uint64_t auditSealedSegments = 0;
 };
 
 bool LoadResponseCommandKey(const std::string& path,
@@ -94,7 +132,10 @@ public:
 
     explicit ResponseAuditLedger(WriteFn writeFn = {});
     ~ResponseAuditLedger();
-    bool Open(const std::string& path, std::string& error);
+    bool Open(const std::string& path, std::string& error,
+              uint64_t maxRecords = 100000,
+              uint64_t maxBytes = 64u * 1024u * 1024u);
+    void SetStorageLimits(size_t maxRetainedSegments, uint64_t maxTotalBytes);
     bool AcceptDryRun(const ResponseRequest& request, const std::string& action,
                       std::string& error);
     bool AcceptDryRun(const ResponseRequest& request, std::string& error) {
@@ -134,10 +175,14 @@ public:
     bool OutcomeDeleteFile(const DeleteFileResult& result,
                            std::string& error) override;
     bool Contains(const std::string& requestId) const;
+    bool RetainHotSegments(size_t maxRetained, std::string& error);
+    void SetMaxRetainedSegments(size_t maxRetained);
     ResponseAuditState State() const;
     void Close();
 
 private:
+    friend struct ResponseAuditLedgerTestAccess;
+    AuditLedgerSegments segments_;
     bool AppendLine(const std::string& line);
     void CloseLocked();
     HANDLE file_;
@@ -155,7 +200,12 @@ private:
 
 class ResponseServer {
 public:
-    ResponseServer();
+    using EventCreateFn = std::function<HANDLE()>;
+    using PipeConnectFn = std::function<BOOL(HANDLE, OVERLAPPED*)>;
+    using ServeConnectionFn = std::function<void()>;
+    explicit ResponseServer(EventCreateFn eventCreate = {},
+                            PipeConnectFn pipeConnect = {},
+                            ServeConnectionFn serveConnection = {});
     ~ResponseServer();
     bool Start(const std::string& pipeName, const std::string& keyFile,
                const std::string& auditPath, bool enableProcessTermination,
@@ -165,8 +215,13 @@ public:
                uint32_t maxTreeSize = 32,
                bool enableDeleteFile = false,
                bool enableProcessSuspend = false,
-               bool enableProcessResume = false);
+               bool enableProcessResume = false,
+               uint64_t auditMaxRecords = 100000,
+               uint64_t auditMaxBytes = 64u * 1024u * 1024u);
     void Stop();
+    void SetAuditStorageLimits(size_t maxRetainedSegments,
+                               uint64_t maxTotalBytes);
+    ResponseServerHealth HealthSnapshot() const;
 
     /* Synchronous in-process terminate (auto-response). False (result
      * untouched) when real termination is unavailable; otherwise forwards

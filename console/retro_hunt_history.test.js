@@ -35,6 +35,19 @@ function summary(id, matchCount, extra) {
     });
 }
 
+test('partial retained-window hunt remains visible after restart', async t => {
+    const { file } = tempFile(t, 'retro_hunts.jsonl', summary('hunt-gap', 0, {
+        truncated: true, stopped_reason: 'missing_segment', read_bytes: 642,
+        completeness: { status: 'partial', reason: 'missing_segment', range: 'configured_retained_window' },
+        segments: [{ file: 'events.jsonl', bytes: 642, read_bytes: 642, scanned_bytes: 640, stopped_reason: null }],
+    }) + '\n');
+    const { hunts } = await readHuntHistory({ historyPath: file });
+    assert.equal(hunts.length, 1);
+    assert.equal(hunts[0].completeness.reason, 'missing_segment');
+    assert.equal(hunts[0].read_bytes, 642);
+    assert.equal(hunts[0].segments[0].file, 'events.jsonl');
+});
+
 test('readHuntHistory returns newest-first summaries from an append-order ledger', async t => {
     const { file } = tempFile(t, 'retro_hunts.jsonl',
         [summary('hunt-1', 0), summary('hunt-2', 3), summary('hunt-3', 1)].join('\n') + '\n');

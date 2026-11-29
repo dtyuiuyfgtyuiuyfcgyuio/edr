@@ -9,6 +9,7 @@
 #endif
 
 [Setup]
+SetupMutex=Global\EDR-Agent-Deployment-Maintenance
 AppName=EDR Agent
 AppVersion={#PackageVersion}
 AppPublisher=EDR Project
@@ -56,6 +57,7 @@ Name: startservices; Description: "Start EDR after installation / 安装完成�
 
 [Files]
 Source: "{#PayloadDir}\edr.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#PayloadDir}\edr_guard.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\*.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\rules\*.json"; DestDir: "{app}\rules"; Flags: ignoreversion
 Source: "{#PayloadDir}\config\*"; DestDir: "{app}\config"; Flags: ignoreversion
@@ -66,7 +68,9 @@ Source: "{#PayloadDir}\runtime\*"; DestDir: "{app}\runtime"; Components: console
 Source: "{#PayloadDir}\console\*"; DestDir: "{app}\console"; Components: console; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#PayloadDir}\driver\*"; DestDir: "{app}\driver"; Components: driver; Flags: ignoreversion
 Source: "{#PayloadDir}\installer\setup.ps1"; DestName: preflight.ps1; Flags: dontcopy
+Source: "{#PayloadDir}\installer\maintenance.ps1"; Flags: dontcopy
 Source: "{#PayloadDir}\driver\edrdrv.sys"; DestName: driver-check.sys; Flags: dontcopy
+Source: "{#PayloadDir}\payload-manifest.json"; DestName: driver-check-manifest.json; Flags: dontcopy
 
 [Icons]
 Name: "{autoprograms}\EDR Agent\Open Web Console"; Filename: "http://127.0.0.1:8080"; Components: console
@@ -75,7 +79,9 @@ Name: "{autoprograms}\EDR Agent\Installation guide"; Filename: "{app}\INSTALL.tx
 Name: "{autoprograms}\EDR Agent\Uninstall EDR"; Filename: "{uninstallexe}"
 
 [Code]
-var IntegrationError: String;
+var
+  IntegrationError, MaintenanceTransaction: String;
+  MaintenanceStarted, MaintenanceCommitted: Boolean;
 
 function StateDir: String;
 begin
@@ -98,6 +104,7 @@ begin
   Params := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + ScriptPath +
     '" -Action ' + Action + ' -AppDir "' + ExpandConstant('{app}') +
     '" -DataDir "' + StateDir + '" -ResultFile "' + ResultPath + '" ' + Extra;
+  if MaintenanceTransaction <> '' then Params := Params + ' -TransactionId ' + MaintenanceTransaction;
 #ifdef StagingTest
   Params := Params + ' -StageOnly';
 #endif
@@ -122,12 +129,17 @@ var
   Extra: String;
 begin
   ExtractTemporaryFile('preflight.ps1');
+  ExtractTemporaryFile('maintenance.ps1');
+  ExtractTemporaryFile('driver-check-manifest.json');
+  if MaintenanceTransaction = '' then MaintenanceTransaction := GetSHA256OfString(ExpandConstant('{tmp}'));
   Extra := ComponentArguments;
+  Extra := Extra + ' -DriverManifestFile "' + ExpandConstant('{tmp}\driver-check-manifest.json') + '"';
   if WizardIsComponentSelected('driver') then begin
     ExtractTemporaryFile('driver-check.sys');
     Extra := Extra + ' -DriverFile "' + ExpandConstant('{tmp}\driver-check.sys') + '"';
   end;
   Result := InvokeSetupAction('Preflight', ExpandConstant('{tmp}\preflight.ps1'), Extra);
+  MaintenanceStarted := Result = '';
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -142,6 +154,24 @@ begin
       IntegrationError := Error;
       Log('EDR system integration failed: ' + Error);
       SuppressibleMsgBox('EDR integration failed. Files are retained for repair or uninstall.' + #13#10 + Error, mbError, MB_OK, IDOK);
+    end;
+  end;
+  if (CurStep = ssDone) and (IntegrationError = '') and MaintenanceStarted then begin
+    Error := InvokeSetupAction('Commit', ExpandConstant('{tmp}\preflight.ps1'), '');
+    if Error = '' then MaintenanceCommitted := True
+    else IntegrationError := Error;
+  end;
+end;
+
+procedure DeinitializeSetup;
+var Error: String;
+begin
+  if MaintenanceStarted and not MaintenanceCommitted then begin
+    Error := InvokeSetupAction('Rollback', ExpandConstant('{tmp}\preflight.ps1'), '');
+    if Error <> '' then begin
+      IntegrationError := IntegrationError + #13#10 + 'Recovery needs attention: ' + Error;
+      Log(IntegrationError);
+      SuppressibleMsgBox(IntegrationError, mbError, MB_OK, IDOK);
     end;
   end;
 end;

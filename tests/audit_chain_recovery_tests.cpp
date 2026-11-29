@@ -11,6 +11,7 @@
 #include "response_server.h"
 
 #include <windows.h>
+#include "audit_ledger_test_cleanup.h"
 #include <aclapi.h>
 #include <sddl.h>
 
@@ -134,7 +135,7 @@ edr::Incident MakeIncidentFixture() {
 }
 
 void CreateIncidentHistory(const std::string& path) {
-    DeleteFileA(path.c_str());
+    RemoveAuditLedgerTestFiles(path);
     edr::IncidentStore writer(path, false, 10);
     Require(writer.Open(), "incident history fixture open failed");
     writer.OnIncidentOpened(MakeIncidentFixture());
@@ -145,7 +146,7 @@ void CreateIncidentHistory(const std::string& path) {
 
 void TestAlerterRejectsBrokenHistory() {
     const std::string path = TempPath("edr-alert-chain-");
-    DeleteFileA(path.c_str());
+    RemoveAuditLedgerTestFiles(path);
     edr::Event event;
     event.type = 0;
     event.ts100ns = 1;
@@ -165,12 +166,12 @@ void TestAlerterRejectsBrokenHistory() {
     WriteFile(path, contents);
     edr::Alerter broken(path, false, false);
     Require(!broken.Open(), "alerter accepted a sequence gap");
-    DeleteFileA(path.c_str());
+    RemoveAuditLedgerTestFiles(path);
 }
 
 void TestIncidentStoreRejectsTruncatedTail() {
     const std::string path = TempPath("edr-incident-chain-");
-    DeleteFileA(path.c_str());
+    RemoveAuditLedgerTestFiles(path);
     edr::Incident incident;
     incident.id = "incident-chain-test";
     incident.host = "host";
@@ -195,12 +196,12 @@ void TestIncidentStoreRejectsTruncatedTail() {
             "broken incident history changed the store record count");
     Require(ReadFile(path) == brokenContents,
             "incident store modified a truncated history after rejecting it");
-    DeleteFileA(path.c_str());
+    RemoveAuditLedgerTestFiles(path);
 }
 
 void TestIncidentStoreProtectsNewAndExistingFile() {
     const std::string path = TempPath("edr-incident-acl-");
-    DeleteFileA(path.c_str());
+    RemoveAuditLedgerTestFiles(path);
 
     std::string originalHistory;
     {
@@ -236,7 +237,7 @@ void TestIncidentStoreProtectsNewAndExistingFile() {
                 extendedHistory.compare(0, originalHistory.size(), originalHistory) == 0 &&
                 extendedHistory.find("\"chain_seq\":2") != std::string::npos,
             "existing protected incident chain did not preserve and append its history");
-    DeleteFileA(path.c_str());
+    RemoveAuditLedgerTestFiles(path);
 }
 
 void TestIncidentStoreAclFailurePreservesHistory() {
@@ -258,10 +259,10 @@ void TestIncidentStoreAclFailurePreservesHistory() {
             "ACL failure counted a record that was not persisted");
     Require(ReadFile(validPath) == validHistory,
             "ACL failure appended to or changed an existing unprotected chain");
-    DeleteFileA(validPath.c_str());
+    RemoveAuditLedgerTestFiles(validPath);
 
     const std::string newPath = TempPath("edr-incident-acl-new-failure-");
-    DeleteFileA(newPath.c_str());
+    RemoveAuditLedgerTestFiles(newPath);
     edr::IncidentStore newUnavailable(
         newPath, false, 10,
         [](HANDLE) { return false; });
@@ -274,7 +275,7 @@ void TestIncidentStoreAclFailurePreservesHistory() {
             "new-file ACL failure counted an unwritten incident");
     Require(ReadFile(newPath).empty(),
             "new-file ACL failure wrote incident bytes before protection succeeded");
-    DeleteFileA(newPath.c_str());
+    RemoveAuditLedgerTestFiles(newPath);
 
     const std::string brokenPath = TempPath("edr-incident-acl-broken-");
     CreateIncidentHistory(brokenPath);
@@ -293,12 +294,12 @@ void TestIncidentStoreAclFailurePreservesHistory() {
             "truncated history counted an incident after Open failed");
     Require(ReadFile(brokenPath) == rejectedHistory,
             "truncated history changed after Open failed closed");
-    DeleteFileA(brokenPath.c_str());
+    RemoveAuditLedgerTestFiles(brokenPath);
 }
 
 void TestResponseLedgerRejectsTamperedHash() {
     const std::string path = TempPath("edr-response-chain-");
-    DeleteFileA(path.c_str());
+    RemoveAuditLedgerTestFiles(path);
     edr::ResponseRequest request;
     request.kind = edr::ResponseRequest::Kind::Terminate;
     request.requestId = "chain-test-1234-1234-123456789abc";
@@ -318,7 +319,7 @@ void TestResponseLedgerRejectsTamperedHash() {
     edr::ResponseAuditLedger broken;
     std::string error;
     Require(!broken.Open(path, error), "response ledger accepted a tampered hash");
-    DeleteFileA(path.c_str());
+    RemoveAuditLedgerTestFiles(path);
 }
 
 } // namespace

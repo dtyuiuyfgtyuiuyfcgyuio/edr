@@ -18,15 +18,15 @@ $overlapFunction = $ast.FindAll({ param($node)
 if (@($overlapFunction).Count -ne 1) { throw 'Correlation function not found' }
 Invoke-Expression $overlapFunction[0].Extent.Text
 $native = @([pscustomobject]@{event_id=9;record_id=42;process_id=70})
-$callback = @([pscustomobject]@{action='deliver';event_id=9;record_id=42})
+$callback = @([pscustomobject]@{action='deliver';event_id=9;record_id_exact='42'})
 $trace = @([pscustomobject]@{
-    component='edr-sysmon';stage='bus';event_id=9;record_id=42;success=$true;result='pushed'
+    component='edr-sysmon';stage='bus';event_id=9;record_id_exact='42';success=$true;result='pushed'
 })
 $matched = Get-SysmonRecordOverlap -NativeRecords $native -CallbackRecords $callback -ProductionTrace $trace -TriggerPid 70
 if (-not $matched.matched -or @($matched.common_record_ids).Count -ne 1 -or $matched.common_record_ids[0] -ne 42) {
     throw 'Same native/callback/production record must match'
 }
-$different = @([pscustomobject]@{action='deliver';event_id=9;record_id=43})
+$different = @([pscustomobject]@{action='deliver';event_id=9;record_id_exact='43'})
 if ((Get-SysmonRecordOverlap -NativeRecords $native -CallbackRecords $different -ProductionTrace $trace -TriggerPid 70).matched) {
     throw 'Different record IDs must not imply delivery'
 }
@@ -66,10 +66,20 @@ function Get-WinEvent {
     if ($ListLog) {
         return [pscustomobject]@{
             LogName=$ListLog; IsEnabled=$true; RecordCount=0;
+            OldestRecordNumber=0; LogFilePath=$source;
             LastWriteTime=[datetime]::UtcNow; LogMode='Circular'; MaximumSizeInBytes=1048576
         }
     }
-    if ($FilterHashtable.LogName -ne 'Microsoft-Windows-Sysmon/Operational') { return @() }
+    if ($FilterHashtable.LogName -ne 'Microsoft-Windows-Sysmon/Operational') {
+        if ($global:SysmonFixtureCleared -and $FilterHashtable.LogName -eq 'System') {
+            $event = [pscustomobject]@{TimeCreated=[datetime]::UtcNow;RecordId=42;Id=104}
+            $event | Add-Member ScriptMethod ToXml {
+                return '<Event><System><Channel>System</Channel></System><UserData><LogFileCleared><Channel>' + $global:SysmonFixtureClearedChannel + '</Channel></LogFileCleared></UserData></Event>'
+            }
+            return $event
+        }
+        return @()
+    }
     if ($global:SysmonFixtureArtifactDirectory) {
         $timestampFile = Join-Path $global:SysmonFixtureArtifactDirectory 'native-utc.txt'
         if (Test-Path -LiteralPath $timestampFile) {
@@ -100,10 +110,12 @@ class ReadyProbe {
         Console.WriteLine("READY {\"utc\":\"" + start + "\",\"push_ready\":true,\"pull_ready\":true}");
         Console.Out.Flush(); Thread.Sleep(100);
         File.WriteAllText(Path.Combine(dir,"native-utc.txt"), DateTime.UtcNow.ToString("o"));
-        string callback = "{\"action\":\"deliver\",\"event_id\":9,\"record_id\":42}\n";
+        string callback = "{\"action\":\"deliver\",\"event_id\":9,\"record_id_exact\":\"42\"}\n";
         if (Environment.GetEnvironmentVariable("SYSMON_TEST_BAD_EVIDENCE") == "1") callback += "broken JSON\n";
         File.WriteAllText(Path.Combine(dir,"callback.jsonl"), callback);
-        Console.Error.WriteLine("{\"component\":\"edr-sysmon\",\"stage\":\"bus\",\"event_id\":9,\"record_id\":42,\"success\":true,\"result\":\"pushed\"}");
+        string alertId = Environment.GetEnvironmentVariable("SYSMON_TEST_ALERT_ID");
+        File.WriteAllText(Path.Combine(dir,"alerts.jsonl"), "{\"rule\":\"EDR-544\",\"fields\":{\"sysmon_event_id\":\"9\",\"sysmon_channel\":\"Microsoft-Windows-Sysmon/Operational\",\"sysmon_record_id\":\"" + alertId + "\"}}\n");
+        Console.Error.WriteLine("{\"component\":\"edr-sysmon\",\"stage\":\"bus\",\"event_id\":9,\"record_id_exact\":\"42\",\"success\":true,\"result\":\"pushed\"}");
         Console.Error.Flush(); Thread.Sleep(400);
         File.WriteAllText(Path.Combine(dir,"summary.json"), "{\"collection_ok\":true,\"rule_ok\":true,\"finished_utc\":\"" + DateTime.UtcNow.ToString("o") + "\"}");
     }
@@ -111,8 +123,11 @@ class ReadyProbe {
 '@ | Set-Content -LiteralPath $readySource -Encoding ASCII
 & $compiler /nologo /target:exe "/out:$readyExe" $readySource
 if ($LASTEXITCODE -ne 0) { throw 'Failed to compile ready probe fixture' }
-foreach ($badEvidence in @($false, $true)) {
-    $caseName = if ($badEvidence) { 'malformed-evidence' } else { 'matching-evidence' }
+foreach ($caseName in @('matching-evidence', 'malformed-evidence', 'mismatched-alert', 'same-id-different-generation', 'unrelated-channel-cleared')) {
+    $badEvidence = $caseName -eq 'malformed-evidence'
+    $global:SysmonFixtureCleared = $caseName -in @('same-id-different-generation', 'unrelated-channel-cleared')
+    $global:SysmonFixtureClearedChannel = if ($caseName -eq 'unrelated-channel-cleared') { 'Application' } else { 'Microsoft-Windows-Sysmon/Operational' }
+    $env:SYSMON_TEST_ALERT_ID = if ($caseName -eq 'mismatched-alert') { '43' } else { '42' }
     $caseOutput = Join-Path $fixture $caseName
     $global:SysmonFixtureArtifactDirectory = Join-Path $caseOutput 'artifacts'
     $env:SYSMON_TEST_BAD_EVIDENCE = if ($badEvidence) { '1' } else { '0' }
@@ -125,12 +140,22 @@ foreach ($badEvidence in @($false, $true)) {
             throw 'Malformed callback evidence must prevent completion without a trigger'
         }
         if ($caseResult.run_error -notmatch 'callback_jsonl_invalid') { throw 'Evidence parse error missing' }
+    } elseif ($caseName -eq 'same-id-different-generation') {
+        if ($caseExit -eq 0 -or $caseResult.result -ne 'inconclusive' -or $caseResult.sysmon_generation.ok) {
+            throw 'Matching record ID from a cleared channel must remain inconclusive'
+        }
+    } elseif ($caseName -eq 'mismatched-alert') {
+        if ($caseExit -eq 0 -or $caseResult.result -eq 'completed') {
+            throw 'A different EventRecordID in the persisted alert must prevent completion'
+        }
     } elseif ($caseExit -ne 0 -or $caseResult.result -ne 'completed') {
         throw ('Aligned native/callback/production evidence must complete: ' + ($caseResult | ConvertTo-Json -Depth 3 -Compress))
     }
 }
 Remove-Item Env:SYSMON_TEST_BAD_EVIDENCE
+Remove-Item Env:SYSMON_TEST_ALERT_ID
 $global:SysmonFixtureArtifactDirectory = $null
+$global:SysmonFixtureCleared = $false
 Write-Output 'Sysmon runner positive and malformed-evidence contracts passed'
 
 $output = Join-Path $fixture 'readiness-timeout'

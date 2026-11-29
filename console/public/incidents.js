@@ -44,6 +44,11 @@
     let incidentChainRequestId = 0;
 
     /* Windows FILETIME 100ns ticks -> JS epoch milliseconds. */
+    function compareFiletime100ns(left, right) {
+        const leftTicks = BigInt(left === undefined || left === null ? 0 : left);
+        const rightTicks = BigInt(right === undefined || right === null ? 0 : right);
+        return leftTicks < rightTicks ? -1 : leftTicks > rightTicks ? 1 : 0;
+    }
     function filetimeMs(ticks) {
         const value = Number(ticks);
         if (!Number.isFinite(value) || value <= 0) return 0;
@@ -201,7 +206,18 @@
     }
 
     /* ---- Detail (/api/incidents/:id) + kill chain (/api/incidents/:id/graph) ---- */
-    function incidentDetailHtml(incident) {
+    function alertEvidenceHtml(evidence) {
+        if (!evidence || evidence.status === 'historical') return '<span class="muted">Historical incident has no stored alert references.</span>';
+        if (evidence.status === 'unavailable') return '<span class="muted">Alert evidence is unavailable.</span>';
+        const rows = Array.isArray(evidence.references) ? evidence.references : [];
+        return `<p class="muted">Evidence: ${escapeHtml(evidence.status)} · Alert ledger: ${escapeHtml(evidence.chain_trust?.status || 'unknown')} · Omitted: ${Number(evidence.omitted) || 0}</p>` +
+            (rows.length ? '<ul>' + rows.map(row => `<li><code>${escapeHtml(row.reference)}</code> ` +
+                (row.status === 'retained'
+                    ? `${escapeHtml(row.rule)} · ${escapeHtml(row.timestamp)} · ${escapeHtml(row.caseId)}`
+                    : escapeHtml(row.status === 'not_in_window' ? 'Outside retained window or missing' : row.status)) +
+                '</li>').join('') + '</ul>' : '');
+    }
+    function incidentDetailHtml(incident, evidence) {
         const rules = Array.isArray(incident.rules) ? incident.rules : [];
         const tactics = Array.isArray(incident.tactics) ? incident.tactics : [];
         const field = (label, value, valueClass) =>
@@ -223,7 +239,8 @@
             ? rules.map(rule => `<code style="margin:2px;display:inline-block">${escapeHtml(rule)}</code>`).join(' ')
             : '<span class="muted">None recorded</span>';
         const stages = (Array.isArray(incident.stages) ? incident.stages : []).slice()
-            .sort((left, right) => (left.firstSeen100ns || 0) - (right.firstSeen100ns || 0));
+            .sort((left, right) => compareFiletime100ns(
+                left.firstSeen100ns, right.firstSeen100ns));
         const stagesHtml = stages.length
             ? `<div class="table-wrap"><table><thead><tr><th>#</th><th>Tactic</th><th>Rule</th><th>Severity</th><th>Alerts</th><th>First seen</th><th>Last seen</th></tr></thead><tbody>` +
               stages.map((stage, index) => `<tr>
@@ -242,9 +259,9 @@
                     <h3>Observed tactics / rules</h3>
                     <div class="field"><label>Tactics (${tactics.length})</label><div>${tacticsHtml}</div></div>
                     <div class="field"><label>Rules (${rules.length})</label><div>${rulesHtml}</div></div>
-                    <div class="muted" style="font-size:12px">The ledger folds alerts into counters only — the incident record carries no per-alert list, entity objects beyond host/image/user, or event timeline; stages below are the recorded view.</div>
                 </section>
             </div>
+            <div class="modal-section"><h3>Alert evidence</h3>${alertEvidenceHtml(evidence)}</div>
             <div class="modal-section"><h3>Stage timeline (first-sighting order)</h3>${stagesHtml}</div>
             <details class="modal-section"><summary class="muted">Raw incident JSON</summary><pre class="preview">${escapeHtml(JSON.stringify(incident, null, 2))}</pre></details>`;
     }
@@ -313,7 +330,7 @@
             if (requestId !== incidentDetailRequestId || incidentDetailId !== incident.id) return;
             if (!response.ok) throw new Error(apiErrorMessage(data, `HTTP ${response.status}`));
             body.classList.remove('muted');
-            body.innerHTML = incidentDetailHtml(data.incident || incident);
+            body.innerHTML = incidentDetailHtml(data.incident || incident, data.alert_evidence);
             loadIncidentChain(incident.id);
         } catch (error) {
             if (requestId === incidentDetailRequestId && incidentDetailId === incident.id)

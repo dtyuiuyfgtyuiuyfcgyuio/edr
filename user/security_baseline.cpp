@@ -19,63 +19,52 @@
 #include <string>
 
 #include "security_baseline.h"
+#include "security_baseline_internal.h"
 
 namespace edr {
 
 namespace {
 
-enum class CheckResult {
-    Pass,
-    Fail,
-    Skip, /* not applicable / unavailable */
-};
+using CheckResult = security_baseline_detail::Result;
+using Check = security_baseline_detail::Check;
 
-struct Check {
-    const char* name;
-    CheckResult result;
-    const char* detail;
-};
+static security_baseline_detail::RegistryDwordStatus RegistryErrorStatus(
+    LONG error) {
+    if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
+        return security_baseline_detail::RegistryDwordStatus::Missing;
+    if (error == ERROR_ACCESS_DENIED)
+        return security_baseline_detail::RegistryDwordStatus::AccessDenied;
+    return security_baseline_detail::RegistryDwordStatus::ReadError;
+}
 
-static std::string RegDword(HKEY root, const wchar_t* subKey,
-                            const wchar_t* value, DWORD& out) {
+static security_baseline_detail::RegistryDwordResult RegDword(
+    HKEY root, const wchar_t* subKey, const wchar_t* value) {
+    using security_baseline_detail::RegistryDwordResult;
+    using security_baseline_detail::RegistryDwordStatus;
     HKEY key = nullptr;
-    if (RegOpenKeyExW(root, subKey, 0, KEY_READ, &key) != ERROR_SUCCESS) {
-        return "open_failed";
+    LONG error = RegOpenKeyExW(root, subKey, 0, KEY_READ, &key);
+    if (error != ERROR_SUCCESS) {
+        return {RegistryErrorStatus(error), 0};
     }
     DWORD type = 0;
+    DWORD out = 0;
     DWORD size = sizeof(out);
-    LONG rc = RegQueryValueExW(key, value, nullptr, &type,
-                               reinterpret_cast<BYTE*>(&out), &size);
+    error = RegQueryValueExW(key, value, nullptr, &type,
+                             reinterpret_cast<BYTE*>(&out), &size);
     RegCloseKey(key);
-    if (rc != ERROR_SUCCESS) return "missing";
-    if (type != REG_DWORD || size != sizeof(out)) return "type_error";
-    return std::string();
+    if (error != ERROR_SUCCESS) return {RegistryErrorStatus(error), 0};
+    if (type != REG_DWORD || size != sizeof(out))
+        return {RegistryDwordStatus::InvalidType, 0};
+    return {RegistryDwordStatus::Value, out};
 }
 
 static bool RegDwordValue(HKEY root, const wchar_t* subKey,
                           const wchar_t* value, DWORD& out) {
-    std::string err = RegDword(root, subKey, value, out);
-    return err.empty();
-}
-
-static void CheckDefender(Check& check) {
-    DWORD disableRealtime = 0;
-    if (!RegDwordValue(HKEY_LOCAL_MACHINE,
-            L"SOFTWARE\\Policies\\Microsoft\\Windows Defender\\"
-            L"Real-Time Protection", L"DisableRealtimeMonitoring",
-            disableRealtime)) {
-        /* No policy key; treat Defender state as unmanaged but present. */
-        check.result = CheckResult::Pass;
-        check.detail = "no group policy override";
-        return;
-    }
-    if (disableRealtime != 0) {
-        check.result = CheckResult::Fail;
-        check.detail = "realtime monitoring disabled by policy";
-    } else {
-        check.result = CheckResult::Pass;
-        check.detail = "realtime monitoring enabled by policy";
-    }
+    const auto result = RegDword(root, subKey, value);
+    if (result.status != security_baseline_detail::RegistryDwordStatus::Value)
+        return false;
+    out = result.value;
+    return true;
 }
 
 static void CheckFirewall(Check& check) {
@@ -83,14 +72,15 @@ static void CheckFirewall(Check& check) {
      * access API; for a read-only baseline we read the policy registry
      * values. */
     DWORD value = 0;
-    std::string err = RegDword(HKEY_LOCAL_MACHINE,
+    const auto read = RegDword(HKEY_LOCAL_MACHINE,
         L"SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\"
-        L"FirewallPolicy\\StandardProfile", L"EnableFirewall", value);
-    if (!err.empty()) {
+        L"FirewallPolicy\\StandardProfile", L"EnableFirewall");
+    if (read.status != security_baseline_detail::RegistryDwordStatus::Value) {
         check.result = CheckResult::Skip;
         check.detail = "firewall state not readable";
         return;
     }
+    value = read.value;
     if (value == 0) {
         check.result = CheckResult::Fail;
         check.detail = "standard profile firewall disabled";
@@ -223,6 +213,49 @@ static void CheckLsassRunning(Check& check) {
 
 } // namespace
 
+namespace security_baseline_detail {
+
+Check MakeDefenderCheck(const RegistryDwordReader& readDword) {
+    const RegistryDwordResult policy = readDword(
+        HKEY_LOCAL_MACHINE,
+        L"SOFTWARE\\Policies\\Microsoft\\Windows Defender\\Real-Time Protection",
+        L"DisableRealtimeMonitoring");
+    Check check{"Windows Defender real-time protection", Result::Skip, {}};
+    switch (policy.status) {
+    case RegistryDwordStatus::Value:
+        if (policy.value != 0) {
+            check.result = Result::Fail;
+            check.detail = "realtime monitoring disabled by policy";
+        } else {
+            check.detail =
+                "policy does not disable realtime protection; actual status unknown";
+        }
+        break;
+    case RegistryDwordStatus::Missing:
+        check.detail = "policy value absent; Defender status unknown";
+        break;
+    case RegistryDwordStatus::AccessDenied:
+    case RegistryDwordStatus::ReadError:
+        check.detail = "policy unreadable; Defender status unknown";
+        break;
+    case RegistryDwordStatus::InvalidType:
+        check.detail = "policy value invalid; Defender status unknown";
+        break;
+    }
+    return check;
+}
+
+std::string FormatCheckLine(const Check& check) {
+    const char* result = "SKIP";
+    if (check.result == Result::Pass) result = "PASS";
+    else if (check.result == Result::Fail) result = "FAIL";
+    std::string line = std::string("[") + result + "] " + check.name;
+    if (!check.detail.empty()) line += " - " + check.detail;
+    return line;
+}
+
+} // namespace security_baseline_detail
+
 int RunSecurityBaseline() {
     Check checks[] = {
         {"Windows Defender real-time protection", CheckResult::Skip, ""},
@@ -234,7 +267,10 @@ int RunSecurityBaseline() {
         {"lsass.exe running", CheckResult::Skip, ""},
     };
 
-    CheckDefender(checks[0]);
+    checks[0] = security_baseline_detail::MakeDefenderCheck(
+        [](HKEY root, const wchar_t* subKey, const wchar_t* valueName) {
+            return RegDword(root, subKey, valueName);
+        });
     CheckFirewall(checks[1]);
     CheckUac(checks[2]);
     CheckLsaProtection(checks[3]);
@@ -247,13 +283,10 @@ int RunSecurityBaseline() {
     int fails = 0;
     int skips = 0;
     for (const Check& check : checks) {
-        const char* resultStr = "SKIP";
-        if (check.result == CheckResult::Pass) resultStr = "PASS";
-        else if (check.result == CheckResult::Fail) resultStr = "FAIL";
         if (check.result == CheckResult::Fail) fails++;
         if (check.result == CheckResult::Skip) skips++;
-        std::printf("[%s] %s%s%s\n", resultStr, check.name,
-                    check.detail[0] ? " - " : "", check.detail);
+        const std::string line = security_baseline_detail::FormatCheckLine(check);
+        std::printf("%s\n", line.c_str());
     }
     std::printf("----\n%d fail(s), %d skip(s), %d total\n",
                 fails, skips, static_cast<int>(sizeof(checks) / sizeof(checks[0])));

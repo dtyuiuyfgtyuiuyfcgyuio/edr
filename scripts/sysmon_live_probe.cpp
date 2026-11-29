@@ -208,6 +208,7 @@ DWORD WINAPI OnPushEvent(EVT_SUBSCRIBE_NOTIFY_ACTION action, PVOID opaque, EVT_H
                 line << "{\"callback_utc\":\"" << UtcNow()
                      << "\",\"action\":\"deliver\",\"event_id\":" << id
                      << ",\"record_id\":" << record
+                     << ",\"record_id_exact\":\"" << record << '"'
                      << ",\"system_utc\":\"" << systemTime << "\"}";
             }
         }

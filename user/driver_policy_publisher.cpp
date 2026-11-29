@@ -143,7 +143,8 @@ DriverPolicyBuildResult BuildDriverPolicy(const Config& cfg,
 
 bool PushDriverPolicy(const std::vector<uint8_t>& policy, std::string& error) {
     HANDLE handle = CreateFileA(EDR_USERMODE_PATH,
-                                GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                GENERIC_READ | GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (handle == INVALID_HANDLE_VALUE) {
         error = "cannot open \\\\.\\edrdrv: error " +

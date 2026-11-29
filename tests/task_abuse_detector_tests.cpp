@@ -59,6 +59,26 @@ edr::TaskAbuseDetector::Settings DefaultSettings() {
 } // namespace
 
 void RunTaskAbuseDetectorTests() {
+    for (uint32_t minimum : {55u, 60u, 75u, 100u}) {
+        auto settings = DefaultSettings(); settings.minScore = minimum;
+        edr::TaskAbuseDetector detector(settings);
+        for (const char* operation : {"TASK_REGISTERED", "TASK_UPDATED"}) {
+            const auto timestamp = (std::string(operation) == "TASK_REGISTERED" ? 100 : 500) * kSecond;
+            auto guid = TaskEvent(timestamp, operation, "{12345678-1234-1234-1234-123456789abc}", "fixture");
+            detector.Enrich(guid);
+            TASK_CHECK(HasScore(guid) == (minimum <= 55));
+            auto disguised = TaskEvent(timestamp, operation, "invoice.pdf.exe", "fixture");
+            detector.Enrich(disguised);
+            TASK_CHECK(HasScore(disguised) == (minimum <= 75));
+        }
+        TASK_CHECK(detector.StateCount() == (minimum <= 55 ? 2u : minimum <= 75 ? 1u : 0u));
+        unsigned bursts = 0;
+        for (unsigned i = 0; i < 3; ++i) {
+            auto event = TaskEvent((100 + i) * kSecond, "TASK_DELETED", "fixture", "fixture");
+            detector.Enrich(event); bursts += HasScore(event);
+        }
+        TASK_CHECK(bursts == (minimum <= 60 ? 1u : 0u));
+    }
     {
         /* Disabled detector never stamps. */
         edr::TaskAbuseDetector::Settings settings = DefaultSettings();
@@ -180,6 +200,48 @@ void RunTaskAbuseDetectorTests() {
                                        "x.pdf.exe", "CORP\\dave");
         detector.Enrich(expired);
         TASK_CHECK(HasScore(expired));
+    }
+    {
+        /* A new user at capacity evicts one oldest context, not the others. */
+        auto settings = DefaultSettings();
+        settings.stateCapacity = 2;
+        settings.deleteBurstThreshold = 2;
+        edr::TaskAbuseDetector detector(settings);
+        auto a = TaskEvent(100 * kSecond, "TASK_DELETED", nullptr, "a");
+        auto b = TaskEvent(101 * kSecond, "TASK_DELETED", nullptr, "b");
+        auto c = TaskEvent(102 * kSecond, "TASK_DELETED", nullptr, "c");
+        detector.Enrich(a); detector.Enrich(b); detector.Enrich(c);
+        auto againB = TaskEvent(103 * kSecond, "TASK_DELETED", nullptr, "b");
+        detector.Enrich(againB);
+        TASK_CHECK(HasScore(againB));
+        auto againA = TaskEvent(104 * kSecond, "TASK_DELETED", nullptr, "a");
+        detector.Enrich(againA);
+        TASK_CHECK(!HasScore(againA));
+    }
+    {
+        /* A late record must not count later timestamps as a burst. */
+        auto settings = DefaultSettings();
+        settings.deleteBurstThreshold = 2;
+        edr::TaskAbuseDetector detector(settings);
+        auto future = TaskEvent(100 * kSecond, "TASK_DELETED", nullptr, "a");
+        auto older = TaskEvent(1 * kSecond, "TASK_DELETED", nullptr, "a");
+        detector.Enrich(future); detector.Enrich(older);
+        TASK_CHECK(!HasScore(older));
+    }
+    {
+        /* Descending records keep recent history available under a bound. */
+        auto settings = DefaultSettings();
+        settings.deleteBurstThreshold = 3;
+        edr::TaskAbuseDetector detector(settings);
+        for (int i = 0; i < 20; ++i) {
+            auto event = TaskEvent(static_cast<uint64_t>(100 - i) * kSecond,
+                                   "TASK_DELETED", nullptr, "a");
+            detector.Enrich(event);
+            TASK_CHECK(!HasScore(event));
+        }
+        auto newest = TaskEvent(101 * kSecond, "TASK_DELETED", nullptr, "a");
+        detector.Enrich(newest);
+        TASK_CHECK(HasScore(newest));
     }
     {
         /* Inspects: only TASK_SCHEDULER. */

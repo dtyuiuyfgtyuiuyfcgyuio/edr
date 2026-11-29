@@ -27,9 +27,13 @@ typedef struct _EDR_QUEUE {
     ULONG Head;              /* oldest */
     ULONG Count;
     volatile LONG Dropped;   /* events overwritten because ring was full */
+    ULONG CorruptSlots;      /* invalid slots discarded while holding Lock */
+    ULONG ReportedPolicyPinFailures; /* last cumulative sample placed in ring */
     ULONG StatsPending;      /* non-zero: a STATS event should be emitted */
     LIST_ENTRY PendingIrps;  /* EDR_PENDING_IRP list, protected by Lock */
-    ULONG ConfigMask;        /* EDR_ENABLE_* bits */
+    ULONG ConfigMask;        /* EDR_ENABLE_* bits, protected by Lock */
+    ULONG ConfigGeneration;  /* active policy generation mirrored under Lock */
+    ULONG ConfigCommitSeq;   /* monotonic policy commit sequence under Lock */
     ULONG Stopping;          /* protected by Lock; rejects new FETCH IRPs */
     volatile LONG ActiveCancelCallbacks;
     KEVENT NoActiveCancelCallbacks; /* signaled iff active count is zero */
@@ -39,8 +43,8 @@ typedef struct _EDR_DEVICE_EXTENSION {
     PDEVICE_OBJECT DeviceObject;
     EDR_QUEUE Queue;
     IO_REMOVE_LOCK RemoveLock;
-    volatile LONG OpenCount;       /* long-lived control-file lifetimes */
-    KEVENT OpenCountZeroEvent;     /* signaled iff OpenCount == 0 */
+    volatile LONG OpenCount;       /* count plus atomic closed-admission bit */
+    KEVENT OpenCountZeroEvent;     /* final open-lifetime release signal */
     volatile BOOLEAN Quiescing;    /* reject new CREATE when set */
     BOOLEAN Published;             /* DOS symlink created */
 } EDR_DEVICE_EXTENSION, *PEDR_DEVICE_EXTENSION;
@@ -66,7 +70,10 @@ PDEVICE_OBJECT EdrControlDeviceObject(void);
 /* Common whole-driver teardown (NONE/WFP: WDM unload; MINIFILTER/ALL:
  * mandatory FilterUnloadCallback). Returns the status to report.
  * Drivers without a minifilter install EdrWdmDriverUnload. */
-NTSTATUS EdrCommonTeardown(_In_ PDRIVER_OBJECT DriverObject);
+/* Minifilter unload performs fallible teardown before FltUnregisterFilter,
+ * then calls Finish only after the VOID filter unregister has drained I/O. */
+NTSTATUS EdrCommonTeardownPrepare(_In_ PDRIVER_OBJECT DriverObject);
+NTSTATUS EdrCommonTeardownFinish(_In_ PDRIVER_OBJECT DriverObject);
 
 /* device.c */
 NTSTATUS EdrCreateDevice(_In_ PDRIVER_OBJECT DriverObject,
@@ -79,6 +86,8 @@ NTSTATUS EdrDeviceOpenLifetimeAcquire(_In_ PEDR_DEVICE_EXTENSION Ext,
                                       _In_ PFILE_OBJECT FileObject);
 VOID EdrDeviceOpenLifetimeRelease(_In_ PEDR_DEVICE_EXTENSION Ext,
                                   _In_ PFILE_OBJECT FileObject);
+VOID EdrDeviceOpenLifetimeClose(_In_ PEDR_DEVICE_EXTENSION Ext);
+ULONG EdrDeviceOpenLifetimeCount(_In_ PEDR_DEVICE_EXTENSION Ext);
 
 /* event_queue.c */
 NTSTATUS EdrQueueInit(_In_ EDR_QUEUE* Q);
@@ -89,6 +98,10 @@ VOID EdrQueuePush(_In_ EDR_QUEUE* Q, _In_ const EDR_EVENT_HEADER* Header,
                   _In_reads_bytes_opt_(PayloadLen) const VOID* Payload,
                   _In_ ULONG PayloadLen);
 BOOLEAN EdrQueueIsEnabled(_In_ EDR_QUEUE* Q, _In_ ULONG MaskBit);
+VOID EdrQueueSyncConfigMask(_Inout_ EDR_QUEUE* Q,
+                            _In_ ULONG CommitSeq,
+                            _In_ ULONG Generation,
+                            _In_ ULONG EnableMask);
 
 /* proc_notify.c */
 NTSTATUS EdrProcNotifyRegister(_In_ EDR_QUEUE* Q);
@@ -103,15 +116,17 @@ NTSTATUS EdrRegNotifyUnregister(VOID);
 NTSTATUS EdrThreadNotifyRegister(_In_ EDR_QUEUE* Q);
 NTSTATUS EdrThreadNotifyUnregister(VOID);
 
-/* image_notify.c (removed via PsRemoveLoadImageNotifyRoutine, which waits
- * for in-flight callbacks; see EdrImageNotifyStop) */
+/* image_notify.c (PsRemoveLoadImageNotifyRoutine waits for in-flight
+ * callbacks; ownership is cleared only on STATUS_SUCCESS.) */
 NTSTATUS EdrImageNotifyRegister(_In_ EDR_QUEUE* Q);
-VOID EdrImageNotifyStop(VOID);
+NTSTATUS EdrImageNotifyStop(VOID);
 
 /* policy.c */
 NTSTATUS EdrPolicyInit(VOID);
 VOID EdrPolicyDestroy(VOID);
 NTSTATUS EdrPolicyReplace(_In_ const VOID* Data, _In_ ULONG Size);
+NTSTATUS EdrPolicyReplaceForQueue(_In_ const VOID* Data, _In_ ULONG Size,
+                                  _Inout_opt_ EDR_QUEUE* Queue);
 
 /* kill_process.c - IOCTL_EDR_KILL_PROCESS response handler. Terminates
  * the target PID on behalf of the user-mode agent; refuses the calling
@@ -121,6 +136,7 @@ NTSTATUS EdrKillProcessForResponse(_In_ HANDLE TargetPid,
 
 BOOLEAN EdrPolicyIsEnabled(_In_ ULONG MaskBit);
 ULONG EdrPolicyGetEnableMask(VOID);
+ULONG EdrPolicyGetPinFailures(VOID);
 BOOLEAN EdrPolicyMatchFile(_In_ const WCHAR* Path, _In_ SIZE_T PathChars,
                            _Out_opt_ PULONG RuleIndex);
 BOOLEAN EdrPolicyMatchNet(_In_ const UCHAR Ip[4], _In_ USHORT Port,
@@ -138,11 +154,16 @@ NTSTATUS EdrMiniFilterStop(_In_ BOOLEAN CalledFromUnload);
 
 /* WFP (compiled out unless EDR_ENABLE_WFP == 1). */
 NTSTATUS EdrWfpSkeletonInit(_In_ PDEVICE_OBJECT DeviceObject);
-VOID EdrWfpSkeletonUnload(VOID);
+NTSTATUS EdrWfpSkeletonUnload(VOID);
 VOID EdrWfpQueueSet(_In_ EDR_QUEUE* Q);
 
 /* ob_notify.c (ObRegisterCallbacks for process/thread handle open). */
+VOID EdrObProtectionInitialize(VOID);
 NTSTATUS EdrObNotifyRegister(_In_ EDR_QUEUE* Q);
 NTSTATUS EdrObNotifyUnregister(VOID);
+NTSTATUS EdrObProtectCurrentProcess(VOID);
+VOID EdrObUnprotectProcess(_In_ PEPROCESS Process);
+BOOLEAN EdrObIsCurrentProcessProtected(VOID);
+BOOLEAN EdrObCallbacksRegistered(VOID);
 
 #endif /* EDRDRV_H */

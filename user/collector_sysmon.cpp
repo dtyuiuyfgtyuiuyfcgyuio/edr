@@ -702,6 +702,12 @@ private:
                     WorkItemTraceFields(item));
                 continue;
             }
+            // The live delivery probe enables native metadata rendering. Keep
+            // the exact ID in the event so the persisted alert can be joined.
+            if (item.metadataAvailable && item.eventId == 9 && item.recordId != 0) {
+                event.fields["sysmon_record_id"] = std::to_string(item.recordId);
+                event.fields["sysmon_channel"] = "Microsoft-Windows-Sysmon/Operational";
+            }
             EnrichFileReputation(event);
             Trace("parse", true, "parsed", ERROR_SUCCESS,
                 WorkItemTraceFields(item));
@@ -862,7 +868,8 @@ private:
         std::string fields = ",\"event_seq\":" + std::to_string(item.eventTraceId);
         fields += item.metadataAvailable
             ? ",\"event_id\":" + std::to_string(item.eventId) +
-                ",\"record_id\":" + std::to_string(item.recordId)
+                ",\"record_id\":" + std::to_string(item.recordId) +
+                ",\"record_id_exact\":\"" + std::to_string(item.recordId) + "\""
             : ",\"event_id\":null,\"record_id\":null";
         return fields;
     }

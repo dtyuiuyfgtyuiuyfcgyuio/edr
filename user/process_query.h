@@ -24,6 +24,13 @@ std::string ResolveProcessImagePath(DWORD pid);
 bool ResolveProcessContext(DWORD pid, uint64_t eventTime100ns,
                            std::string& image, uint64_t& startTime100ns);
 
+/* Resolve image only when the live PID still has the exact expected process
+ * creation time. The image and creation time come from the same retained
+ * process handle. Clears image on every failure. */
+bool ResolveProcessImagePathForInstance(DWORD pid, uint64_t eventTime100ns,
+                                        uint64_t expectedCreateTime100ns,
+                                        std::string& image);
+
 /* Basename (final path component, lowercased) of a resolved image path; used
  * to keep `image` comparisons stable regardless of path casing. Returns the
  * input unchanged when no path separator is present. */

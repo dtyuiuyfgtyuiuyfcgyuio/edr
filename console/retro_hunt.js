@@ -17,7 +17,6 @@ const crypto = require('crypto');
 const fs = require('fs');
 const fsPromises = require('node:fs/promises');
 const path = require('path');
-const readline = require('readline');
 
 const MAX_IOCS = 500;
 const MAX_LINE_BYTES = 2 * 1024 * 1024;
@@ -500,8 +499,8 @@ function matchLine(event, matchers, lineNumber) {
  * - maxBytes: at most this many bytes are consumed, always on a line
  *   boundary. A line that would push the total past the cap is left
  *   unscanned and the hunt stops with stopped_reason 'byte_cap'. Line
- *   bytes are counted as content + one LF terminator (CRLF files
- *   undercount by 1 byte per line).
+ *   bytes include the original CRLF/LF bytes. read_bytes counts actual IO,
+ *   while scanned_bytes counts complete records processed within the cap.
  * - maxScanMs: wall-clock deadline, checked before each line; 0 stops
  *   before the first line, which keeps timeout behavior deterministic.
  * - maxMatches: stop early once reached (stopped_reason 'match_cap').
@@ -517,6 +516,7 @@ async function runRetroHunt(options = {}) {
     maxBytes = DEFAULT_MAX_BYTES,
     maxScanMs = DEFAULT_MAX_SCAN_MS,
     maxMatches = DEFAULT_MAX_MATCHES,
+    signal,
   } = options || {};
   if (typeof eventsPath !== 'string' || eventsPath === '') {
     throw new TypeError('eventsPath must be a non-empty string');
@@ -542,6 +542,7 @@ async function runRetroHunt(options = {}) {
     ioc_count: matchers.iocCount,
     scanned_lines: 0,
     scanned_bytes: 0,
+    read_bytes: 0,
     malformed_lines: 0,
     matched_lines: 0,
     truncated: false,
@@ -568,62 +569,95 @@ async function runRetroHunt(options = {}) {
   let stoppedReason = null;
   const startedMs = Date.now();
   let linesSinceYield = 0;
-  /* Readline keeps the scan asynchronous (the event loop is never blocked
-   * by a bulk read) and delivers decoded complete lines. */
-  const stream = fs.createReadStream(eventsPath, { encoding: 'utf8' });
-  const lines = readline.createInterface({ input: stream, crlfDelay: Infinity });
-  try {
-    for await (const line of lines) {
-      if (Date.now() - startedMs >= maxScanMs) {
-        truncated = true;
-        stoppedReason = 'timeout';
-        break;
-      }
-      const lineBytes = Buffer.byteLength(line, 'utf8') + 1;
-      if (result.scanned_bytes + lineBytes > maxBytes) {
-        truncated = true;
-        stoppedReason = 'byte_cap';
-        break;
-      }
-      /* readline may deliver buffered lines through microtasks. A large
-       * chunk can otherwise monopolize the event loop and delay other hunt
-       * admissions and health/API requests. */
-      if (++linesSinceYield >= 4096) {
-        linesSinceYield = 0;
-        await new Promise(resolve => setImmediate(resolve));
-        if (Date.now() - startedMs >= maxScanMs) {
-          truncated = true;
-          stoppedReason = 'timeout';
-          break;
-        }
-      }
-      result.scanned_bytes += lineBytes;
-      result.scanned_lines += 1;
-      if (lineBytes - 1 > MAX_LINE_BYTES) {
-        result.malformed_lines += 1;
-        continue;
-      }
-      let event;
-      try {
-        event = JSON.parse(line);
-      } catch (_) {
-        result.malformed_lines += 1;
-        continue;
-      }
+  const stop = reason => {
+    truncated = true;
+    if (!stoppedReason) stoppedReason = reason;
+  };
+  if (signal?.aborted || maxScanMs === 0) {
+    stop(signal?.aborted ? 'cancelled' : 'timeout');
+    return { ...result, finished_at: new Date().toISOString(), truncated, stopped_reason: stoppedReason };
+  }
+  /* end is inclusive: at most one byte beyond the budget is read to
+   * distinguish exact EOF from truncation. Node owns IO/cancellation;
+   * framing retains at most one bounded record, never readline's full line. */
+  const stream = fs.createReadStream(eventsPath, {
+    highWaterMark: 64 * 1024,
+    end: Math.min(maxBytes, Number.MAX_SAFE_INTEGER - 1),
+  });
+  const cancel = () => { stop('cancelled'); stream.destroy(); };
+  signal?.addEventListener('abort', cancel, { once: true });
+  const timer = setTimeout(() => { stop('timeout'); stream.destroy(); }, maxScanMs);
+  let delivered = 0;
+  let lineBytes = 0;
+  let parts = [];
+  let oversized = false;
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const append = part => {
+    lineBytes += part.length;
+    if (lineBytes > MAX_LINE_BYTES + 1) { oversized = true; parts = []; }
+    else if (!oversized && part.length) parts.push(part);
+  };
+  const consume = terminatorBytes => {
+    result.scanned_bytes += lineBytes + terminatorBytes;
+    result.scanned_lines += 1;
+    let event;
+    try {
+      if (oversized) throw new Error('oversized record');
+      let bytes = Buffer.concat(parts, lineBytes);
+      if (bytes.at(-1) === 0x0d) bytes = bytes.subarray(0, bytes.length - 1);
+      if (bytes.length > MAX_LINE_BYTES) throw new Error('oversized record');
+      event = JSON.parse(decoder.decode(bytes));
+    } catch (_) { result.malformed_lines += 1; }
+    if (event !== undefined) {
       const records = matchLine(event, matchers, result.scanned_lines);
       if (records.length) {
         matches.push(...records);
         result.matched_lines += 1;
-        if (matches.length >= maxMatches) {
-          truncated = true;
-          stoppedReason = 'match_cap';
-          break;
-        }
+        if (matches.length >= maxMatches) stop('match_cap');
       }
     }
+    parts = []; lineBytes = 0; oversized = false;
+  };
+  try {
+    for await (const chunk of stream) {
+      if (stoppedReason) break;
+      if (Date.now() - startedMs >= maxScanMs) {
+        stop('timeout');
+        break;
+      }
+      const usable = Math.min(chunk.length, maxBytes - delivered);
+      let cursor = 0;
+      while (cursor < usable && !stoppedReason) {
+        const newline = chunk.indexOf(0x0a, cursor);
+        const end = newline >= 0 && newline < usable ? newline : usable;
+        append(chunk.subarray(cursor, end));
+        cursor = end;
+        if (end < usable) {
+          consume(1);
+          cursor += 1;
+          if (++linesSinceYield >= 4096) {
+            linesSinceYield = 0;
+            await new Promise(resolve => setImmediate(resolve));
+            if (Date.now() - startedMs >= maxScanMs) stop('timeout');
+          }
+        }
+      }
+      delivered += usable;
+      if (chunk.length > usable && !stoppedReason) stop('byte_cap');
+      if (stoppedReason) break;
+    }
+    if (!stoppedReason && lineBytes)
+      stop(delivered >= maxBytes ? 'byte_cap' : 'truncated_tail');
+  } catch (error) {
+    if (!stoppedReason) throw error;
   } finally {
-    lines.close();
-    stream.destroy();
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', cancel);
+    if (!stream.closed) await new Promise(resolve => {
+      stream.once('close', resolve);
+      stream.destroy();
+    });
+    result.read_bytes = stream.bytesRead;
   }
   result.finished_at = new Date().toISOString();
   result.truncated = truncated;
@@ -632,9 +666,87 @@ async function runRetroHunt(options = {}) {
   return result;
 }
 
+/* Capture the configured retained window before scanning, then check the
+ * named files again before returning any claim of completeness. Appends and
+ * renames are reported as snapshot changes rather than mixing histories. */
+async function runRetroHuntWindow(options = {}) {
+  const { eventsPath, keepFiles = 2 } = options;
+  if (typeof eventsPath !== 'string' || !eventsPath)
+    throw new TypeError('eventsPath must be a non-empty string');
+  if (!Number.isSafeInteger(keepFiles) || keepFiles < 0 || keepFiles > 10)
+    throw new RangeError('keepFiles must be an integer between 0 and 10');
+  for (const [name, value, minimum] of [
+    ['maxBytes', options.maxBytes ?? DEFAULT_MAX_BYTES, 1],
+    ['maxScanMs', options.maxScanMs ?? DEFAULT_MAX_SCAN_MS, 0],
+    ['maxMatches', options.maxMatches ?? DEFAULT_MAX_MATCHES, 1],
+  ]) if (!Number.isSafeInteger(value) || value < minimum)
+    throw new RangeError(`${name} must be a safe integer >= ${minimum}`);
+  const { captureEventSegments, eventSnapshotStamp: stamp } = require('./events_rotation');
+  const { snapshots, gap } = await captureEventSegments(eventsPath, keepFiles);
+  const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
+  const maxScanMs = options.maxScanMs ?? DEFAULT_MAX_SCAN_MS;
+  const maxMatches = options.maxMatches ?? DEFAULT_MAX_MATCHES;
+  // Keep argument validation identical even when no files currently exist.
+  if (!snapshots.length) {
+    const empty = await runRetroHunt(options);
+    return { ...empty, segments: [], completeness: { status: 'partial', reason: 'missing_file' } };
+  }
+  const started = Date.now();
+  let result;
+  let readBytes = 0;
+  let scannedBytes = 0;
+  let scannedLines = 0;
+  let malformed = 0;
+  let matched = 0;
+  const matches = [];
+  const segments = [];
+  for (const snapshot of snapshots) {
+    const remaining = maxBytes - readBytes;
+    if (remaining <= 0 || matches.length >= maxMatches) {
+      result.truncated = true;
+      result.stopped_reason = remaining <= 0 ? 'byte_cap' : 'match_cap';
+      break;
+    }
+    const part = await runRetroHunt({ ...options,
+      eventsPath: snapshot.path,
+      maxBytes: remaining,
+      maxScanMs: Math.max(0, maxScanMs - (Date.now() - started)),
+      maxMatches: maxMatches - matches.length,
+    });
+    if (!result) result = { ...part, events_file: path.basename(eventsPath) };
+    readBytes += part.read_bytes;
+    scannedBytes += part.scanned_bytes;
+    scannedLines += part.scanned_lines;
+    malformed += part.malformed_lines;
+    matched += part.matched_lines;
+    matches.push(...part.matches.map(record => ({ ...record, events_file: path.basename(snapshot.path) })));
+    segments.push({ file: path.basename(snapshot.path), bytes: snapshot.bytes,
+      read_bytes: part.read_bytes, scanned_bytes: part.scanned_bytes,
+      stopped_reason: part.stopped_reason });
+    if (part.truncated || part.stopped_reason === 'missing_file') {
+      result.truncated = true;
+      result.stopped_reason = part.stopped_reason;
+      break;
+    }
+  }
+  let changed = false;
+  for (const snapshot of snapshots) {
+    try { if (stamp(await fsPromises.lstat(snapshot.path, { bigint: true })) !== snapshot.stamp) changed = true; }
+    catch (error) { if (error.code === 'ENOENT') changed = true; else throw error; }
+  }
+  const reason = changed ? 'snapshot_changed' : gap ? 'missing_segment' : result.stopped_reason;
+  if (reason) { result.truncated = true; result.stopped_reason = reason; }
+  return { ...result, read_bytes: readBytes, scanned_bytes: scannedBytes,
+    scanned_lines: scannedLines, malformed_lines: malformed, matched_lines: matched,
+    matches, segments, finished_at: new Date().toISOString(),
+    completeness: { status: reason ? 'partial' : 'complete', reason: reason || null,
+      range: 'configured_retained_window' } };
+}
+
 module.exports = {
   MAX_IOCS,
   parseIocSet,
   ipv6ToBytes,
   runRetroHunt,
+  runRetroHuntWindow,
 };

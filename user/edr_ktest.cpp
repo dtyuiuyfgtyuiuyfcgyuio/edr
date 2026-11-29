@@ -18,63 +18,9 @@
 #include <string.h>
 #include <stdint.h>
 
-/* --- shared wire format (copy of common/edr_ioctl.h + edr_event.h essentials) --- */
-#define EDR_DEVICE_NAME_W   L"\\Device\\edrdrv"
-#define EDR_SYMLINK_NAME_W  L"\\DosDevices\\edrdrv"
-#define EDR_USERMODE_PATH   "\\\\.\\edrdrv"
-#define EDR_FETCH_BUFFER_SIZE (64u * 1024u)
-#define EDR_ENABLE_PROCESS   0x1u
-#define EDR_ENABLE_REGISTRY  0x2u
-#define EDR_ENABLE_FILE       0x4u
-#define EDR_ENABLE_NET        0x8u
-#define EDR_ENABLE_BLOCK      0x10u
-
-#define CTL_CODE_2(dev,fn,meth,acc) (((dev)<<16)|((acc)<<14)|((fn)<<2)|(meth))
-#define IOCTL_EDR_FETCH_EVENT CTL_CODE_2(FILE_DEVICE_UNKNOWN,0x800,METHOD_BUFFERED,FILE_ANY_ACCESS)
-#define IOCTL_EDR_SET_POLICY  CTL_CODE_2(FILE_DEVICE_UNKNOWN,0x801,METHOD_BUFFERED,FILE_ANY_ACCESS)
-
-#define EDR_EVENT_MAGIC   0x52444445u
-#define EDR_EVENT_VERSION 1u
-#define EDR_EVT_PROCESS_START 1u
-#define EDR_EVT_REG_WRITE     3u
-#define EDR_EVT_FILE_CREATE   4u
-
-#define EDR_POLICY_VERSION 1u
-#define EDR_POLICY_SIZE    17056u
-
-#pragma pack(push,1)
-typedef struct _EDR_EVENT_HEADER {
-    unsigned int   magic;
-    unsigned short version;
-    unsigned short type;
-    unsigned int   length;
-    unsigned __int64 ts_100ns;
-    unsigned int   pid;
-    unsigned int   ppid;
-    unsigned int   flags;
-    unsigned int   reserved;
-} EDR_EVENT_HEADER; /* 36 bytes */
-#pragma pack(pop)
-
-typedef struct _EDR_POLICY_V1 {
-    unsigned int version;
-    unsigned int struct_size;
-    unsigned int generation;
-    unsigned int enable_mask;
-    unsigned int file_rule_count;
-    unsigned int net_rule_count;
-    unsigned int reserved[2];
-    unsigned char body[17056u - 32u]; /* file_rules + net_rules, zeroed */
-} EDR_POLICY_V1;
-
-/* One IPv4 net rule: 4 display-order octets + u16 port (0 = any) + reserved. */
-typedef struct _EDR_POLICY_NET_RULE {
-    unsigned char  ip[4];
-    unsigned short port;
-    unsigned short reserved;
-} EDR_POLICY_NET_RULE; /* 8 bytes */
-
-#define EDR_POLICY_NET_OFFSET 16544u /* net_rules begin 32 bytes into body */
+/* Use the same wire contract as the driver and production client. */
+#include "../common/edr_ioctl.h"
+#include "../common/edr_event.h"
 
 static HANDLE g_dev = INVALID_HANDLE_VALUE;
 
@@ -106,8 +52,7 @@ static int set_policy_net_block(unsigned int mask) {
     pol.generation = 2;
     pol.enable_mask = mask;
     pol.net_rule_count = 1;
-    EDR_POLICY_NET_RULE* nr =
-        (EDR_POLICY_NET_RULE*)(pol.body + (EDR_POLICY_NET_OFFSET - 32u));
+    EDR_POLICY_NET_RULE* nr = &pol.net_rules[0];
     nr->ip[0] = 192; nr->ip[1] = 0; nr->ip[2] = 2; nr->ip[3] = 1;
     nr->port = 443;
     DWORD ret = 0;

@@ -23,6 +23,9 @@
 
 namespace edr {
 
+static constexpr uint64_t kMaxSafeChainSequenceIS = 9007199254740991ULL;
+static constexpr size_t kMaxIncidentRecordBytes = 8 * 1024 * 1024;
+
 static std::string Sha256HexIS(const std::string& text) {
     BCRYPT_ALG_HANDLE alg=nullptr; BCRYPT_HASH_HANDLE h=nullptr; DWORD objLen=0,ret=0; std::vector<unsigned char> obj; unsigned char digest[32]={};
     NTSTATUS st=BCryptOpenAlgorithmProvider(&alg,BCRYPT_SHA256_ALGORITHM,nullptr,0);
@@ -58,6 +61,20 @@ static bool IsHexDigestIS(const std::string& value) {
               (ch >= 'A' && ch <= 'F'))) return false;
     }
     return true;
+}
+
+static bool HasUnsafeNumberIS(const jsonlite::Value& value) {
+    if (value.type == jsonlite::Type::Number) {
+        return !std::isfinite(value.number) ||
+            (std::floor(value.number) == value.number &&
+             std::fabs(value.number) >
+                 static_cast<double>(kMaxSafeChainSequenceIS));
+    }
+    for (const auto& child : value.array)
+        if (HasUnsafeNumberIS(child)) return true;
+    for (const auto& child : value.object)
+        if (HasUnsafeNumberIS(child.second)) return true;
+    return false;
 }
 
 static std::string WinErrorIS(const char* operation, DWORD error) {
@@ -127,57 +144,80 @@ static bool ApplyOwnerOnlyDaclIS(HANDLE file, PACL expectedDacl,
     return verified;
 }
 
-static bool ResumeChainIS(const std::string& path, uint64_t& seqOut,
-                          std::string& prevOut) {
-    seqOut = 0; prevOut = std::string(64, '0');
-    std::ifstream in(path, std::ios::binary);
-    if (!in) return true;
+static bool ResumeChainIS(HANDLE file, uint64_t& seqOut,
+                          std::string& prevOut, std::string& error) {
+    LARGE_INTEGER zero{};
+    if (!SetFilePointerEx(file, zero, nullptr, FILE_BEGIN)) { error = "incident history seek failed"; return false; }
+    auto fail = [&](const std::string& reason) {
+        error = "incident history " + reason;
+        return false;
+    };
     std::string line;
-    uint64_t expectedSeq = 1;
-    std::string expectedPrev(64, '0');
-    bool chained = false;
-    while (std::getline(in, line)) {
-        if (in.eof()) return false;
+    uint64_t expectedSeq = seqOut + 1;
+    std::string expectedPrev = prevOut;
+    bool chained = seqOut != 0;
+    const auto consumeLine = [&]() {
         if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.empty()) return false;
+        if (line.empty()) return fail("contains an empty JSONL record");
         try {
             auto v = jsonlite::parse(line);
-            if (v.type != jsonlite::Type::Object) return false;
+            if (v.type != jsonlite::Type::Object)
+                return fail("record is not a JSON object");
             const auto* cs = v.find("chain_seq");
             const auto* cp = v.find("chain_prev");
             const auto* ch = v.find("chain_hash");
             const bool hasChain = cs || cp || ch;
             if (!hasChain) {
-                if (chained) return false;
-                continue;
+                if (chained) return fail("contains an unchained record after chain start");
+                return true;
             }
             if (!cs || !cp || !ch ||
                 cs->type != jsonlite::Type::Number ||
                 cp->type != jsonlite::Type::String ||
                 ch->type != jsonlite::Type::String ||
                 !std::isfinite(cs->number) || std::floor(cs->number) != cs->number ||
-                cs->number < 1.0 || cs->number > static_cast<double>(std::numeric_limits<uint64_t>::max()) ||
+                cs->number < 1.0 || cs->number > static_cast<double>(kMaxSafeChainSequenceIS) ||
                 cp->str != expectedPrev || !IsHexDigestIS(cp->str) || !IsHexDigestIS(ch->str)) {
-                return false;
+                return fail("contains invalid chain fields");
             }
             const uint64_t seq = static_cast<uint64_t>(cs->number);
-            if (seq != expectedSeq) return false;
+            if (seq != expectedSeq) return fail("chain sequence is missing, reordered, or duplicated");
             const std::string chainHash = ch->str;
             v.object.erase("chain_seq");
             v.object.erase("chain_prev");
             v.object.erase("chain_hash");
+            if (HasUnsafeNumberIS(v))
+                return fail("contains an unsafe integer payload; exact integers require decimal strings");
             if (ChainHashIS(seq, expectedPrev, Sha256HexIS(StableJsonIS(v))) != chainHash) {
-                return false;
+                return fail("chain hash mismatch");
             }
             chained = true;
             expectedPrev = chainHash;
-            if (expectedSeq == std::numeric_limits<uint64_t>::max()) return false;
+            if (expectedSeq == std::numeric_limits<uint64_t>::max())
+                return fail("chain sequence overflow");
             ++expectedSeq;
         } catch (...) {
-            return false;
+            return fail("contains malformed JSONL");
+        }
+        return true;
+    };
+    char buffer[64 * 1024];
+    for (;;) {
+        DWORD read = 0;
+        if (!ReadFile(file, buffer, sizeof(buffer), &read, nullptr))
+            return fail("could not be read completely");
+        if (!read) break;
+        for (DWORD i = 0; i < read; ++i) {
+            if (buffer[i] == '\n') {
+                if (!consumeLine()) return false;
+                line.clear();
+            } else {
+                if (line.size() == kMaxIncidentRecordBytes) return fail("record exceeds the read budget");
+                line.push_back(buffer[i]);
+            }
         }
     }
-    if (in.bad()) return false;
+    if (!line.empty()) return fail("ends with an incomplete JSONL record");
     if (chained) {
         seqOut = expectedSeq - 1;
         prevOut = expectedPrev;
@@ -186,7 +226,9 @@ static bool ResumeChainIS(const std::string& path, uint64_t& seqOut,
 }
 
 std::string IncidentRecordToJsonLine(const std::string& kind,
-                                     const Incident& incident, bool redact) {
+                                     const Incident& incident, bool redact,
+                                     const std::string& reason,
+                                     const std::string& mergedInto) {
     /* IncidentToJson already returns a complete object literal, so the kind is
      * spliced in as the leading member rather than re-serialized. */
     std::string body = IncidentToJson(incident);
@@ -196,7 +238,18 @@ std::string IncidentRecordToJsonLine(const std::string& kind,
     }
     std::string line = "{\"kind\":\"";
     line += jsonlite::escape(kind);
-    line += "\",";
+    line += "\"";
+    if (!reason.empty()) {
+        line += ",\"reason\":\"";
+        line += jsonlite::escape(reason);
+        line += "\"";
+    }
+    if (!mergedInto.empty()) {
+        line += ",\"merged_into\":\"";
+        line += jsonlite::escape(mergedInto);
+        line += "\"";
+    }
+    line += ",";
     line.append(body, 1, std::string::npos); /* skip the leading '{' */
     if (redact) {
         line = Alerter::Redact(line);
@@ -216,7 +269,27 @@ IncidentStore::~IncidentStore() {
     Close();
 }
 
-bool IncidentStore::OpenWithRestrictedAcl() {
+void IncidentStore::SetSegmentByteLimit(uint64_t maxBytes) {
+    m_maxBytes = maxBytes == 0 ? 1 : maxBytes;
+}
+
+void IncidentStore::SetMaxRetainedSegments(size_t maxRetained) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_segments.SetMaxRetainedSegments(maxRetained);
+}
+
+void IncidentStore::SetStorageLimits(size_t maxRetainedSegments,
+                                     uint64_t maxTotalBytes) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_segments.SetStorageLimits(maxRetainedSegments, maxTotalBytes);
+}
+
+bool IncidentStore::RetainHotSegments(size_t maxRetained, std::string& error) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_segments.RetainHotSegments(maxRetained, error, false);
+}
+
+bool IncidentStore::OpenWithRestrictedAcl(const std::string& path) {
 #if defined(_WIN32)
     if (m_aclHandle != INVALID_HANDLE_VALUE) {
         m_lastError = "incident store file handle is already open";
@@ -246,10 +319,11 @@ bool IncidentStore::OpenWithRestrictedAcl() {
     }
     sa.lpSecurityDescriptor = sd;
 
-    HANDLE h = CreateFileA(m_path.c_str(),
-                           FILE_APPEND_DATA | READ_CONTROL | WRITE_DAC,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
-                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const auto widePath = std::filesystem::u8path(path);
+    HANDLE h = CreateFileW(widePath.c_str(),
+                           GENERIC_READ | FILE_APPEND_DATA | READ_CONTROL | WRITE_DAC,
+                           FILE_SHARE_READ, &sa, OPEN_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         const DWORD error = GetLastError();
         LocalFree(sd);
@@ -258,6 +332,14 @@ bool IncidentStore::OpenWithRestrictedAcl() {
                      static_cast<unsigned long>(error));
         m_lastError = WinErrorIS("incident store protected file open/create failed",
                                  error);
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION information{};
+    if (GetFileType(h) != FILE_TYPE_DISK || !GetFileInformationByHandle(h, &information) || information.nNumberOfLinks != 1 ||
+        (information.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) {
+        CloseHandle(h);
+        LocalFree(sd);
+        m_lastError = "incident store requires a regular non-reparse file";
         return false;
     }
 
@@ -311,14 +393,14 @@ bool IncidentStore::OpenWithRestrictedAcl() {
 
 void IncidentStore::CloseAclHandle() {
 #if defined(_WIN32)
-    if (m_aclHandle != INVALID_HANDLE_VALUE) {
-        CloseHandle(m_aclHandle);
-        m_aclHandle = INVALID_HANDLE_VALUE;
-    }
+    m_segments.Close();
+    m_aclHandle = INVALID_HANDLE_VALUE;
 #endif
 }
 
-bool IncidentStore::ResumeChain(){ return ResumeChainIS(m_path,m_chainSeq,m_chainPrev); }
+bool IncidentStore::ResumeChain() {
+    return ResumeChainIS(m_aclHandle, m_chainSeq, m_chainPrev, m_lastError);
+}
 
 bool IncidentStore::Open() {
     std::lock_guard<std::mutex> lock(m_mutex);
@@ -338,25 +420,33 @@ bool IncidentStore::Open() {
                      "[edr] incident store Open rejected while already open\n");
         return false;
     }
-    if (!OpenWithRestrictedAcl()) {
+    const auto opener = [&](const std::string& path, std::string& error) {
+        // The segment owner can open metadata or the next segment while the
+        // public alias still points at the previous active handle.
+        HANDLE previous = m_aclHandle;
+        m_aclHandle = INVALID_HANDLE_VALUE;
+        if (!OpenWithRestrictedAcl(path)) { error = m_lastError; m_aclHandle = previous; return INVALID_HANDLE_VALUE; }
+        HANDLE handle = m_aclHandle;
+        m_aclHandle = previous;
+        return handle;
+    };
+    if (!m_segments.Open(m_path, "incidents", opener, ResumeChainIS, m_lastError,
+                          m_maxRecords, m_maxBytes)) {
         if (m_lastError.empty())
             m_lastError = "incident store protected file open or DACL verification failed";
         return false;
     }
-    if (!ResumeChain()) {
-        m_lastError = "incident store history recovery failed; append refused";
-        std::fprintf(stderr,
-                     "[edr] incident store history recovery failed; append refused\n");
-        CloseAclHandle();
-        return false;
-    }
+    m_aclHandle = m_segments.Handle();
+    m_chainSeq = m_segments.Sequence();
+    m_chainPrev = m_segments.PreviousHash();
 #else
     if (m_file.is_open()) {
         m_lastError = "incident store Open rejected while already open";
         return false;
     }
     if (!ResumeChain()) {
-        m_lastError = "incident store history recovery failed; append refused";
+        if (m_lastError.empty())
+            m_lastError = "incident store history recovery failed; append refused";
         std::fprintf(stderr,
                      "[edr] incident store history recovery failed; append refused\n");
         return false;
@@ -370,8 +460,8 @@ bool IncidentStore::Open() {
         return false;
     }
 #endif
-    if (m_recordCount >= m_maxRecords)
-        m_lastError = "per-instance incident record limit reached";
+    if (m_chainSeq >= kMaxSafeChainSequenceIS)
+        m_lastError = "incident chain sequence exhausted";
     return true;
 }
 
@@ -395,7 +485,26 @@ void IncidentStore::OnIncidentClosed(const Incident& incident) {
     Write("incident", incident);
 }
 
-void IncidentStore::Write(const std::string& kind, const Incident& incident) {
+void IncidentStore::OnIncidentLifecycle(const IncidentLifecycleEvent& event) {
+    switch (event.kind) {
+        case IncidentLifecycleKind::Open:
+            Write("open", event.incident);
+            break;
+        case IncidentLifecycleKind::Update:
+            Write("update", event.incident);
+            break;
+        case IncidentLifecycleKind::Merged:
+            Write("merged", event.incident, event.reason, event.mergedInto);
+            break;
+        case IncidentLifecycleKind::Closed:
+            Write("incident", event.incident, event.reason);
+            break;
+    }
+}
+
+void IncidentStore::Write(const std::string& kind, const Incident& incident,
+                          const std::string& reason,
+                          const std::string& mergedInto) {
     std::lock_guard<std::mutex> lock(m_mutex);
     if (!Enabled()) {
         return;
@@ -414,22 +523,15 @@ void IncidentStore::Write(const std::string& kind, const Incident& incident) {
         if (m_lastError.empty()) m_lastError = "incident store is not open";
         return;
     }
-    if (m_recordCount >= m_maxRecords) {
-        m_truncated = true;
+    if (m_chainSeq >= kMaxSafeChainSequenceIS) {
         ++m_dropped;
-        if (m_lastError.empty())
-            m_lastError = "per-instance incident record limit reached";
-        if (!m_reportedTruncation) {
-            m_reportedTruncation = true;
-            std::fprintf(stderr,
-                          "[edr] incident store reached its record ceiling "
-                          "(%zu); further incidents are not persisted\n",
-                          m_maxRecords);
-        }
+        m_writeFailed = true;
+        m_lastError = "incident chain sequence exhausted";
         return;
     }
 
-    std::string base = IncidentRecordToJsonLine(kind, incident, m_redact);
+    std::string base = IncidentRecordToJsonLine(
+        kind, incident, m_redact, reason, mergedInto);
     uint64_t seq = m_chainSeq + 1;
     std::string prev = m_chainPrev;
     std::string payloadHash; try{ auto pv=jsonlite::parse(base); payloadHash=Sha256HexIS(StableJsonIS(pv)); }catch(...){ payloadHash=Sha256HexIS(base); }
@@ -440,61 +542,18 @@ void IncidentStore::Write(const std::string& kind, const Incident& incident) {
     } else line = base;
     line.push_back('\n');
 
-    bool appended = false;
-    if (m_append) {
-        SetLastError(ERROR_SUCCESS);
-        try {
-#if defined(_WIN32)
-            appended = m_append(m_aclHandle, line);
-#else
-            appended = m_append(nullptr, line);
-#endif
-            if (!appended) {
-                const DWORD error = GetLastError();
-                m_lastError = error == ERROR_SUCCESS
-                    ? "incident append callback returned false"
-                    : WinErrorIS("incident append callback failed", error);
-            }
-        } catch (...) {
-            m_lastError = "incident append callback threw an exception";
-        }
-    } else {
-#if defined(_WIN32)
-        if (line.size() > std::numeric_limits<DWORD>::max()) {
-            m_lastError = "incident record exceeds the Windows append limit";
-        } else {
-            DWORD written = 0;
-            if (!WriteFile(m_aclHandle, line.data(),
-                           static_cast<DWORD>(line.size()), &written, nullptr)) {
-                m_lastError = WinErrorIS("incident append WriteFile failed",
-                                         GetLastError());
-            } else if (written != line.size()) {
-                m_lastError = WinErrorIS("incident append was incomplete",
-                                         ERROR_WRITE_FAULT);
-            } else if (!FlushFileBuffers(m_aclHandle)) {
-                m_lastError = WinErrorIS("incident append flush failed",
-                                         GetLastError());
-            } else {
-                appended = true;
-            }
-        }
-#else
-        m_file.write(line.data(), static_cast<std::streamsize>(line.size()));
-        m_file.flush();
-        if (m_file.good()) {
-            appended = true;
-        } else {
-            m_lastError = "incident append stream write or flush failed";
-        }
-#endif
-    }
+    bool appended = m_segments.Append(line, m_lastError, m_append);
+    m_aclHandle = m_segments.Handle();
 
     if (!appended) {
-        ++m_writeFailures;
         ++m_dropped;
-        m_writeFailed = true;
+        const bool capacityRejected = m_segments.CapacityRejected();
+        if (!capacityRejected) {
+            ++m_writeFailures;
+            m_writeFailed = true;
+        }
         if (m_lastError.empty()) m_lastError = "incident append failed";
-        if (!m_reportedWriteFailure) {
+        if (!capacityRejected && !m_reportedWriteFailure) {
             m_reportedWriteFailure = true;
             std::fprintf(stderr,
                          "[edr] incident store append failed; future writes are latched: %s\n",
@@ -505,10 +564,7 @@ void IncidentStore::Write(const std::string& kind, const Incident& incident) {
     ++m_recordCount;
     m_chainSeq = seq;
     m_chainPrev = ch;
-    if (m_recordCount >= m_maxRecords)
-        m_lastError = "per-instance incident record limit reached";
-    else
-        m_lastError.clear();
+    m_lastError.clear();
 }
 
 size_t IncidentStore::RecordCount() const {
@@ -535,8 +591,35 @@ IncidentStore::WriteStatus IncidentStore::GetWriteStatus() const {
     status.dropped = m_dropped;
     status.chainSequence = m_chainSeq;
     status.lastError = m_lastError;
+#if defined(_WIN32)
+    if (status.enabled) {
+        const auto segments = m_segments.Snapshot();
+        status.segmented = segments.available;
+        status.segmentSequence = segments.sequence;
+        status.segmentRecords = segments.records;
+        status.segmentBytes = segments.bytes;
+        status.segmentRecordLimit = segments.recordLimit;
+        status.segmentByteLimit = segments.byteLimit;
+        status.totalBytes = segments.totalBytes;
+        status.quotaBytes = segments.quotaBytes;
+        status.manifestBytes = segments.manifestBytes;
+        status.quotaWarning = segments.quotaWarning;
+        status.manifestWarning = segments.manifestWarning;
+        status.storageState = segments.storageState;
+        status.sealedSegments = segments.sealedSegments;
+        status.archivedSegments = segments.archivedSegments;
+        status.coverageStatus = segments.coverageStatus;
+    }
+#endif
     status.writable = status.enabled && status.open && !m_writeFailed &&
-        !m_truncated && m_recordCount < m_maxRecords;
+        m_chainSeq < kMaxSafeChainSequenceIS &&
+        !m_truncated;
+#if defined(_WIN32)
+    status.writable = status.writable && status.storageState != "failed" &&
+        status.storageState != "unavailable" &&
+        status.storageState != "quota_exhausted" &&
+        status.storageState != "manifest_exhausted";
+#endif
     return status;
 }
 

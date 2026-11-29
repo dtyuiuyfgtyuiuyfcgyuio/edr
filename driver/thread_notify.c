@@ -12,6 +12,7 @@
 #include "edrdrv.h"
 
 static EDR_QUEUE* g_ThreadQueue;
+static BOOLEAN g_ThreadNotifyRegistered;
 
 static VOID EdrThreadNotify(_In_ HANDLE ProcessId, _In_ HANDLE ThreadId,
                             _In_ BOOLEAN Create)
@@ -52,9 +53,14 @@ NTSTATUS EdrThreadNotifyRegister(_In_ EDR_QUEUE* Q)
 {
     NTSTATUS status;
 
+    if (g_ThreadNotifyRegistered || g_ThreadQueue != NULL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
     g_ThreadQueue = Q;
     status = PsSetCreateThreadNotifyRoutine(EdrThreadNotify);
-    if (!NT_SUCCESS(status)) {
+    if (NT_SUCCESS(status)) {
+        g_ThreadNotifyRegistered = TRUE;
+    } else {
         g_ThreadQueue = NULL;
     }
     return status;
@@ -64,12 +70,13 @@ NTSTATUS EdrThreadNotifyUnregister(VOID)
 {
     NTSTATUS status;
 
-    if (g_ThreadQueue == NULL) {
+    if (!g_ThreadNotifyRegistered) {
         return STATUS_SUCCESS;
     }
     status = PsRemoveCreateThreadNotifyRoutine(EdrThreadNotify);
     if (NT_SUCCESS(status)) {
-        g_ThreadQueue = NULL; /* only clear ownership after success */
+        g_ThreadNotifyRegistered = FALSE;
+        g_ThreadQueue = NULL; /* successful remove drains callbacks */
     }
     return status;
 }

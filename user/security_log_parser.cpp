@@ -651,6 +651,7 @@ bool ParseSecurityLogXml(const std::wstring& xml, Event& event) {
         event.fields[field::kOperationType] = "LOGON_FAILURE";
         Put(event, data, L"TargetUserName", field::kTargetUser);
         Put(event, data, L"TargetDomainName", field::kTargetDomain);
+        Put(event, data, L"TargetUserSid", field::kTargetUserSid);
         Put(event, data, L"LogonType", field::kLogonType);
         Put(event, data, L"WorkstationName", field::kSourceWorkstation);
         Put(event, data, L"IpAddress", field::kSrcIp);

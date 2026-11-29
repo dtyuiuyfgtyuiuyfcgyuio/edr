@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
-const { loadIncidentsAsync, MAX_INCIDENT_FILE_BYTES,
+const { loadIncidentsAsync, buildGraph, filterIncidents, MAX_INCIDENT_FILE_BYTES,
     MAX_INCIDENT_RECORD_BYTES, MAX_INCIDENT_STATES } = require('./incidents');
 const { verifyFileStream, ZERO_HASH, chainHashFor, payloadHashFor } = require('./audit_chain');
 
@@ -57,8 +57,75 @@ test('async replay yields to timers while rebuilding newest states', async t => 
     assert.equal(loaded.scanned, rows.length);
     assert.equal(loaded.incidents[0].id, 'same');
     assert.equal(loaded.incidents[0].state, 'closed');
-    assert.equal(loaded.incidents[0].lastSeen100ns, 30000);
+    assert.equal(loaded.incidents[0].lastSeen100ns, '30000');
     assert.equal(loaded.incidents.length, 5);
+});
+
+test('incident lifecycle replay keeps updates, merge identity, and terminal reason', async t => {
+    const payloads = [
+        { id: 'victim', kind: 'open', lastSeen100ns: 10 },
+        { id: 'survivor', kind: 'open', lastSeen100ns: 11 },
+        { id: 'victim', kind: 'merged', reason: 'merged',
+            merged_into: 'survivor', lastSeen100ns: 12 },
+        { id: 'survivor', kind: 'update', lastSeen100ns: 13 },
+        { id: 'survivor', kind: 'incident', reason: 'shutdown',
+            lastSeen100ns: 14 },
+    ];
+    const input = fixture(t, `${payloads.map(JSON.stringify).join('\n')}\n`);
+
+    const loaded = await loadIncidentsAsync(input.dataDir);
+    const byId = new Map(loaded.incidents.map(incident => [incident.id, incident]));
+    assert.equal(loaded.integrity.status, 'legacy');
+    assert.equal(byId.get('survivor').state, 'closed');
+    assert.equal(byId.get('survivor').reason, 'shutdown');
+    assert.equal(byId.get('victim').state, 'merged');
+    assert.equal(byId.get('victim').mergedInto, 'survivor');
+    assert.equal(byId.get('victim').reason, 'merged');
+    assert.deepEqual(filterIncidents(loaded.incidents, { state: 'closed' })
+        .map(incident => incident.id), ['survivor', 'victim']);
+});
+
+test('incident and stage FILETIME values stay exact strings and sort by uint64 value', async t => {
+    const payloads = [
+        { id: 'earlier', kind: 'open', firstSeen100ns: '9007199254740991',
+            lastSeen100ns: '9007199254740992', stages: [
+                { tactic: 'first', alertCount: 1, firstSeen100ns: '9007199254740992', lastSeen100ns: '9007199254740992' },
+                { tactic: 'second', alertCount: 1, firstSeen100ns: '9007199254740993', lastSeen100ns: '9007199254740993' },
+            ] },
+        { id: 'later', kind: 'open', firstSeen100ns: '9007199254740993',
+            lastSeen100ns: '18446744073709551615' },
+    ];
+    let previous = ZERO_HASH;
+    const lines = [];
+    for (let index = 0; index < payloads.length; index += 1) {
+        const payload = payloads[index];
+        const seq = index + 1;
+        const hash = chainHashFor(seq, previous, payloadHashFor(payload));
+        lines.push(JSON.stringify({ ...payload, chain_seq: seq,
+            chain_prev: previous, chain_hash: hash }));
+        previous = hash;
+    }
+    const input = fixture(t, `${lines.join('\n')}\n`);
+    const loaded = await loadIncidentsAsync(input.dataDir);
+    assert.equal(loaded.integrity.status, 'verified');
+    assert.deepEqual(loaded.incidents.map(item => item.id), ['later', 'earlier']);
+    assert.equal(loaded.incidents[0].lastSeen100ns, '18446744073709551615');
+    assert.equal(typeof loaded.incidents[1].lastSeen100ns, 'string');
+    assert.equal(loaded.incidents[1].firstSeen100ns, '9007199254740991');
+    const graph = buildGraph(loaded.incidents[1]);
+    assert.deepEqual(graph.nodes.map(node => node.tactic), ['first', 'second']);
+    assert.equal(graph.nodes[1].firstSeen100ns, '9007199254740993');
+});
+
+test('safe-number historical incident timestamps remain readable and surface as decimal strings', async t => {
+    const historical = JSON.stringify({ id: 'safe-legacy', kind: 'open',
+        firstSeen100ns: 9007199254740991, lastSeen100ns: 9007199254740991 });
+    const input = fixture(t, `${historical}\n`);
+    const loaded = await loadIncidentsAsync(input.dataDir);
+    assert.equal(loaded.integrity.status, 'legacy');
+    assert.equal(loaded.incidents[0].firstSeen100ns, '9007199254740991');
+    assert.equal(loaded.incidents[0].lastSeen100ns, '9007199254740991');
+    assert.equal(fs.readFileSync(input.file, 'utf8'), `${historical}\n`);
 });
 
 test('async replay verifies a damaged early chain record and suppresses partial state', async t => {

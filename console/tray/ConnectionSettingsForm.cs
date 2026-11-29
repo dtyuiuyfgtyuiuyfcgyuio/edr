@@ -6,7 +6,7 @@ internal sealed class ConnectionSettingsForm : Form
     private readonly TextBox apiKeyTextBox = new();
     private readonly Label errorLabel = new();
 
-    public ConnectionSettingsForm(Uri currentAddress, string currentApiKey)
+    public ConnectionSettingsForm(string currentAddress, string currentApiKey, string? initialError = null)
     {
         Text = "连接设置";
         StartPosition = FormStartPosition.CenterParent;
@@ -19,8 +19,7 @@ internal sealed class ConnectionSettingsForm : Form
         BackColor = Color.FromArgb(247, 249, 251);
         AutoScaleMode = AutoScaleMode.Dpi;
 
-        addressTextBox.Text = currentAddress.GetLeftPart(UriPartial.Authority) +
-            currentAddress.AbsolutePath.TrimEnd('/');
+        addressTextBox.Text = currentAddress;
         addressTextBox.Dock = DockStyle.Fill;
         addressTextBox.AccessibleName = "控制台地址";
 
@@ -40,6 +39,7 @@ internal sealed class ConnectionSettingsForm : Form
         errorLabel.AutoSize = true;
         errorLabel.ForeColor = Color.FromArgb(185, 28, 28);
         errorLabel.Margin = new Padding(0, 3, 0, 0);
+        errorLabel.Text = initialError ?? string.Empty;
 
         var cancelButton = new Button
         {
@@ -132,11 +132,13 @@ internal sealed class ConnectionSettingsForm : Form
 
     private void ApplyButton_Click(object? sender, EventArgs e)
     {
-        if (!Uri.TryCreate(ConsoleAddress, UriKind.Absolute, out var uri) ||
-            (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps) ||
-            !string.IsNullOrEmpty(uri.UserInfo))
+        try
         {
-            errorLabel.Text = "请输入有效的 HTTP 或 HTTPS 地址。";
+            _ = ConsoleAddressPolicy.CreateBaseAddress(ConsoleAddress);
+        }
+        catch (ArgumentException exception)
+        {
+            errorLabel.Text = exception.Message;
             addressTextBox.Focus();
             return;
         }

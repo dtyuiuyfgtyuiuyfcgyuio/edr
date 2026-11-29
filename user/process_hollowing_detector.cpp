@@ -1,20 +1,22 @@
 /*
  * process_hollowing_detector.cpp - See process_hollowing_detector.h.
  *
- * Qualification gate: the image must be a full path (contain a backslash;
- * basename-only images from process polling are skipped so they cannot
- * false-positive), the basename must end with ".exe", and the basename must
- * be one of the protected system binary names. Scoring: +55 when the image
- * is outside the trusted system directory prefixes (outside_system_dir),
+ * Qualification gate: the image must resolve to an absolute DOS drive path
+ * using the current Windows roots; relative and device-namespace paths stay
+ * unknown. Prefer image_path (the collector's resolved full path) over image,
+ * which may only be a basename. The basename must end with ".exe" and be a
+ * protected system binary name. Scoring: +55 when the normalized image is
+ * outside the trusted system directories (outside_system_dir),
  * +25 when it sits in a user-writable location (user_writable_path), and
  * +20 when at least one of the first two fired and the parent image
  * basename is a known unusual launcher (unusual_parent; booster only, never
  * triggers alone). Capped at 100. The event is stamped only when the score
  * reaches minScore, and the same pid@lowercase-full-path key is not
  * re-stamped within the dedup window (the default suppresses duplicate
- * reports of one process from the ETW and driver sources).
+ * reports of one process from ETW and driver sources).
  */
 #include "process_hollowing_detector.h"
+#include "image_path_policy.h"
 
 #include <windows.h>
 
@@ -47,6 +49,16 @@ std::string BaseName(const std::string& value) {
                                                  : value.substr(slash + 1));
 }
 
+std::string InstanceKey(const Event& event) {
+    if (event.processStartTime100ns != 0) {
+        return std::to_string(event.pid) + "@" +
+               std::to_string(event.processStartTime100ns);
+    }
+    if (!event.processIdentity.empty())
+        return std::to_string(event.pid) + "@" + event.processIdentity;
+    return {};
+}
+
 uint64_t EventTime(const Event& event) {
     if (event.ts100ns != 0) return event.ts100ns;
     FILETIME now = {};
@@ -75,10 +87,6 @@ void EvictOldest(Map& map, size_t capacity) {
     if (oldest != map.end()) map.erase(oldest);
 }
 
-bool HasPathSeparator(const std::string& value) {
-    return value.find('\\') != std::string::npos;
-}
-
 bool IsProtectedName(const std::string& base) {
     static const std::set<std::string> names = {
         "svchost.exe", "conhost.exe", "dllhost.exe", "taskhostw.exe",
@@ -89,21 +97,6 @@ bool IsProtectedName(const std::string& base) {
     return names.count(base) != 0;
 }
 
-bool IsUnderSystemDirectory(const std::string& lowerImage) {
-    static const char* const kPrefixes[] = {
-        "c:\\windows\\system32\\", "c:/windows/system32/",
-        "c:\\windows\\syswow64\\", "c:/windows/syswow64/",
-        "c:\\windows\\winsxs\\",   "c:/windows/winsxs/"
-    };
-    for (const char* prefix : kPrefixes) {
-        const size_t length = std::strlen(prefix);
-        if (lowerImage.size() >= length &&
-            lowerImage.compare(0, length, prefix) == 0)
-            return true;
-    }
-    return false;
-}
-
 bool ContainsAny(const std::string& value,
                  std::initializer_list<const char*> needles) {
     for (const char* needle : needles) {
@@ -112,13 +105,19 @@ bool ContainsAny(const std::string& value,
     return false;
 }
 
-bool IsUserWritableLocation(const std::string& lowerImage) {
+bool IsUserWritableLocation(const std::string& lowerImage,
+                            const std::string& windowsRoot) {
     if (lowerImage.find("\\users\\") != std::string::npos &&
         ContainsAny(lowerImage, {"\\appdata\\", "\\downloads\\",
                                  "\\desktop\\"}))
         return true;
-    return ContainsAny(lowerImage, {"\\windows\\temp\\", "c:\\temp\\",
-                                    "\\programdata\\"});
+    const std::string lowerWindowsRoot = LowerAscii(windowsRoot);
+    return (!lowerWindowsRoot.empty() &&
+            lowerImage.find(lowerWindowsRoot + "\\temp\\") != std::string::npos) ||
+           (lowerImage.size() >= 8 && lowerImage[0] == 'c' &&
+            lowerImage[1] == ':' &&
+            lowerImage.compare(2, 6, "\\temp\\") == 0) ||
+           lowerImage.find("\\programdata\\") != std::string::npos;
 }
 
 bool IsSuspiciousParent(const std::string& parentBase) {
@@ -160,9 +159,13 @@ void ProcessHollowingDetector::Enrich(Event& event) {
     if (!m_enabled) return;
     if (event.pid == 0) return;
 
-    const std::string image = FieldValue(event, field::kImage);
-    if (!HasPathSeparator(image)) return;
-    const std::string base = BaseName(image);
+    const std::string eventImage = FieldValue(event, field::kImage);
+    const std::string imagePath = FieldValue(event, field::kImagePath);
+    const std::string image = imagePath.empty() ? eventImage : imagePath;
+    const ImagePathRoots roots = QueryWindowsImageRoots();
+    const ImagePathClassification path = ClassifyImagePath(image, roots);
+    if (path.kind == ImagePathKind::kUnknown) return;
+    const std::string base = BaseName(path.canonical);
     if (base.size() < 4 ||
         base.compare(base.size() - 4, 4, ".exe") != 0)
         return;
@@ -171,21 +174,22 @@ void ProcessHollowingDetector::Enrich(Event& event) {
     const uint64_t now = EventTime(event);
     PurgeExpired(now);
 
-    const std::string lowerImage = LowerAscii(image);
-    const std::string key = std::to_string(event.pid) + "@" + lowerImage;
-    if (m_keys.find(key) != m_keys.end()) return;
+    const std::string lowerImage = path.canonical;
+    const std::string key = InstanceKey(event);
+    if (!key.empty() && m_keys.find(key) != m_keys.end()) return;
 
     const std::string parentBase =
         BaseName(FieldValue(event, field::kParentImage));
 
     uint32_t score = 0;
     std::vector<std::string> reasons;
-    const bool outsideSystemDir = !IsUnderSystemDirectory(lowerImage);
+    const bool outsideSystemDir = path.kind == ImagePathKind::kOutside;
     if (outsideSystemDir) {
         score += 55;
         reasons.push_back("outside_system_dir");
     }
-    const bool userWritable = IsUserWritableLocation(lowerImage);
+    const bool userWritable = IsUserWritableLocation(lowerImage,
+                                                     roots.windowsRoot);
     if (userWritable) {
         score += 25;
         reasons.push_back("user_writable_path");
@@ -206,8 +210,10 @@ void ProcessHollowingDetector::Enrich(Event& event) {
 
     KeyState state;
     state.lastSeen100ns = now;
-    m_keys[key] = state;
-    EvictOldest(m_keys, m_stateCapacity);
+    if (!key.empty()) {
+        m_keys[key] = state;
+        EvictOldest(m_keys, m_stateCapacity);
+    }
 }
 
 } // namespace edr

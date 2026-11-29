@@ -11,6 +11,7 @@
 #include "edr_event.h"
 #include "event_bus.h"
 #include "logon_brute_force_detector.h"
+#include "rule_engine.h"
 
 namespace {
 
@@ -230,6 +231,95 @@ void TestCapacityEviction() {
     BF_CHECK(detector.StateCount() <= 2);
 }
 
+void TestProductionSustainedThresholds() {
+    edr::LogonBruteForceDetector detector(true, 300, 8192, 10, 600);
+    edr::RuleEngine engine;
+    engine.LoadFromFile(GetFileAttributesA("..\\rules\\rules.json") != INVALID_FILE_ATTRIBUTES
+        ? "..\\rules\\rules.json" : "rules\\rules.json");
+    unsigned batch = 0, sustained = 0, heavy = 0;
+    engine.SetAlertCallback([&](const edr::Alert& alert) {
+        if (alert.ruleId == "EDR-220") ++batch;
+        if (alert.ruleId == "EDR-462") ++sustained;
+        if (alert.ruleId == "EDR-463") ++heavy;
+    });
+    const auto send = [&](uint64_t seconds, const char* user) {
+        auto event = LogonFailure("192.0.2.25", user, seconds * 10000000ULL);
+        detector.Enrich(event);
+        engine.OnEvent(event);
+    };
+    for (unsigned i = 1; i <= 24; ++i) send(1000 + i, "fixture");
+    send(1025, "other-user");
+    send(1010, "fixture"); // Late event must not advance the sustained window.
+    BF_CHECK(batch == 1 && sustained == 0 && heavy == 0);
+    send(1025, "fixture");
+    BF_CHECK(batch == 1 && sustained == 1 && heavy == 0);
+    for (unsigned i = 26; i <= 49; ++i) send(1000 + i, "fixture");
+    BF_CHECK(sustained == 1 && heavy == 0);
+    send(1050, "fixture");
+    send(1051, "fixture");
+    BF_CHECK(sustained == 1 && heavy == 1);
+    for (unsigned i = 0; i < 25; ++i) send(1500 + i, "fixture");
+    BF_CHECK(sustained == 2 && heavy == 1);
+}
+
+void TestFutureTimestampDoesNotChangeExistingState() {
+    FILETIME ft{}; GetSystemTimePreciseAsFileTime(&ft);
+    const uint64_t wall = (uint64_t(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+    const auto base = wall - 60ULL * 10000000;
+    edr::LogonBruteForceDetector detector(true, 300, 128, 10, 600);
+    unsigned sustained = 0, heavy = 0;
+    for (unsigned i = 0; i < 50; ++i) {
+        if (i == 24) {
+            auto poison = LogonFailure("192.0.2.99", "fixture", wall + 86400ULL * 10000000);
+            detector.Enrich(poison);
+            BF_CHECK(!HasField(poison, edr::field::kLogonBruteWindowThreshold));
+            BF_CHECK(detector.StateCount() == 1);
+            auto late = LogonFailure("192.0.2.99", "fixture", base);
+            detector.Enrich(late);
+            BF_CHECK(!HasField(late, edr::field::kLogonBruteFailures));
+        }
+        auto event = LogonFailure("192.0.2.99", "fixture", base + i * 10000000ULL);
+        detector.Enrich(event);
+        if (HasField(event, edr::field::kLogonBruteWindowThreshold)) {
+            sustained += event.fields.at(edr::field::kLogonBruteWindowThreshold) == "25";
+            heavy += event.fields.at(edr::field::kLogonBruteWindowThreshold) == "50";
+        }
+    }
+    BF_CHECK(sustained == 1 && heavy == 1);
+}
+
+void TestIdentityPartitionsAndCaseNormalization() {
+    for (const char* partition : {edr::field::kTargetDomain, edr::field::kEndpointId, edr::field::kTargetUserSid}) {
+        edr::LogonBruteForceDetector detector(true, 300, 128, 100, 0);
+        for (unsigned i = 0; i < 26; ++i) {
+            auto event = LogonFailure(i % 2 ? "::ffff:192.0.2.99" : "192.0.2.99", "fixture", (1000ULL + i) * 10000000);
+            if (std::string(partition) == edr::field::kTargetUserSid)
+                event.fields[partition] = i % 2 ? "S-1-5-21-1-2-3-1001" : "S-1-5-21-1-2-3-1002";
+            else event.fields[partition] = i % 2 ? "a" : "b";
+            detector.Enrich(event);
+            BF_CHECK(!HasField(event, edr::field::kLogonBruteWindowThreshold));
+        }
+        BF_CHECK(detector.StateCount() == 2);
+    }
+    edr::LogonBruteForceDetector detector(true, 300, 128, 100, 0);
+    unsigned thresholds = 0;
+    for (unsigned i = 0; i < 25; ++i) {
+        auto event = LogonFailure("192.0.2.99", i % 2 ? "FIXTURE" : "fixture", (2000ULL + i) * 10000000);
+        event.fields[edr::field::kTargetDomain] = i % 2 ? "DOMAIN" : "domain";
+        detector.Enrich(event);
+        thresholds += HasField(event, edr::field::kLogonBruteWindowThreshold);
+    }
+    BF_CHECK(thresholds == 1 && detector.StateCount() == 1);
+    edr::LogonBruteForceDetector unicode(true, 300, 128, 100, 0);
+    thresholds = 0;
+    for (unsigned i = 0; i < 25; ++i) {
+        auto event = LogonFailure("192.0.2.99", i % 2 ? "J\xC3\x96RG" : "j\xC3\xB6rg", (3000ULL + i) * 10000000);
+        unicode.Enrich(event);
+        thresholds += HasField(event, edr::field::kLogonBruteWindowThreshold);
+    }
+    BF_CHECK(thresholds == 1 && unicode.StateCount() == 1);
+}
+
 } // namespace
 
 void RunLogonBruteForceDetectorTests() {
@@ -241,4 +331,7 @@ void RunLogonBruteForceDetectorTests() {
     TestDedupCooldown();
     TestWindowExpiry();
     TestCapacityEviction();
+    TestProductionSustainedThresholds();
+    TestFutureTimestampDoesNotChangeExistingState();
+    TestIdentityPartitionsAndCaseNormalization();
 }

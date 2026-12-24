@@ -218,7 +218,7 @@ private:
                 ev.fields[field::kFimSha256] = baseline.sha256;
         }
         ev.fields[field::kFimBaseline] = baseline.known ? "true" : "false";
-        if (m_bus != nullptr) m_health.RecordEventSubmitted(!m_bus->Push(ev));
+        if (m_bus != nullptr) m_health.RecordEventSubmitted(m_bus->PushDetailed(ev));
     }
 
     void Run() noexcept {

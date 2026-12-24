@@ -7,7 +7,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const cp = require('node:child_process');
-const REQUIRED_GATES = ['ctest', 'selftest', 'native', 'console', 'sigma', 'readme', 'agents', 'syslog', 'sysmon-runner', 'installer-maintenance'];
+const REQUIRED_GATES = ['ctest', 'selftest', 'native', 'console', 'sigma', 'readme', 'agents', 'agents-tests',
+    'syslog', 'sysmon-runner', 'sysmon-probe', 'installer-maintenance', 'provenance-tests'];
 const REQUIRED_ARTIFACTS = ['edr.exe', 'edr_guard.exe', 'edr_rule_lint.exe', 'edr_alert_chain_probe.exe',
     'edr_incident_chain_probe.exe', 'edr_reporter_ingest_probe.exe', 'edr_native_tests.exe', 'edr_sysmon_live_probe.exe'];
 const SOURCE = /^(?:(?:user|common|driver|cmake|config|rules|console|scripts|tests|packaging|docs)\/|(?:CMakeLists\.txt|README\.md|CODE_WIKI\.md|AGENTS\.md|CLAUDE\.md|\.gitmodules|\.gitattributes|\.gitignore|\.gitlab-ci\.yml)$|\.codex\/agents\/|\.cursor\/agents\/)/;
@@ -141,7 +142,7 @@ function createManifest({ root = path.resolve(__dirname, '..'), buildDir, tests,
         artifacts[name] = artifactRecord(file);
     }
     const commit = git(root, ['rev-parse', '--verify', 'HEAD']).trim();
-    const manifest = { schema: 'edr.build.provenance.v2', created_utc: new Date().toISOString(),
+    const manifest = { schema: 'edr.build.provenance.v2', gate_contract: 2, created_utc: new Date().toISOString(),
         source: { commit, ...source },
         build: { type: 'Release', imonitor: cache.EDR_IMONITOR, imonitor_sdk: imonitor,
             user_driver_features: cache.EDR_DRIVER_FEATURES,
@@ -160,6 +161,8 @@ function assertSourceSnapshot(manifest, root) {
 function verifyManifest(manifest, { root = path.resolve(__dirname, '..'), buildDir, driverPath, driverBuildDir } = {}) {
     if (!manifest || manifest.schema !== 'edr.build.provenance.v2') throw new Error('valid build manifest is required');
     root = path.resolve(root); buildDir = path.resolve(buildDir);
+    if (manifest.gate_contract !== 2)
+        throw new Error('legacy or unknown gate contract: rebuild before current acceptance');
     assertGates(manifest.tests, root, false);
     assertSourceSnapshot(manifest, root);
     const cache = cacheValues(buildDir);

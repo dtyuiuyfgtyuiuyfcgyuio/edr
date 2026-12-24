@@ -299,3 +299,19 @@
 - **2026-10-23 SDK 选择**：本机默认 `vcvars64.bat` 可选到头文件不完整的 SDK 28000，`windows.h` 随后因缺少 `wingdi.h` 使用户态构建失败。本阶段命令显式使用 `vcvars64.bat -vcvars_ver=14.44 10.0.22621.0`，同一 shell 内先执行 `chcp 65001` 再配置和构建；不通过删改 SDK 或补造头文件掩盖工具链选择错误。
 
 - 2026-11-14 可靠基线重现：未设UTF-8代码页的私有Ninja树将 msvc_deps_prefix 保存为乱码，改 EventBus 头后只重编一个TU，出现0xC0000005及三态回调构造器LNK2019。scripts/ci_windows.ps1现于首次configure前设置chcp65001及PowerShell UTF-8输出；必须用新树或fresh重配并全量重编，实际检查ninja -t deps。VSLANG1033不能替代代码页修正。
+
+## 2026-12-20 轮补充（审查后修正：SDK 变动、无 WDK、无 .NET SDK）
+
+- **SDK 状态已变，上文“必须选 10.0.22621.0”在本机失效**：`C:\Program Files (x86)\Windows Kits\10` 在 2026-12-13 被改动。10.0.22621.0 只剩 `ucrt`，`um`、`shared` 头文件与 `kernel32.lib` 缺失，`vcvars64.bat 10.0.22621.0` 报 “Windows SDK 10.0.22621.0: ...\include\10.0.22621.0\um not found or was incomplete”，链接报 `LNK1104 kernel32.lib`。10.0.26100.0 缺 `ucrt.lib`。**10.0.28000.0 目前对用户态是完整的**：VS 2022 BuildTools（MSVC 14.44）加 `vcvars64.bat 10.0.28000.0` 与 `-DCMAKE_SYSTEM_VERSION=10.0.28000.0` 可配置并构建。`scripts/ci_windows.ps1` 的默认 `-WindowsSdk 10.0.22621.0` 在本机不再可用，新的钉定版本待用户决定。
+- **`vswhere -latest` 现在选中 VS 2026 Build Tools 18.13**（工具集 14.52，`D:\daili\.toolchains\vs-buildtools-2026`）。按名字找 VS 2022 时用 `C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools`。
+- **本机没有 WDK**：三个 SDK 版本都没有内核头与 `ntoskrnl.lib`，`edrdrv.sys` 无法编译，CMake 报 “WDK kernel-mode SDK not fully available; skipping the 'edrdrv' driver target”。驱动侧改动在恢复 WDK 前只能做用户态的纯逻辑测试，收尾时必须标注“未编译验证”。
+- **本机没有 .NET SDK**（只有 10.0.12 运行时）：`dotnet --version` 报 “No .NET SDKs were found”，托盘的 `dotnet build` / `dotnet run` 不可用。可用的替代验证：用 VS 2022 BuildTools 的 `MSBuild\Current\Bin\Roslyn\csc.exe`，带 `-noconfig -nostdlib -nullable:enable`，引用 `C:\Program Files\dotnet\shared\Microsoft.NETCore.App\10.0.12` 与 `Microsoft.WindowsDesktop.App\10.0.12` 下的托管程序集和旧的 `obj\...\*.GlobalUsings.g.cs`，再配合既有 `EdrTray.Tests.runtimeconfig.json` 执行 `dotnet EdrTray.Tests.dll`。引用列表要排除这两个目录里的原生 DLL（`coreclr.dll`、`wpfgfx_cor3.dll` 等），否则报 CS0009。
+- **`um\fwpmu.h` 没有包含保护**：同一编译单元引入两次会重定义全部 WFP 类型与 GUID，错误形如 `fwpmu.h(24): error C2374 “FWPM_LAYER_INBOUND_IPPACKET_V4”: 重定义`。依赖它的头文件（如 `user/host_isolation_rules.h`）不能自行引入，只能约定包含方先按 `<winsock2.h>`、`<ws2tcpip.h>`、`<windows.h>`、`<initguid.h>`、`<fwpmu.h>` 的顺序引入。
+- **原生测试以 `-1073740791`（0xC0000409）退出且没有任何输出，是测试里的异常抛出了 `main`**，不是栈溢出。重定向到文件时 stdout 全缓冲，`PASS` 行在 terminate 时丢失；定位靠 `std::cerr` 输出失败行。
+- **Mimosa 写入门禁的误判面**：`git show <ref>:<源码路径> | sed ...`、带 `*.h` 通配的 `ls`、往 `.cpp`/`.json` 重定向都可能被判为“Bash 直接写源码”而拒绝。只读查看改用 `git cat-file -p <ref>:<path>` 或 `git diff`；写文件一律用 Write/Edit，不绕过。
+
+## 2026-12-20 构建与回归
+
+- 默认 SDK 22621 目录存在仍可能缺 Windows.h 和 kernel32.lib。核对实际文件，本轮用 28000 的 x64 vcvars 与 CMake SYSTEM_VERSION 配套，WDK 26100 的 km 头和导入库缺失时只报告用户态结果。
+- CI 的 JUnit 输出需 CTest 3.21 以上。普通门禁允许原生响应通道、隔离 ACL 两项因权限跳过，仍要求存在。严格门禁要求全部通过。Node 父测试会单列为 testsuite，不能仅按 testcase 数对比控制台汇总。
+- 受控隔离测试使用独占的新目录，避免复用 PID 时读入旧 segments 元数据。回归后核对 Ninja 增量重编，尤其是共享响应和事件头。

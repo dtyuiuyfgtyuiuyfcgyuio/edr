@@ -189,11 +189,12 @@ begin
   end;
 end;
 
-function InitializeUninstall: Boolean;
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Error: String;
 begin
+  { Inno calls InitializeUninstall before displaying the confirmation dialog. }
+  if CurUninstallStep <> usUninstall then Exit;
   Error := InvokeSetupAction('Uninstall', ExpandConstant('{app}\installer\setup.ps1'), '');
-  Result := Error = '';
-  if not Result then SuppressibleMsgBox(Error, mbError, MB_OK, IDOK);
+  if Error <> '' then RaiseException(Error);
 end;

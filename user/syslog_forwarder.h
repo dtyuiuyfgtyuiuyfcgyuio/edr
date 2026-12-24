@@ -9,6 +9,7 @@
 #ifndef EDR_SYSLOG_FORWARDER_H
 #define EDR_SYSLOG_FORWARDER_H
 
+#include <chrono>
 #include <cstdint>
 #include <condition_variable>
 #include <deque>
@@ -31,6 +32,7 @@ public:
         uint64_t sent = 0;
         uint64_t failed = 0;
         uint64_t dropped = 0;
+        uint64_t abandonedOnStop = 0; // Included in dropped.
         uint64_t rejected = 0;
         uint64_t startFailures = 0;
         int lastError = 0;
@@ -52,7 +54,7 @@ public:
     ~SyslogForwarder();
 
     bool Start();
-    void Stop();
+    void Stop(std::chrono::milliseconds drainBudget = std::chrono::seconds(2));
     bool Enqueue(const std::string& severity, const std::string& ruleId,
                  const std::string& message);
     Stats GetStatsSnapshot() const;
@@ -69,6 +71,7 @@ public:
 
 private:
     void WorkerLoop();
+    std::chrono::steady_clock::time_point m_drainDeadline{};
 
     std::string m_host;
     uint16_t m_port;

@@ -234,7 +234,7 @@ function Remove-EdrMaintenanceSnapshot([string]$Root) {
     Remove-Item -LiteralPath $Root -Recurse -Force -ErrorAction Stop
 }
 
-function Restore-EdrMaintenance([string]$ApplicationDir, [string]$StateDir) {
+function Restore-EdrMaintenance([string]$ApplicationDir, [string]$StateDir, [switch]$StartupRecovery) {
     $root = Get-EdrMaintenanceRoot $StateDir
     Assert-EdrLocalPath $root
     $journalFile = Join-Path $root 'journal.json'
@@ -245,6 +245,9 @@ function Restore-EdrMaintenance([string]$ApplicationDir, [string]$StateDir) {
     $journal = Get-Content -LiteralPath $journalFile -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($journal.version -ne 1 -or $journal.app_dir -ine [IO.Path]::GetFullPath($ApplicationDir) -or
         $journal.data_dir -ine [IO.Path]::GetFullPath($StateDir) -or [bool]$journal.staging -ne [bool]$StageOnly) { throw 'Maintenance journal belongs to a different deployment.' }
+    # A deliberate WDM maintenance reboot awaits takeover or explicit Rollback.
+    if ($StartupRecovery -and $journal.operation -eq 'wdm_maintenance_reboot' -and
+        $journal.phase -eq 'awaiting_reboot') { return }
     if ($journal.phase -eq 'committed') { Remove-EdrMaintenanceSnapshot $root; return }
     if ($journal.phase -eq 'preparing') { Remove-EdrMaintenanceSnapshot $root; return }
     if ($journal.phase -eq 'stopping' -or $journal.phase -eq 'uninstalling' -or $journal.phase -eq 'awaiting_reboot') {
@@ -305,7 +308,7 @@ function Restore-EdrMaintenance([string]$ApplicationDir, [string]$StateDir) {
     Remove-EdrMaintenanceSnapshot $root
 }
 
-function Consume-EdrPreparedRebootSnapshot([string]$ApplicationDir, [string]$StateDir) {
+function Get-EdrPreparedRebootSnapshot([string]$ApplicationDir, [string]$StateDir) {
     $root = Get-EdrMaintenanceRoot $StateDir
     Assert-EdrLocalPath $root
     $journalFile = Join-Path $root 'journal.json'
@@ -322,9 +325,7 @@ function Consume-EdrPreparedRebootSnapshot([string]$ApplicationDir, [string]$Sta
             throw 'The loaded WDM driver requires maintenance reboot before replacement or removal.'
         }
     }
-    $savedSystem = $journal.system
-    Remove-EdrMaintenanceSnapshot $root
-    return $savedSystem
+    return $journal
 }
 
 function New-EdrMaintenanceRootDirectory([string]$Root) {
@@ -361,18 +362,21 @@ function Backup-EdrMaintenanceStateFiles([string]$Root, [string]$StateDir) {
 }
 
 function Start-EdrUninstallMaintenance([string]$ApplicationDir, [string]$StateDir) {
-    $preparedSystem = Consume-EdrPreparedRebootSnapshot $ApplicationDir $StateDir
-    Restore-EdrMaintenance $ApplicationDir $StateDir
+    $prepared = Get-EdrPreparedRebootSnapshot $ApplicationDir $StateDir
+    if (-not $prepared) { Restore-EdrMaintenance $ApplicationDir $StateDir }
     $null = Read-EdrMarker $StateDir $ApplicationDir
     $snapshot = Get-EdrMaintenanceSystemSnapshot $ApplicationDir $StateDir
-    if ($preparedSystem) { $snapshot = $preparedSystem }
+    if ($prepared) { $snapshot = $prepared.system }
     $root = Get-EdrMaintenanceRoot $StateDir
-    New-EdrMaintenanceRootDirectory $root
-    Write-EdrMaintenanceJournal $root ([ordered]@{version=1;operation='uninstall';phase='preparing';app_dir=[IO.Path]::GetFullPath($ApplicationDir);data_dir=[IO.Path]::GetFullPath($StateDir);staging=[bool]$StageOnly})
-    $stateFiles = @(Backup-EdrMaintenanceStateFiles $root $StateDir)
+    if (-not $prepared) {
+        New-EdrMaintenanceRootDirectory $root
+        Write-EdrMaintenanceJournal $root ([ordered]@{version=1;operation='uninstall';phase='preparing';app_dir=[IO.Path]::GetFullPath($ApplicationDir);data_dir=[IO.Path]::GetFullPath($StateDir);staging=[bool]$StageOnly})
+    }
+    if ($prepared) { $stateFiles = @($prepared.state_files) }
+    else { $stateFiles = @(Backup-EdrMaintenanceStateFiles $root $StateDir) }
     $journal = [ordered]@{version=1;operation='uninstall';phase='uninstalling';app_dir=[IO.Path]::GetFullPath($ApplicationDir);data_dir=[IO.Path]::GetFullPath($StateDir);staging=[bool]$StageOnly;had_marker=(Test-Path -LiteralPath (Join-Path $StateDir 'installation.json'));old_files=@();new_files=@();state_files=$stateFiles;system=$snapshot}
     Write-EdrMaintenanceJournal $root $journal
-    Set-EdrMaintenanceRecoveryTask $root $false
+    if (-not $prepared) { Set-EdrMaintenanceRecoveryTask $root $false }
 }
 
 function Start-EdrWdmMaintenanceReboot([string]$ApplicationDir, [string]$StateDir) {
@@ -401,14 +405,16 @@ function Start-EdrWdmMaintenanceReboot([string]$ApplicationDir, [string]$StateDi
 }
 
 function Start-EdrMaintenance([string]$ApplicationDir, [string]$StateDir, [string]$IncomingManifest) {
-    $preparedSystem = Consume-EdrPreparedRebootSnapshot $ApplicationDir $StateDir
-    Restore-EdrMaintenance $ApplicationDir $StateDir
+    $prepared = Get-EdrPreparedRebootSnapshot $ApplicationDir $StateDir
+    if (-not $prepared) { Restore-EdrMaintenance $ApplicationDir $StateDir }
     $installed = Read-EdrMarker $StateDir $ApplicationDir
     $snapshot = Get-EdrMaintenanceSystemSnapshot $ApplicationDir $StateDir
-    if ($preparedSystem) { $snapshot = $preparedSystem }
+    if ($prepared) { $snapshot = $prepared.system }
     $root = Get-EdrMaintenanceRoot $StateDir
-    New-EdrMaintenanceRootDirectory $root
-    Write-EdrMaintenanceJournal $root ([ordered]@{version=1;operation='install';phase='preparing';app_dir=[IO.Path]::GetFullPath($ApplicationDir);data_dir=[IO.Path]::GetFullPath($StateDir);staging=[bool]$StageOnly})
+    if (-not $prepared) {
+        New-EdrMaintenanceRootDirectory $root
+        Write-EdrMaintenanceJournal $root ([ordered]@{version=1;operation='install';phase='preparing';app_dir=[IO.Path]::GetFullPath($ApplicationDir);data_dir=[IO.Path]::GetFullPath($StateDir);staging=[bool]$StageOnly})
+    }
     $oldFiles = @(Get-EdrMaintenanceInventory $ApplicationDir (Join-Path $ApplicationDir 'payload-manifest.json'))
     if (Test-Path -LiteralPath (Join-Path $ApplicationDir 'payload-manifest.json')) {
         $oldFiles += [pscustomobject]@{path='payload-manifest.json';sha256=(Get-FileHash (Join-Path $ApplicationDir 'payload-manifest.json')).Hash.ToLowerInvariant()}
@@ -444,8 +450,9 @@ function Start-EdrMaintenance([string]$ApplicationDir, [string]$StateDir, [strin
     $oldFiles = @($oldFiles | Where-Object { Test-Path -LiteralPath (Resolve-EdrMaintenanceFile (Join-Path $root 'payload') $_.path) -PathType Leaf })
     if ($IncomingManifest) { Copy-Item -LiteralPath $IncomingManifest -Destination (Join-Path $root 'incoming-manifest.json') }
     if ($DriverFile) { Copy-Item -LiteralPath $DriverFile -Destination (Join-Path $root 'incoming-driver.sys') }
-    $stateFiles = @(Backup-EdrMaintenanceStateFiles $root $StateDir)
+    if ($prepared) { $stateFiles = @($prepared.state_files) }
+    else { $stateFiles = @(Backup-EdrMaintenanceStateFiles $root $StateDir) }
     $journal = [ordered]@{version=1;operation='install';phase='prepared';app_dir=[IO.Path]::GetFullPath($ApplicationDir);data_dir=[IO.Path]::GetFullPath($StateDir);staging=[bool]$StageOnly;had_marker=(Test-Path -LiteralPath (Join-Path $StateDir 'installation.json'));old_files=$oldFiles;new_files=$newFiles;state_files=$stateFiles;system=$snapshot}
     Write-EdrMaintenanceJournal $root $journal
-    Set-EdrMaintenanceRecoveryTask $root $false
+    if (-not $prepared) { Set-EdrMaintenanceRecoveryTask $root $false }
 }

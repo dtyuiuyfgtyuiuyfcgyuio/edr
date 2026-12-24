@@ -103,14 +103,10 @@ reason from it. The chain has no external trusted anchor — anyone with write
 access to the JSONL can recompute or truncate it — so `edr_audit_chain_verify`
 is the only check available, and it only proves internal consistency.
 
-**`/api/incidents` pagination is inverted.** Incidents are sorted newest-first
-(`incidents.js:194`) but the route slices from the tail without reversing
-(`server.js:2022-2023`), so `offset=0` returns the **oldest** page. `/api/alerts`
-does reverse and behaves the conventional way. `edr_list_incidents` returns a
-`paginationNote` saying so rather than papering over it.
+**Incident pagination** starts with the newest records at offset 0, as does the alerts list.
 
-**`/api/process-tree` takes no parameters** and returns every root unfiltered.
-`edr_process_tree` filters by `source_id` client-side and says so in its `note`.
+**`/api/process-tree` supports an optional max_nodes budget** and returns a root array with at most 64 levels. The X-EDR-Tree-Truncated header reports omitted nodes independently of inventory eviction.
+`edr_process_tree` filters by `source_id` client-side. The node limit includes descendants across all roots. Output is clipped at 64 levels and any omission sets `truncated`.
 
 **`exactKeys` routes reject unknown query parameters.** `/api/rules/coverage*`,
 `/api/evidence`, `/api/audit/chain/verify` and others answer 400 for extra keys.

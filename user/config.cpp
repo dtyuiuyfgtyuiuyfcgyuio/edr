@@ -7,6 +7,7 @@
 #include <cmath>
 #include <limits>
 #include <sstream>
+#include <set>
 #include <utility>
 
 #include "json_lite.h"
@@ -163,7 +164,27 @@ static std::string BrowserExtensionAllowlistEntry(
     return entry;
 }
 
-static void ApplyValue(const jsonlite::Value& root, Config& cfg) {
+// Record the keys actually understood by this parser, including compatibility
+// aliases. A separate schema list would drift from the typed readers below.
+class ConfigRoot {
+public:
+    explicit ConfigRoot(const jsonlite::Value& source) : source_(source) {}
+    const jsonlite::Value* find(const char* name) {
+        const auto* value = source_.find(name);
+        if (value) consumed_.insert(name);
+        return value;
+    }
+    void RequireKnownKeys() const {
+        for (const auto& entry : source_.object)
+            if (consumed_.count(entry.first) == 0)
+                throw jsonlite::ParseError("unknown top-level config key '" + entry.first + "'");
+    }
+private:
+    const jsonlite::Value& source_;
+    std::set<std::string> consumed_;
+};
+
+static void ApplyValue(ConfigRoot& root, Config& cfg) {
     using jsonlite::Value;
     if (const Value* replay = root.find("event_log_replay")) {
         if (replay->type != jsonlite::Type::Object)
@@ -4767,7 +4788,7 @@ static void ApplyValue(const jsonlite::Value& root, Config& cfg) {
                 *capacity, "port_scan.state_capacity", 256, 65536);
         if (const Value* ports = v->find("min_distinct_ports"))
             cfg.portScanMinDistinctPorts = BoundedUInt(
-                *ports, "port_scan.min_distinct_ports", 5, 1024);
+                *ports, "port_scan.min_distinct_ports", 5, kPortScanMaxPortsPerDest);
     }
     if (const Value* v = root.find("enable_hooks_injection")) {
         cfg.enableHooksInjection = Boolean(*v, "enable_hooks_injection");
@@ -5242,7 +5263,7 @@ static void ApplyValue(const jsonlite::Value& root, Config& cfg) {
     }
 }
 
-bool LoadConfigFile(const std::string& path, Config& cfg, std::string& err) {
+static bool ReadConfig(const std::string& path, Config& cfg, std::string& err, bool triage) {
     std::ifstream in(path, std::ios::binary);
     if (!in) {
         err = "config file not found: " + path;
@@ -5257,13 +5278,23 @@ bool LoadConfigFile(const std::string& path, Config& cfg, std::string& err) {
             return false;
         }
         Config candidate = cfg;
-        ApplyValue(root, candidate);
+        ConfigRoot parsed(root);
+        ApplyValue(parsed, candidate);
+        if (!triage) parsed.RequireKnownKeys();
         cfg = std::move(candidate);
     } catch (const jsonlite::ParseError& e) {
         err = e.what();
         return false;
     }
     return true;
+}
+
+bool LoadConfigFile(const std::string& path, Config& cfg, std::string& err) {
+    return ReadConfig(path, cfg, err, false);
+}
+
+bool LoadTriageConfigFile(const std::string& path, Config& cfg, std::string& err) {
+    return ReadConfig(path, cfg, err, true);
 }
 
 } // namespace edr

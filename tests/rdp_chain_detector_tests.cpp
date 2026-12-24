@@ -53,6 +53,17 @@ edr::Event RdpSession(const std::string& action, const std::string& user,
 }
 
 void TestThresholdAndVerdict() {
+    {
+        edr::RdpChainDetector isolated(true, 600, 4096, 2);
+        for (const auto* ip : {"", "-", "invalid", "2001:db8::1", "2001:db8:0:0:0:0:0:1"}) {
+            auto ev = RdpSession("logon", "fixture", "DOMAIN", ip, 1000000000ULL);
+            isolated.Enrich(ev);
+            RC_CHECK(!ev.fields.count(edr::field::kRdpChainScore));
+        }
+        auto second = RdpSession("logon", "fixture", "DOMAIN", "192.0.2.99", 1000000001ULL);
+        isolated.Enrich(second);
+        RC_CHECK(second.fields.at(edr::field::kRdpChainCount) == "2");
+    }
     edr::RdpChainDetector detector(true, 600, 4096, 1);
     const uint64_t base = 1000000000ULL;
     const std::string user = "alice";

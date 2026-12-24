@@ -814,7 +814,8 @@ public:
               enrichWithCanary || enrichWithHookPersist ||
               enrichWithFirewallTamper || enrichWithScheduledTask ||
               enrichWithTaskAbuse || enrichWithMasquerade ||
-               enrichWithPpidSpoof || enrichWithNetDiscovery ||
+               enrichWithPpidSpoof || enrichWithNetDiscovery || enrichWithHostProfile ||
+               enrichWithSvcPathAbuse || enrichWithServiceDllHijack ||
                enrichWithPrivateKey || enrichWithAccessibilityHijack ||
                      enrichWithAclAbuse || enrichWithAmsiBypass || enrichWithAppInitDll || enrichWithAsRepRoast || enrichWithBootProvider || enrichWithCertAbuse || enrichWithCorProfiler || enrichWithCredFileHunt || enrichWithDcsync || enrichWithDevUtilProxy || enrichWithDiskWipe || enrichWithAvTamper || enrichWithTimestomp || enrichWithObfuscation ||
             enrichWithLsassDump || enrichWithShadowCopy ||
@@ -1225,7 +1226,7 @@ private:
     }
 };
 
-ICollector* CreateDriverCollector();
+ICollector* CreateDriverCollector(std::function<bool()> publish);
 ICollector* CreateFileFallbackCollector(std::vector<std::string> dirs);
 ICollector* CreateNetFallbackCollector(uint32_t pollMs);
 ICollector* CreateNetEtwCollector(bool udpEnabled);
@@ -2198,6 +2199,8 @@ public:
                         if (!cfg.responseEnableProcessTermination ||
                             !server->ExecuteTerminate(request, result)) {
                             result.status = "unavailable";
+                            result.auditWritten = false;
+                            result.auditSkipped = true;
                         }
                         return result;
                     },
@@ -2207,6 +2210,8 @@ public:
                             !cfg.autoResponseEnableDeleteFile ||
                             !server->ExecuteDeleteFile(request, result)) {
                             result.status = "unavailable";
+                            result.auditWritten = false;
+                            result.auditSkipped = true;
                         }
                         return result;
                     },
@@ -3882,6 +3887,8 @@ public:
          * collector starts. A later plain-pointer write would race OnEvent. */
         if (cfg.enableProcessTreeEnrich) {
             m_processTree = std::make_unique<ProcessTreeBuilder>();
+            if (!cfg.selftest && !m_processTree->SeedInventory())
+                std::fprintf(stderr, "[edr] startup process inventory is incomplete\n");
             m_dispatch.processTree = m_processTree.get();
             std::fprintf(stderr, "[edr] process tree builder ready (max_depth=%lu, prune_age=%llu ms)\n",
                 (unsigned long)cfg.processTreeMaxDepth,
@@ -3947,13 +3954,28 @@ public:
                 cfg.sysmonMaxXmlBytes, cfg.fileReputationEnable,
                 cfg.fileReputationMaxBytes,
                 cfg.fileReputationCacheOnlyTrust, replayOptions));
+        bool driverOwnsPolicy = false;
         if (!iMonitorStarted) {
             bool etwStarted = cfg.enableProcEtw &&
                 StartCollector("process ETW", CreateProcEtwCollector(cfg.procEtwFullImage, cfg.procEtwUserSid));
             if (!etwStarted && cfg.enableProcPoll)
                 StartCollector("process polling", CreateProcPollCollector(cfg.procEtwFullImage));
-            if (cfg.enableDriverCollector)
-                StartCollector("driver", CreateDriverCollector());
+            if (cfg.enableDriverCollector) {
+                // Capture only policy inputs; never copy credentials into the worker.
+                auto policy = std::make_shared<Config>();
+                policy->driverEnableBlock = cfg.driverEnableBlock;
+                policy->driverEnableFile = cfg.driverEnableFile;
+                policy->driverEnableNet = cfg.driverEnableNet;
+                policy->driverEnableObjectHandle = cfg.driverEnableObjectHandle;
+                policy->driverBlockFilePaths = cfg.driverBlockFilePaths;
+                policy->driverNetRules = cfg.driverNetRules;
+                driverOwnsPolicy = StartCollector("driver", CreateDriverCollector([policy] {
+                    std::string reason;
+                    if (PublishDriverPolicy(*policy, reason)) return true;
+                    std::fprintf(stderr, "[edr] driver policy unconfirmed: %s\n", reason.c_str());
+                    return false;
+                }));
+            }
             if (cfg.enableFileFallback)
                 StartCollector("file fallback", CreateFileFallbackCollector(cfg.watchDirs));
             if (cfg.enableNetFallback)
@@ -3971,8 +3993,8 @@ public:
         /* Driver policy push is independent of iMonitor: publish whenever
          * the driver could enforce anything. Failure is degraded (reported,
          * never claims BLOCK readiness). */
-        if (cfg.enableDriverCollector || cfg.driverEnableFile ||
-            cfg.driverEnableNet || cfg.driverEnableBlock) {
+        if (!driverOwnsPolicy && (cfg.enableDriverCollector || cfg.driverEnableFile ||
+            cfg.driverEnableNet || cfg.driverEnableBlock)) {
             std::string perr;
             if (!PublishDriverPolicy(cfg, perr)) {
                 std::fprintf(stderr, "[edr] driver policy: %s\n",
@@ -4252,11 +4274,29 @@ if (cfg.enablePrivilegeEsc)
         if (m_autoResponder) m_autoResponder->Stop(); /* drain + join */
         m_amsi->Shutdown();
         m_alerter->Close();
-        if (m_reporter) {
-            m_reporter->Stop();
+        const auto stopReporter = [](const char* name, Reporter* reporter) {
+            if (!reporter) return;
+            reporter->Stop();
+            const auto stats = reporter->GetDeliveryStats();
+            std::fprintf(stderr, "[edr] %s stopped: accepted=%llu rejected=%llu "
+                "unconfirmed=%zu spool=%s dropped=%llu\n", name,
+                static_cast<unsigned long long>(stats.succeeded),
+                static_cast<unsigned long long>(stats.rejected), reporter->QueuedCount(),
+                reporter->GetSpoolStatus().c_str(),
+                static_cast<unsigned long long>(reporter->DroppedCount()));
+        };
+        stopReporter("alerts", m_reporter.get());
+        stopReporter("events", m_eventReporter.get());
+        if (m_syslogForwarder) {
+            m_syslogForwarder->Stop();
+            const auto stats = m_syslogForwarder->GetStatsSnapshot();
+            std::fprintf(stderr, "[edr] syslog stopped: sent=%llu failed=%llu "
+                "dropped=%llu abandoned_on_stop=%llu\n",
+                static_cast<unsigned long long>(stats.sent),
+                static_cast<unsigned long long>(stats.failed),
+                static_cast<unsigned long long>(stats.dropped),
+                static_cast<unsigned long long>(stats.abandonedOnStop));
         }
-        if (m_eventReporter) m_eventReporter->Stop();
-        if (m_syslogForwarder) m_syslogForwarder->Stop();
         if (m_responseServer) m_responseServer->Stop();
         m_hostIsolation.reset();
         m_processTree.reset();
@@ -4824,7 +4864,7 @@ int wmain(int argc, wchar_t** argv) {
             return 1;
         }
         std::string configError;
-        if (!LoadConfigFile(opt.configPath, cfg, configError)) {
+        if (!LoadTriageConfigFile(opt.configPath, cfg, configError)) {
             std::fprintf(stderr, "[triage] config load failed: %s\n", configError.c_str());
             return 1;
         }

@@ -302,6 +302,16 @@ bool AuthorizedPipeClient(HANDLE pipe) {
     return authorized;
 }
 
+std::string ActionFacts(const ResponseActionResult& r) {
+    return ",\"threads_observed\":" + std::to_string(r.threadsObserved) +
+        ",\"threads_succeeded\":" + std::to_string(r.threadsSucceeded) +
+        ",\"threads_failed\":" + std::to_string(r.threadsFailed) +
+        ",\"threads_exited\":" + std::to_string(r.threadsExited) +
+        ",\"threads_rollback_failed\":" + std::to_string(r.threadsRollbackFailed) +
+        ",\"isolation_requested\":" + (r.isolationRequested ? "true" : "false") +
+        ",\"isolation_succeeded\":" + (r.isolationSucceeded ? "true" : "false");
+}
+
 std::string JsonResponse(bool ok, const std::string& mode,
                          const std::string& status,
                          const std::string& requestId = {},
@@ -318,7 +328,8 @@ std::string JsonResponse(bool ok, const std::string& mode,
                          bool treeTruncated = false,
                          bool snapshotAttempted = false,
                          bool snapshotCaptured = false,
-                         const std::string& evidencePath = {}) {
+                         const std::string& evidencePath = {},
+                         const ResponseActionResult* details = nullptr) {
     std::string treeCounters;
     if (treeRequested) {
         treeCounters = ",\"children_terminated\":" +
@@ -350,7 +361,8 @@ std::string JsonResponse(bool ok, const std::string& mode,
         ",\"exit_observed\":" + (exited ? "true" : "false") +
         ",\"win32_error\":" + std::to_string(win32Error) +
         (requestId.empty() ? "" : ",\"requestId\":\"" +
-            jsonlite::escape(requestId) + "\"") + treeCounters + evidenceFields + "}";
+            jsonlite::escape(requestId) + "\"") + treeCounters + evidenceFields +
+        (details ? ActionFacts(*details) : "") + "}";
 }
 
 std::string JsonQuarantineResponse(const QuarantineResult& result) {
@@ -446,7 +458,7 @@ std::string JsonSuspendResponse(const ResponseActionResult& result) {
         ",\"effective_mode\":\"" + jsonlite::escape(result.effectiveMode) +
         "\",\"status\":\"" + jsonlite::escape(result.status) +
         "\",\"requestId\":\"" + jsonlite::escape(result.requestId) + "\"" +
-        ",\"win32_error\":" + std::to_string(result.win32Error) + "}";
+        ",\"win32_error\":" + std::to_string(result.win32Error) + ActionFacts(result) + "}";
 }
 
 bool LoadResponseCommandKey(const std::string& path,
@@ -565,7 +577,7 @@ bool ParseResponseRequest(const std::string& payload, uint64_t nowFileTime,
         const auto* timestamp = Required(root, "timestamp", jsonlite::Type::String, error);
         const auto* action = Required(root, "action", jsonlite::Type::String, error);
         if (!version || !id || !timestamp || !action) return false;
-        if (version->number != 1 || !ValidRequestId(id->str)) {
+        if ((version->number != 1 && version->number != 2) || !ValidRequestId(id->str)) {
             error = "invalid version or requestId"; return false;
         }
         uint64_t requestTime = 0;
@@ -575,6 +587,16 @@ bool ParseResponseRequest(const std::string& payload, uint64_t nowFileTime,
         uint64_t difference = requestTime > nowFileTime ? requestTime - nowFileTime : nowFileTime - requestTime;
         if (difference > 60ULL * 10000000ULL) { error = "timestamp is outside the 60 second window"; return false; }
         ResponseRequest candidate;
+        if (version->number == 2) {
+            const auto* mode = Required(root, "expected_mode", jsonlite::Type::String, error);
+            if (!mode) return false;
+            if (mode->str == "real") candidate.expectedMode = ResponseRequest::Mode::Real;
+            else if (mode->str == "dry_run") candidate.expectedMode = ResponseRequest::Mode::DryRun;
+            else { error = "invalid expected_mode"; return false; }
+            // Only remove the validated envelope field. All action-specific key
+            // allowlists below remain strict, including v1's lack of this field.
+            root.object.erase("expected_mode");
+        }
         candidate.requestId = id->str;
         candidate.timestamp = timestamp->str;
         if (action->str == "readiness") {
@@ -890,6 +912,14 @@ bool ParseResponseRequest(const std::string& payload, uint64_t nowFileTime,
             candidate.kind = ResponseRequest::Kind::TriageFile;
             candidate.path = path->str;
         } else { error = "unsupported action"; return false; }
+        if (version->number == 2) {
+            using Kind = ResponseRequest::Kind;
+            if (candidate.kind != Kind::Terminate && candidate.kind != Kind::Suspend &&
+                candidate.kind != Kind::Resume && candidate.kind != Kind::DeleteFile &&
+                candidate.kind != Kind::Quarantine && candidate.kind != Kind::RestoreQuarantine) {
+                error = "action does not support expected_mode"; return false;
+            }
+        }
         request = std::move(candidate);
         return true;
     } catch (const std::exception& exception) {
@@ -1442,7 +1472,7 @@ bool ResponseAuditLedger::Outcome(const ResponseActionResult& result,
         jsonlite::escape(result.status) + "\",\"termination_requested\":" +
         (result.terminationRequested ? "true" : "false") +
         ",\"exit_observed\":" + (result.exitObserved ? "true" : "false") +
-        ",\"win32_error\":" + std::to_string(result.win32Error) +
+        ",\"win32_error\":" + std::to_string(result.win32Error) + ActionFacts(result) +
         (result.treeRequested
             ? ",\"children_terminated\":" + std::to_string(result.childrenTerminated) +
                 ",\"children_skipped\":" + std::to_string(result.childrenSkipped) +
@@ -1517,7 +1547,7 @@ bool ResponseAuditLedger::OutcomeAction(const ResponseActionResult& result,
         "\"requestId\":\"" + jsonlite::escape(pendingRequestId_) + "\"," +
         std::string("\"effective_mode\":\"real\",\"status\":\"") +
         jsonlite::escape(result.status) + "\",\"win32_error\":" +
-        std::to_string(result.win32Error) + "}";
+        std::to_string(result.win32Error) + ActionFacts(result) + "}";
     std::string payloadHash; try{ auto pv=jsonlite::parse(base); payloadHash=Sha256HexLedger(StableJsonLedger(pv)); }catch(...){ payloadHash=Sha256HexLedger(base); }
     uint64_t seq=auditChainSeq_+1; std::string prev=auditChainPrev_; std::string ch=ChainHashForLedger(seq,prev,payloadHash);
     std::string line = base.substr(0,base.size()-1)+",\"chain_seq\":"+std::to_string(seq)+",\"chain_prev\":\""+prev+"\",\"chain_hash\":\""+ch+"\"}\r\n";
@@ -1968,7 +1998,22 @@ void ResponseAuditLedger::CloseLocked() {
     auditChainSeq_=0; auditChainPrev_=std::string(64,'0');
 }
 
-struct ResponseServer::Impl {
+bool ResponseModes::AcceptsMode(const ResponseRequest& request, bool& actualReal) const {
+    using Kind = ResponseRequest::Kind;
+    switch (request.kind) {
+        case Kind::Terminate: actualReal = realTermination; break;
+        case Kind::Quarantine:
+        case Kind::RestoreQuarantine: actualReal = realQuarantine; break;
+        case Kind::DeleteFile: actualReal = realDeleteFile; break;
+        case Kind::Suspend: actualReal = realSuspend; break;
+        case Kind::Resume: actualReal = realResume; break;
+        default: return request.expectedMode == ResponseRequest::Mode::Legacy;
+    }
+    // A legacy client has no way to prove it requested real execution.
+    return actualReal == (request.expectedMode == ResponseRequest::Mode::Real);
+}
+
+struct ResponseServer::Impl : ResponseModes {
     enum ListenerState : uint32_t { Stopped = 0, Starting = 1, Listening = 2, Failed = 3 };
     HANDLE pipe = INVALID_HANDLE_VALUE;
     HANDLE stopEvent = nullptr;
@@ -1989,11 +2034,6 @@ struct ResponseServer::Impl {
     std::unique_ptr<ResponseActionExecutor> executor;
     std::unique_ptr<QuarantineExecutor> quarantineExecutor;
     std::mutex executeMutex; /* serializes executor calls (shared ledger) */
-    bool realTermination = false;
-    bool realQuarantine = false;
-    bool realDeleteFile = false;
-    bool realSuspend = false;
-    bool realResume = false;
     ResponseFileIdentity selfIdentity;
     std::wstring selfBase;
     IsolationHandler isolationHandler;
@@ -2034,6 +2074,15 @@ struct ResponseServer::Impl {
         if (!ParseResponseRequest(payload, ticks, GetCurrentProcessId(), request, error)) {
             Send(pipe, JsonResponse(false, realTermination ? "real" : "dry_run", "rejected")); return;
         }
+        bool actualReal = false;
+        if (!AcceptsMode(request, actualReal)) {
+            std::string reply = JsonResponse(false, actualReal ? "real" : "dry_run",
+                                             "mode_mismatch", request.requestId);
+            reply.pop_back();
+            reply += ",\"executed\":false}";
+            Send(pipe, reply);
+            return;
+        }
         if (request.kind == ResponseRequest::Kind::Readiness) {
             IsolationHandler readyIsolationHandler;
             IsolationStatusHandler readyStatusHandler;
@@ -2045,7 +2094,7 @@ struct ResponseServer::Impl {
             std::string response = JsonResponse(true, realTermination ? "real" : "dry_run",
                                                 "ready", request.requestId);
             response.pop_back();
-            response += ",\"capabilities\":{\"terminate\":\"";
+            response += ",\"expected_mode_version\":2,\"capabilities\":{\"terminate\":\"";
             response += realTermination ? "real" : "dry_run";
             response += "\",\"quarantine\":\"";
             response += realQuarantine ? "real" : "dry_run";
@@ -2375,13 +2424,13 @@ struct ResponseServer::Impl {
             (result.status == "terminated" || result.status == "termination_pending" ||
              result.status == "tree_terminated" || result.status == "partial_tree");
         Send(pipe, JsonResponse(ok, "real",
-            result.auditWritten ? result.status : "audit_failed", result.requestId,
+            (result.auditWritten || result.auditSkipped) ? result.status : "audit_failed", result.requestId,
             result.terminationRequested, result.exitObserved, result.win32Error,
             result.childrenTerminated, result.childrenSkipped, result.childrenFailed,
             result.treeRequested, result.treePlanned, result.treeDescendants,
             result.treeDepth, result.treeSuspended, result.treeTruncated,
             result.snapshotAttempted, result.snapshotCaptured,
-            result.evidencePath));
+            result.evidencePath, &result));
     }
 
     void Run() {

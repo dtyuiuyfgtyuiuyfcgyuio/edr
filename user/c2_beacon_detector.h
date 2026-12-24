@@ -23,6 +23,8 @@
 
 #include "edr_event.h"
 #include "event_bus.h"
+#include <map>
+#include <set>
 
 namespace edr {
 
@@ -42,8 +44,7 @@ public:
 
 private:
     struct EndpointInfo {
-        uint32_t count = 0;
-        uint64_t lastSeen100ns = 0;
+        std::multiset<uint64_t> times;
     };
 
     struct KeyState {
@@ -55,6 +56,7 @@ private:
     void PurgeExpired(uint64_t now100ns);
     void WriteState(Event& event, const KeyState& state);
 
+    uint64_t m_watermark = 0;
     bool m_enabled;
     uint64_t m_window100ns;
     uint32_t m_windowSeconds;

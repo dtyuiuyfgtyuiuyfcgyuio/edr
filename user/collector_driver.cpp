@@ -18,6 +18,8 @@
  * failure/timeout the event keeps EDR_FLAG_COMMAND_LINE_ABSENT and the
  * command_line field is omitted.
  */
+#include "driver_policy_session.h"
+#include <utility>
 #include <windows.h>
 
 #include <atomic>
@@ -56,24 +58,17 @@ static const ULONG kProcessCommandLineInformation = 60;
 
 class DriverCollector : public ICollector {
 public:
-    DriverCollector() = default;
+    explicit DriverCollector(std::function<bool()> publish = {})
+        : m_policy(std::move(publish)) {}
     ~DriverCollector() override { Stop(); }
 
     bool Start(EventBus* bus) override {
         if (m_thread.joinable()) {
             return true;
         }
-        HANDLE probe = CreateFileA(EDR_USERMODE_PATH,
-                                   GENERIC_READ | GENERIC_WRITE,
-                                   FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                                   OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (probe == INVALID_HANDLE_VALUE) {
-            m_health.RecordSourceError();
-            std::fprintf(stderr, "EDR driver collector: device unavailable (%lu)\n",
-                         GetLastError());
-            return false;
-        }
-        CloseHandle(probe);
+        if (!bus) return false;
+        // Run owns the only open/retry loop, including when the driver is late.
+        m_health.ResetSourceState();
         m_bus = bus;
         m_stop.store(false);
         m_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -138,9 +133,13 @@ private:
                     WaitForSingleObject(m_stopEvent, 30000);
                     continue;
                 }
+                m_policy.Connected();
                 m_health.ResetKernelStats();
                 m_health.MarkSourceAvailable();
             }
+
+            if (!m_stop.load()) m_policy.Poll(GetTickCount64());
+            if (m_stop.load()) break;
 
             if (!pending) {
                 ResetEvent(overlapped.hEvent);
@@ -202,14 +201,16 @@ private:
             DWORD bytes = 0;
             GetOverlappedResult(handle, &overlapped, &bytes, TRUE);
         }
+        m_policy.Disconnected();
         if (handle != nullptr) {
             CloseHandle(handle);
         }
         CloseHandle(overlapped.hEvent);
     }
 
-    static void HandleIoError(HANDLE& handle, OVERLAPPED& overlapped,
+    void HandleIoError(HANDLE& handle, OVERLAPPED& overlapped,
                               bool& pending) {
+        m_policy.Disconnected();
         if (handle != nullptr) {
             if (pending) {
                 CancelIoEx(handle, &overlapped);
@@ -262,7 +263,7 @@ private:
         }
 
         if (m_bus != nullptr) {
-            m_health.RecordEventSubmitted(!m_bus->Push(ev));
+            m_health.RecordEventSubmitted(m_bus->PushDetailed(ev));
         }
     }
 
@@ -309,6 +310,7 @@ private:
         }
     }
 
+    DriverPolicySession m_policy;
     EventBus* m_bus = nullptr;
     CollectorRuntimeHealth m_health;
     std::thread m_thread;
@@ -317,9 +319,17 @@ private:
 
 public:
     CollectorHealthSnapshot GetHealthSnapshot() const override {
-        return m_health.Snapshot();
+        auto sample = m_health.Snapshot();
+        sample.counters["device_connected"] = m_policy.IsConnected() ? 1 : 0;
+        sample.counters["policy_confirmed"] = m_policy.Confirmed() ? 1 : 0;
+        sample.counters["policy_publish_errors"] = m_policy.Errors();
+        return sample;
     }
 };
+
+ICollector* CreateDriverCollector(std::function<bool()> publish) {
+    return new DriverCollector(std::move(publish));
+}
 
 ICollector* CreateDriverCollector() {
     return new DriverCollector();

@@ -137,9 +137,15 @@ void TestDnsLifecycleAndRepeatedQueryDelivery() {
     input.push_back(Dns(base + 50 * kTicksPerMillisecond, "dns_etw", "host-b",
                         "completed", "3008", edr::EventDisposition::ReportAndEvaluate));
 
-    // Preserve semantic de-duplication for event types where repeated identical
-    // observations are not separate DNS query samples.
-    input.push_back(FileCreate(base + 60 * kTicksPerMillisecond));
+    // Only a proved replay may be suppressed. A new operation on the same
+    // path must be delivered even when it follows within milliseconds.
+    auto original = FileCreate(base + 60 * kTicksPerMillisecond);
+    original.fields[edr::field::kSysmonChannel] = "Microsoft-Windows-Sysmon/Operational";
+    original.fields[edr::field::kTimestampProvenance] = "sysmon_system_time";
+    original.fields[edr::field::kSysmonRecordId] = "100";
+    original.fields[edr::field::kSysmonEventId] = "11";
+    input.push_back(original);
+    input.push_back(original);
     input.push_back(FileCreate(base + 70 * kTicksPerMillisecond));
 
     std::mutex ackMutex;
@@ -211,7 +217,7 @@ void TestDnsLifecycleAndRepeatedQueryDelivery() {
     }
     DNS_CHECK(sourceSeparated == 1);
     DNS_CHECK(endpointSeparated == 1);
-    DNS_CHECK(fileCreates == 1);
+    DNS_CHECK(fileCreates == 2);
     DNS_CHECK(bus.SnapshotStats().deduplicated >= 1);
 }
 

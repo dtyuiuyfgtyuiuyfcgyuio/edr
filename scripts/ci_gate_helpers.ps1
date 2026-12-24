@@ -37,7 +37,7 @@ function Invoke-Checked([string]$Command, [string[]]$Arguments) {
     }
 }
 
-function Invoke-Gate([string]$Name, [string[]]$Command, [scriptblock]$Action, [string]$JUnit = '', [string[]]$RequiredCTest = @()) {
+function Invoke-Gate([string]$Name, [string[]]$Command, [scriptblock]$Action, [string]$JUnit = '', [string[]]$RequiredCTest = @(), [string[]]$PermittedSkips = @()) {
     $logPath = Join-Path $report ($Name + '.log')
     $output = @()
     $exitCode = 0
@@ -87,11 +87,8 @@ function Invoke-Gate([string]$Name, [string[]]$Command, [scriptblock]$Action, [s
                 [xml]$xml = Get-Content -LiteralPath $JUnit -Raw -ErrorAction Stop
                 $skipped = $xml.SelectNodes('//testcase/skipped').Count
                 $cases = @($xml.SelectNodes('//testcase'))
-                foreach ($required in $RequiredCTest) {
-                    $requiredCases = @($cases | Where-Object { $_.GetAttribute('name') -ceq $required })
-                    if ($requiredCases.Count -ne 1 -or $requiredCases[0].SelectSingleNode('skipped|failure|error')) {
-                        throw "Required CTest case did not pass: $required"
-                    }
+                if ($RequiredCTest.Count -gt 0) {
+                    Assert-CiTestCases $cases $RequiredCTest $PermittedSkips
                 }
             } catch {
                 if ($exitCode -eq 0) { $exitCode = 1 }
@@ -153,5 +150,19 @@ function Assert-SelftestEvidence([string]$AlertsPath, [string]$ChainProbe) {
     if ($probeOutput.Count -eq 0 -or $probeOutput[-1] -notmatch '^\d+$' -or
         [uint64]$probeOutput[-1] -ne [uint64]$records.Count) {
         throw 'Native alert-chain verification did not confirm every selftest record as chained.'
+    }
+}
+
+function Assert-CiTestCases([object[]]$Cases, [string[]]$Required, [string[]]$PermittedSkips = @()) {
+    if ($Cases.Count -ne $Required.Count -or @($Required | Sort-Object -Unique).Count -ne $Required.Count) {
+        throw 'CTest case count differs from declarations or duplicate declarations were found.'
+    }
+    foreach ($name in $Required) {
+        $found = @($Cases | Where-Object { $_.GetAttribute('name') -ceq $name })
+        if ($found.Count -ne 1 -or $found[0].SelectSingleNode('failure|error') -or
+            $found[0].GetAttribute('status') -eq 'disabled' -or
+            ($found[0].SelectSingleNode('skipped') -and $name -cnotin $PermittedSkips)) {
+            throw "Required CTest case did not pass: $name"
+        }
     }
 }

@@ -641,8 +641,7 @@ private:
         event.fields[field::kAccessMask] = event.fields[field::kGrantedAccess];
         event.fields[field::kHandleId] = std::to_string(handleValue);
         event.ts100ns = dependencies_.wallClock100ns();
-        const bool overflow = !bus_->Push(event);
-        health_.RecordEventSubmitted(overflow);
+        health_.RecordEventSubmitted(bus_->PushDetailed(event));
     }
 
     EventBus* bus_ = nullptr;

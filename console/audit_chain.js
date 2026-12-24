@@ -808,6 +808,26 @@ function lastRecord(filePath, size) {
     }
 }
 
+// Pre-verify large ledgers before the first request. A concurrent append or
+// replacement invalidates this state and cannot turn an unchecked tail into a head.
+async function prepareAuditWriter(filePath) {
+    const resolved = require('path').resolve(filePath);
+    const before = await fs.promises.stat(resolved, { bigint: true }).catch(error => {
+        if (error.code === 'ENOENT') return null;
+        throw error;
+    });
+    if (!before || !before.isFile() || before.size === 0n) return;
+    let tail;
+    const result = await verifyFileStream(resolved, { onRecord: record => { tail = record; } });
+    const after = await fs.promises.stat(resolved, { bigint: true });
+    if (!result.valid || !tail || before.size !== after.size || before.ino !== after.ino ||
+        before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs) return;
+    if (tail.chain_seq !== undefined && (!Number.isSafeInteger(tail.chain_seq) ||
+        !isValidHex64(tail.chain_hash))) return;
+    appendState.set(resolved, { size: Number(after.size), mtimeNs: after.mtimeNs, ino: after.ino,
+        ctimeNs: after.ctimeNs, seq: tail.chain_seq ?? 0, prev: tail.chain_hash ?? ZERO_HASH });
+}
+
 /* Console audit entries use the same chain format as the native ledger.
  * Recheck the file if another process changed it; malformed or broken files
  * fail closed instead of appending an apparently valid continuation. */
@@ -819,13 +839,34 @@ function appendChainedRecord(filePath, payload) {
         throw new Error('audit payload must serialize to an object without chain fields');
     if (hasUnsafeNumber(normalized)) throw new Error(UNSAFE_INTEGER_ISSUE);
     const resolved = require('path').resolve(filePath);
+    // Atomic creation covers verification, sequence allocation and durable append.
+    // Never steal an existing lock on an age estimate: the writer may be paused.
+    const lockPath = resolved + '.writer.lock';
+    let lock;
+    try {
+        lock = fs.openSync(lockPath, 'wx', 0o600);
+    } catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+        throw Object.assign(new Error('audit writer busy or interrupted'), { code: 'EDR_AUDIT_BUSY' });
+    }
+    try {
+        appendLocked(resolved, normalized);
+    } finally {
+        fs.closeSync(lock);
+        fs.unlinkSync(lockPath);
+    }
+}
+
+function appendLocked(resolved, normalized) {
     const descriptor = fs.openSync(resolved, 'a+', 0o600);
     try {
         const stat = fs.fstatSync(descriptor, { bigint: true });
         const size = Number(stat.size);
         if (!Number.isSafeInteger(size)) throw new Error('audit file is too large');
         let state = appendState.get(resolved);
-        if (!state || state.size !== size || state.mtimeNs !== stat.mtimeNs || state.ino !== stat.ino) {
+        if (!state || state.size !== size || state.mtimeNs !== stat.mtimeNs || state.ino !== stat.ino || state.ctimeNs !== stat.ctimeNs) {
+            if (size > 16 * 1024 * 1024)
+                throw new Error('audit cold append exceeds synchronous verification budget; restart for streaming verification');
             const verification = verifyFile(resolved);
             if (!verification.valid) {
                 if (verification.issues.some(issue => issue.includes('incomplete tail')))
@@ -849,7 +890,7 @@ function appendChainedRecord(filePath, payload) {
         fs.fsyncSync(descriptor);
         const written = fs.fstatSync(descriptor, { bigint: true });
         appendState.set(resolved, { size: Number(written.size), mtimeNs: written.mtimeNs,
-            ino: written.ino, seq, prev: hash });
+            ino: written.ino, ctimeNs: written.ctimeNs, seq, prev: hash });
     } finally {
         fs.closeSync(descriptor);
     }
@@ -860,6 +901,7 @@ module.exports = {
     verifyFile,
     verifyFileStream,
     appendChainedRecord,
+    prepareAuditWriter,
     sha256Hex,
     stableStringify,
     chainHashFor,

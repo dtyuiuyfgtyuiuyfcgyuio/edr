@@ -192,7 +192,7 @@ std::string HealthHeartbeat::Snapshot(uint64_t uptimeSeconds) const {
                                        : Reporter::DeliveryStats{};
         const std::pair<const char*, uint64_t> deliveryMetrics[] = {
             {"attempts", delivery.attempts}, {"succeeded", delivery.succeeded},
-            {"failed", delivery.failed},
+            {"failed", delivery.failed}, {"rejected", delivery.rejected},
             {"consecutive_failures", delivery.consecutiveFailures},
         };
         for (const auto& metric : deliveryMetrics)

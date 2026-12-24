@@ -45,8 +45,14 @@ public:
         EVT_HANDLE bookmark = nullptr;
         m_bus.store(bus);
         m_stop.store(false);
-        for (uint32_t i = 0; i < m_workerCount; ++i) {
-            m_workers.emplace_back(&WmiCollector::WorkerLoop, this);
+        try {
+            for (uint32_t i = 0; i < m_workerCount; ++i) {
+                m_workers.emplace_back(&WmiCollector::WorkerLoop, this);
+            }
+        } catch (...) {
+            StopWorkers();
+            m_bus.store(nullptr);
+            return false;
         }
 
         m_signalEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -115,7 +121,7 @@ public:
         if (subscription != nullptr) {
             std::fprintf(stderr,
                 "[edr-wmi] rendered=%llu queued=%llu queue_dropped=%llu "
-                "render_errors=%llu parse_errors=%llu pushed=%llu bus_overflow_observed=%llu "
+                "render_errors=%llu parse_errors=%llu pushed=%llu bus_overflow_observed=%llu bus_rejected=%llu "
                 "subscription_errors=%llu\n",
                 static_cast<unsigned long long>(m_rendered.load()),
                 static_cast<unsigned long long>(m_queued.load()),
@@ -124,6 +130,7 @@ public:
                 static_cast<unsigned long long>(m_parseErrors.load()),
                 static_cast<unsigned long long>(m_pushed.load()),
                 static_cast<unsigned long long>(m_busOverflowObserved.load()),
+                static_cast<unsigned long long>(m_busRejected.load()),
                 static_cast<unsigned long long>(m_subscriptionErrors.load()));
         }
     }
@@ -139,7 +146,12 @@ public:
         sample.queueDropped = m_queueDropped.load();
         sample.renderErrors = m_renderErrors.load();
         sample.parseErrors = m_parseErrors.load();
-        sample.busDropped = m_busOverflowObserved.load();
+        const auto evictions = m_busOverflowObserved.load();
+        const auto rejected = m_busRejected.load();
+        sample.busDropped = evictions + rejected;
+        sample.countersAvailable = true;
+        sample.counters["bus_overflow_observed"] = evictions;
+        sample.counters["bus_rejected"] = rejected;
         sample.sourceErrors = m_subscriptionErrors.load();
         sample.eventsPushed = m_pushed.load();
         sample.lastSuccess100ns = m_lastSuccess100ns.load();
@@ -162,7 +174,7 @@ private:
         while (!m_stop.load()) {
             DWORD wait = WaitForSingleObject(m_signalEvent, 1000);
             if (m_stop.load()) break;
-            if (wait != WAIT_OBJECT_0) {
+            if (wait != WAIT_OBJECT_0 && wait != WAIT_TIMEOUT) {
                 if (wait == WAIT_FAILED) {
                     const DWORD error = GetLastError();
                     m_subscriptionErrors.fetch_add(1);
@@ -170,8 +182,8 @@ private:
                 }
                 continue;
             }
-            ResetEvent(m_signalEvent);
-            for (;;) {
+            if (wait == WAIT_OBJECT_0) ResetEvent(m_signalEvent);
+            while (!m_stop.load()) {
                 DWORD returned = 0;
                 EVT_HANDLE subscription = m_subscription;
                 if (subscription == nullptr ||
@@ -269,9 +281,13 @@ private:
                         (void)replay->Complete(token, accepted);
                     };
                 }
-                /* false reports that an older event was evicted; this event
-                 * was still accepted into the bounded bus. */
-                if (!bus->Push(event)) m_busOverflowObserved.fetch_add(1);
+                const auto admission = bus->PushDetailed(event);
+                if (admission == EventPushResult::Rejected) {
+                    m_busRejected.fetch_add(1);
+                    continue; // PushDetailed has already failed the incoming receipt.
+                }
+                if (admission == EventPushResult::AcceptedWithEviction)
+                    m_busOverflowObserved.fetch_add(1);
                 m_pushed.fetch_add(1);
                 FILETIME now = {};
                 GetSystemTimePreciseAsFileTime(&now);
@@ -328,6 +344,7 @@ private:
     std::atomic<uint64_t> m_parseErrors{0};
     std::atomic<uint64_t> m_pushed{0};
     std::atomic<uint64_t> m_busOverflowObserved{0};
+    std::atomic<uint64_t> m_busRejected{0};
     std::atomic<uint64_t> m_subscriptionErrors{0};
 };
 

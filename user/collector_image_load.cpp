@@ -59,11 +59,10 @@ public:
             return false;
         }
 
-        for (uint32_t i = 0; i < 2; ++i) {
-            m_workers.emplace_back(&ImageLoadCollector::WorkerLoop, this);
-        }
-
         try {
+            for (uint32_t i = 0; i < 2; ++i) {
+                m_workers.emplace_back(&ImageLoadCollector::WorkerLoop, this);
+            }
             m_thread = std::thread(&ImageLoadCollector::Run, this);
         } catch (...) {
             StopWorkers();
@@ -324,8 +323,9 @@ private:
                 ev.fields[field::kImageCompileTime] = buf;
             }
 
-            if (!bus->Push(ev)) m_busDropped.fetch_add(1);
-            m_pushed.fetch_add(1);
+            const auto result = bus->PushDetailed(ev);
+            if (result != EventPushResult::Accepted) m_busDropped.fetch_add(1);
+            if (result != EventPushResult::Rejected) m_pushed.fetch_add(1);
         }
     }
 

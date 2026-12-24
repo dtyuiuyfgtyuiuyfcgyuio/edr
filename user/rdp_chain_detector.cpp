@@ -1,6 +1,8 @@
 /*
  * rdp_chain_detector.cpp - See rdp_chain_detector.h.
  */
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include "rdp_chain_detector.h"
 
 #include <windows.h>
@@ -116,7 +118,14 @@ void RdpChainDetector::Enrich(Event& event) {
     std::string source = FieldValue(event, field::kRdpSourceIp);
     std::string user = FieldValue(event, field::kRdpUser);
     std::string action = LowerAscii(FieldValue(event, field::kRdpAction));
-    if (source.empty() && user.empty()) return;
+    // Missing addresses and textual aliases cannot count as distinct sources.
+    if (source.empty() || source.find('\0') != std::string::npos) return;
+    IN6_ADDR address{};
+    const int family = source.find(':') == std::string::npos ? AF_INET : AF_INET6;
+    if (InetPtonA(family, source.c_str(), &address) != 1) return;
+    char canonical[INET6_ADDRSTRLEN]{};
+    if (!InetNtopA(family, &address, canonical, sizeof(canonical))) return;
+    source = canonical;
     if (action != "logon" && action != "reconnect" && action != "auth_success")
         return;
 

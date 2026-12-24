@@ -104,6 +104,85 @@ Check("redirects do not forward the API key to a different instance", () =>
     }
 });
 
+Check("no tray outcome claims the device is protected", () =>
+{
+    foreach (var service in Enum.GetValues<AgentServiceState>())
+    {
+        foreach (var processPresent in new[] { false, true })
+        {
+            foreach (var consoleConnected in new[] { false, true })
+            {
+                var text = ProtectionStatus.Evaluate(service, processPresent, consoleConnected, string.Empty);
+                True(!text.Title.Contains("受到保护", StringComparison.Ordinal));
+                True(!text.Subtitle.Contains("受到保护", StringComparison.Ordinal));
+            }
+        }
+    }
+});
+
+Check("a process named edr does not count as a running agent", () =>
+{
+    foreach (var consoleConnected in new[] { false, true })
+    {
+        var notRunning = ProtectionStatus.Evaluate(AgentServiceState.NotRunning, true, consoleConnected, string.Empty);
+        Equal(ProtectionLevel.Danger, notRunning.Level);
+        Equal("需要检查 EDR 防护", notRunning.Title);
+        True(notRunning.Subtitle.Contains("进程名不能证明防护生效", StringComparison.Ordinal));
+
+        var unknown = ProtectionStatus.Evaluate(AgentServiceState.Unknown, true, consoleConnected, string.Empty);
+        Equal(ProtectionLevel.Warning, unknown.Level);
+        Equal("无法确认 EDR 服务状态", unknown.Title);
+    }
+});
+
+Check("only a running service with a reachable console is nominal", () =>
+{
+    Equal(ProtectionLevel.Nominal, ProtectionStatus.Evaluate(AgentServiceState.Running, false, true, string.Empty).Level);
+    Equal(ProtectionLevel.Warning, ProtectionStatus.Evaluate(AgentServiceState.Running, false, false, "无法连接管理控制台。").Level);
+    Equal(ProtectionLevel.Danger, ProtectionStatus.Evaluate(AgentServiceState.NotRunning, false, true, string.Empty).Level);
+    Equal(ProtectionLevel.Warning, ProtectionStatus.Evaluate(AgentServiceState.Unknown, false, true, string.Empty).Level);
+});
+
+Check("a running service keeps the connection message without inventing one", () =>
+{
+    var offline = ProtectionStatus.Evaluate(AgentServiceState.Running, false, false, "无法连接管理控制台。");
+    True(offline.Subtitle.EndsWith("无法连接管理控制台。", StringComparison.Ordinal));
+    var blank = ProtectionStatus.Evaluate(AgentServiceState.Running, false, false, "  ");
+    True(!blank.Subtitle.Contains('；'));
+});
+
+Check("service state text names the service result", () =>
+{
+    Equal("运行中", ProtectionStatus.ServiceStateText(AgentServiceState.Running));
+    Equal("未运行", ProtectionStatus.ServiceStateText(AgentServiceState.NotRunning));
+    Equal("无法确认", ProtectionStatus.ServiceStateText(AgentServiceState.Unknown));
+});
+
+Check("only SERVICE_RUNNING counts as a running service", () =>
+{
+    Equal(AgentServiceState.Running, AgentServiceProbe.FromStatus(AgentServiceProbe.ServiceRunning));
+    foreach (var state in new[]
+             {
+                 AgentServiceProbe.ServiceStopped, AgentServiceProbe.ServiceStartPending,
+                 AgentServiceProbe.ServiceStopPending, AgentServiceProbe.ServiceContinuePending,
+                 AgentServiceProbe.ServicePausePending, AgentServiceProbe.ServicePaused
+             })
+    {
+        Equal(AgentServiceState.NotRunning, AgentServiceProbe.FromStatus(state));
+    }
+    Equal(AgentServiceState.Unknown, AgentServiceProbe.FromStatus(0));
+});
+
+Check("the agent service name matches the installer", () => Equal("edr", AgentServiceProbe.AgentServiceName));
+
+Check("the service probe answers for this machine without throwing", () =>
+{
+    Equal(AgentServiceState.NotRunning, AgentServiceProbe.Query("EdrDoesNotExist-" + Guid.NewGuid().ToString("N")));
+    var state = AgentServiceProbe.Query(AgentServiceProbe.AgentServiceName);
+    True(Enum.IsDefined(state));
+    Console.WriteLine($"INFO agent service state on this machine: {state}");
+});
+
 if (failures.Count > 0)
 {
     foreach (var failure in failures) Console.Error.WriteLine($"FAIL {failure}");

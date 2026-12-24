@@ -264,7 +264,7 @@ test("incident routes survive a missing ledger and surface integrity", async (t)
 
   const list = await handlers.edr_list_incidents({ limit: 10 });
   assert.equal(list.unavailable, false);
-  assert.match(list.paginationNote, /sorted newest-first/);
+  assert.match(list.paginationNote, /sorted newest-first.*offset 0 returns the newest page/);
 });
 
 test("incident summary sends no query parameters", async (t) => {
@@ -598,4 +598,16 @@ test("stdio timeout failures return bounded tool errors with the original id", a
   assert.equal(result.result.isError, true);
   assert.match(result.result.content[0].text, /console unreachable/u);
   assert.ok(result.result.content[0].text.length <= 1000);
+});
+
+test("process_tree budgets descendants across roots without modifying inventory", async () => {
+  const roots = [{pid: 1, children: [{pid: 2, children: [{pid: 3, children: []}]}]}, {pid: 4, children: []}];
+  const handlers = buildHandlers({retrying: fn => fn(), get: async () => roots});
+  for (const limit of [1, 2, 3, 4]) {
+    const tree = await handlers.edr_process_tree({max_nodes: limit});
+    const count = list => list.reduce((n, node) => n + 1 + count(node.children), 0);
+    assert.equal(count(tree.roots), limit);
+    assert.equal(tree.truncated, limit < 4);
+    assert.equal(tree.rootCount, 2);
+  }
 });

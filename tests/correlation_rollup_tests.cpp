@@ -169,26 +169,28 @@ void TestDisabledPublishesNothing() {
     bus.Stop();
 }
 
-void TestOverflowDoesNotConsumeTheAnnouncement() {
-    /* No sink is started, so the single-slot queue stays full and every push
-     * is rejected. A rejected roll-up must not be recorded as announced, or
-     * the campaign would be silently lost. */
+void TestRollupAdmission() {
     EventBus bus(1);
     CorrelationRollup rollup(true, 4, 85, 16);
     rollup.SetBus(&bus);
-
-    CorrelationAnnotation first = Making(4, 90);
+    auto first = Making(4, 90);
     first.incidentId = "inc-a";
     CR_CHECK(rollup.Publish(first, Origin()));
-
-    CorrelationAnnotation second = Making(5, 95);
+    auto second = Making(5, 95);
     second.incidentId = "inc-b";
+    CR_CHECK(rollup.Publish(second, Origin())); // evicted inc-a, retained inc-b
+    CR_CHECK(rollup.PublishedCount() == 2 && bus.DroppedCount() == 1);
     CR_CHECK(!rollup.Publish(second, Origin()));
-    CR_CHECK(rollup.PublishedCount() == 1);
-    CR_CHECK(bus.DroppedCount() >= 1);
-    /* inc-b stayed unannounced, so it is retried on the next alert. */
-    CR_CHECK(!rollup.Publish(second, Origin()));
-    CR_CHECK(rollup.TrackedCount() == 1);
+    CR_CHECK(rollup.TrackedCount() == 2 && bus.DroppedCount() == 1);
+
+    EventBus unavailable(0);
+    rollup.SetBus(&unavailable);
+    auto third = Making(5, 95);
+    third.incidentId = "inc-c";
+    CR_CHECK(!rollup.Publish(third, Origin()));
+    CR_CHECK(rollup.TrackedCount() == 2);
+    rollup.SetBus(&bus);
+    CR_CHECK(rollup.Publish(third, Origin()));
 }
 
 void TestRollupIdentity() {
@@ -248,7 +250,7 @@ void RunCorrelationRollupTests() {
     TestBelowBandIsSilent();
     TestOnlyGrowthReAnnounces();
     TestDisabledPublishesNothing();
-    TestOverflowDoesNotConsumeTheAnnouncement();
+    TestRollupAdmission();
     TestRollupIdentity();
     TestProductionRuleEdr443IsReachable();
 }

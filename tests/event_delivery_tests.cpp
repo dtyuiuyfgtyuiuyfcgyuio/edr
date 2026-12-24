@@ -8,6 +8,7 @@
 #include <thread>
 #include <vector>
 #include "event_bus.h"
+#include "edr_event.h"
 
 namespace {
 void Check(bool value) {
@@ -78,15 +79,72 @@ public:
     bool released = false;
     bool throws = false;
 };
+void FileOperationsRequireStableRecordIdentity() {
+    for (auto type : {EDR_EVT_FILE_CREATE, EDR_EVT_FILE_DELETE}) {
+        edr::Event ev;
+        ev.type = type;
+        ev.pid = 42;
+        ev.processIdentity = "sysmon-guid";
+        ev.source = "sysmon";
+        ev.ts100ns = 133000000000000002ULL;
+        ev.fields[edr::field::kFilePath] = "C:\\fixture.txt";
+        edr::SemanticDeduplicator dedup;
+        Check(!dedup.IsDuplicate(ev));
+        Check(!dedup.IsDuplicate(ev)); // no operation ID
+        ev.fields["sysmon_record_id"] = "99";
+        ev.fields["sysmon_channel"] = "Microsoft-Windows-Sysmon/Operational";
+        ev.fields[edr::field::kTimestampProvenance] = "sysmon_system_time";
+        Check(!dedup.IsDuplicate(ev));
+        Check(dedup.IsDuplicate(ev));
+        auto different = ev;
+        different.fields["sysmon_record_id"] = "100";
+        Check(!dedup.IsDuplicate(different));
+        different = ev;
+        ++different.ts100ns; // a reused record ID at another source time
+        Check(!dedup.IsDuplicate(different));
+        different = ev;
+        different.source = "driver";
+        Check(!dedup.IsDuplicate(different));
+        different = ev;
+        different.fields["sysmon_channel"] = "other";
+        Check(!dedup.IsDuplicate(different));
+        different = ev;
+        different.fields[edr::field::kTimestampProvenance] = "collector_time_fallback";
+        Check(!dedup.IsDuplicate(different));
+        struct FileSink final : edr::ISink {
+            void OnEvent(const edr::Event&) override {
+                if (++calls == 1) throw std::runtime_error("retry file record");
+            }
+            unsigned calls = 0;
+        } sink;
+        edr::EventBus bus(8);
+        unsigned ok = 0, failed = 0;
+        ev.onConsumed = [&](bool success) { success ? ++ok : ++failed; };
+        Check(bus.Push(ev)); // failed, must allow retry
+        Check(bus.Push(ev)); // delivered
+        Check(bus.Push(ev)); // already delivered
+        ev.fields["sysmon_record_id"] = "100";
+        ev.type = type == EDR_EVT_FILE_CREATE ? EDR_EVT_FILE_DELETE : EDR_EVT_FILE_CREATE;
+        Check(bus.Push(ev));
+        ev.type = type;
+        ev.fields["sysmon_record_id"] = "101";
+        Check(bus.Push(ev));
+        bus.Start(&sink);
+        bus.Stop();
+        Check(sink.calls == 4 && ok == 4 && failed == 1);
+        Check(bus.SnapshotStats().deduplicated == 1);
+    }
+}
 void Run() {
+    FileOperationsRequireStableRecordIdentity();
     edr::EventBus bus(1);
     std::atomic<int> lost{0}, accepted{0};
     edr::Event first;
     first.onConsumed = [&](bool ok) { Check(!ok); ++lost; };
-    Check(bus.Push(first));
+    Check(bus.PushDetailed(first) == edr::EventPushResult::Accepted);
     edr::Event next;
     next.onConsumed = [&](bool ok) { if (ok) ++accepted; else ++lost; };
-    Check(!bus.Push(next));
+    Check(bus.PushDetailed(next) == edr::EventPushResult::AcceptedWithEviction);
     Check(lost == 1 && accepted == 0);
     const auto overflowing = bus.SnapshotStats();
     Check(overflowing.capacity == 1 && overflowing.pending == 1);
@@ -232,7 +290,7 @@ void Run() {
     edr::EventBus maxBus(10, 64 * 1024, oversizedBytes - 1);
     Check(maxBus.Push(smallEvent));
     const auto beforeOversized = maxBus.SnapshotStats();
-    Check(!maxBus.Push(oversized));
+    Check(maxBus.PushDetailed(oversized) == edr::EventPushResult::Rejected);
     const auto afterOversized = maxBus.SnapshotStats();
     Check(oversizedLost == 1);
     Check(afterOversized.oversizedDropped == 1 && afterOversized.dropped == 1);

@@ -105,7 +105,7 @@ test('suspend/resume dry-run audit record shape without channel', async t => {
 test('suspend/resume with fake client handles dry_run and real paths (outcome_unknown semantics)', async t => {
     // dry_run path via fake client returning dry_run
     const fakeDry = {
-        async readiness() { return { ok: true, effective_mode: 'dry_run', status: 'ready', capabilities: { suspend: 'dry_run', resume: 'dry_run' } }; },
+        async readiness() { return { ok: true, effective_mode: 'dry_run', status: 'ready', expected_mode_version: 2, capabilities: { suspend: 'dry_run', resume: 'dry_run' } }; },
         async suspend(value) { return { ok: true, effective_mode: 'dry_run', status: 'accepted', requestId: 'fake-suspend', win32_error: 0 }; },
         async resume(value) { return { ok: true, effective_mode: 'dry_run', status: 'accepted', requestId: 'fake-resume', win32_error: 0 }; },
     };
@@ -120,7 +120,7 @@ test('suspend/resume with fake client handles dry_run and real paths (outcome_un
 
     // real path: enable flags, capability real, fake returns real
     const fakeReal = {
-        async readiness() { return { ok: true, effective_mode: 'real', status: 'ready', audit: { available: true, pending: false, writable: true }, capabilities: { suspend: 'real', resume: 'real' } }; },
+        async readiness() { return { ok: true, effective_mode: 'real', status: 'ready', expected_mode_version: 2, audit: { available: true, pending: false, writable: true }, capabilities: { suspend: 'real', resume: 'real' } }; },
         async suspend(value) { return { ok: true, effective_mode: 'real', status: 'suspended', requestId: 'real-suspend', win32_error: 0 }; },
         async resume(value) { return { ok: true, effective_mode: 'real', status: 'resumed', requestId: 'real-resume', win32_error: 0 }; },
     };
@@ -146,7 +146,7 @@ test('suspend/resume with fake client handles dry_run and real paths (outcome_un
 
     // outcome_unknown: fake throws dispatched
     const fakeLoss = {
-        async readiness() { return { ok: true, effective_mode: 'real', status: 'ready', audit: { available: true, pending: false, writable: true }, capabilities: { suspend: 'real' } }; },
+        async readiness() { return { ok: true, effective_mode: 'real', status: 'ready', expected_mode_version: 2, audit: { available: true, pending: false, writable: true }, capabilities: { suspend: 'real' } }; },
         async suspend() { const e = new Error('lost'); e.dispatched = true; throw e; },
     };
     const runtimeLoss = await fixture(t, {

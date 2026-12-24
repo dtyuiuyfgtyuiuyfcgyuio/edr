@@ -68,6 +68,35 @@ void ProcessStartsStillEstablishAndUpdateAncestry() {
 } // namespace
 
 int main() {
+    edr::ProcessTreeBuilder tree;
+    tree.AddParentChild(0, 1, "root");
+    tree.AddParentChild(1, 2, "child");
+    tree.AddParentChild(2, 3, "grandchild");
+    CHECK(tree.GetProcessTreeJson(1, 0).find("\"pid\":2") == std::string::npos);
+    CHECK(tree.GetProcessTreeJson(1, 1).find("\"pid\":3") == std::string::npos);
+    CHECK(tree.GetProcessTreeJson(1, 5).find("\"pid\":3") != std::string::npos);
+    CHECK(tree.GetProcessTreeJson(1, 0).find("\"truncated\":true") != std::string::npos);
+    if (!failures) {
+        tree.AddParentChild(3, 1, "root");
+        CHECK(tree.GetProcessTreeJson(1, 5).find("\"cycle\":true") != std::string::npos);
+        CHECK(tree.GetAncestors(1, 20).size() == 2);
+    }
+    edr::Event start;
+    start.type = EDR_EVT_PROCESS_START;
+    start.pid = 5;
+    start.processStartTime100ns = 101;
+    tree.Observe(start);
+    tree.AddParentChild(5, 6, "old-child");
+    start.processStartTime100ns = 201;
+    tree.Observe(start);
+    CHECK(tree.GetChildren(5).empty());
+    start.type = EDR_EVT_PROCESS_STOP;
+    start.processStartTime100ns = 101;
+    tree.Observe(start);
+    CHECK(tree.HasProcess(5));
+    start.processStartTime100ns = 201;
+    tree.Observe(start);
+    CHECK(!tree.HasProcess(5));
     NonLifecycleEvidencePreservesAncestry();
     ProcessStartsStillEstablishAndUpdateAncestry();
     std::printf("process tree observation contracts: %d failures\n", failures);

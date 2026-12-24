@@ -41,7 +41,7 @@ static int EdrPolicyEngineIpv4IsSpecial(const unsigned char ip[4])
     if (ip[0] == 0xffu && ip[1] == 0xffu && ip[2] == 0xffu && ip[3] == 0xffu) {
         return 1;
     }
-    if (ip[0] >= 0xe0u) {
+    if (ip[0] == 127u || ip[0] >= 0xe0u) {
         return 1;
     }
     return 0;
@@ -257,7 +257,8 @@ static int EdrPolicyEngineMatchFile(const EDR_POLICY_V1* Policy,
         }
         if (k == rule_units) {
             if (rule_units == path_units ||
-                NtPath[rule_units] == (unsigned short)'\\') {
+                NtPath[rule_units] == (unsigned short)'\\' ||
+                (rule_units != 0 && fr->path[rule_units - 1] == (unsigned short)'\\')) {
                 return 1;
             }
         }

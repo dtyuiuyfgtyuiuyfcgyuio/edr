@@ -768,6 +768,7 @@ function renderEvidenceList(){
         renderEvidencePageInfo();
         return;
     }
+    const manifestIds = [];
     body.innerHTML = evidenceItems.map(item=>{
         const rid = item.requestId || item.id || item.evidenceId || '';
         const rule = item.rule || item.ruleId || '';
@@ -775,7 +776,7 @@ function renderEvidenceList(){
         const ts = item.timestamp || item.time || item.createdAt || item.evidenceTime || '';
         const t = ts ? new Date(ts).toLocaleString() : '';
         const epath = item.evidence_path || item.evidencePath || item.auto_response_evidence_path || item.path || '';
-        const displayId = rid || epath;
+        manifestIds.push(rid || epath);
         const metadataSource = item.metadataSource || 'unknown';
         const manifestStatus = item.manifestStatus || 'unknown';
         return `<tr>
@@ -785,9 +786,14 @@ function renderEvidenceList(){
             <td class="sev-${escapeHtml(sev)}">${escapeHtml(sev)}</td>
             <td class="muted" title="${escapeHtml(epath)}">${escapeHtml(epath)}</td>
             <td class="muted">Metadata: ${escapeHtml(metadataSource)}; manifest: ${escapeHtml(manifestStatus)}</td>
-            <td><button class="btn btn-secondary" style="padding:4px 8px;font-size:12px" onclick="loadEvidenceManifest('${escapeHtml(displayId).replace(/'/g, '&#39;')}')">View manifest</button></td>
+            <td><button type="button" class="btn btn-secondary" style="padding:4px 8px;font-size:12px" data-view-manifest>View manifest</button></td>
         </tr>`;
     }).join('');
+    body.querySelectorAll('[data-view-manifest]').forEach((button, index) => {
+        const id = manifestIds[index];
+        button.disabled = !id;
+        button.addEventListener('click', () => loadEvidenceManifest(id));
+    });
     if(summary) summary.textContent = evidenceSummaryText(false);
     renderEvidencePageInfo();
 }
@@ -894,10 +900,15 @@ async function loadEvidence(){
 function renderEvidenceFiles(id){
     const container = document.getElementById('evidenceFiles');
     if(!container) return;
-    const safeId = encodeURIComponent(id);
-    container.innerHTML = EVIDENCE_ALLOWLIST.map(fname=>{
-        return `<button class="btn btn-secondary" style="padding:5px 10px;font-size:12px" onclick="downloadEvidenceFile('${escapeHtml(id).replace(/'/g, '&#39;')}','${fname}')">${escapeHtml(fname)}</button>`;
-    }).join('');
+    container.replaceChildren(...EVIDENCE_ALLOWLIST.map(fname => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'btn btn-secondary';
+        button.style.cssText = 'padding:5px 10px;font-size:12px';
+        button.textContent = fname;
+        button.addEventListener('click', () => downloadEvidenceFile(id, fname));
+        return button;
+    }));
 }
 async function loadEvidenceManifest(id){
     if(!id) return;
@@ -1361,7 +1372,7 @@ function showJsonDetail(title, value) {
 }
 function updateStats(stats) {
     const cards = ['critical', 'high', 'medium', 'low', 'info'].map(severity => `<div class="stat sev-${severity}"><div class="num">${stats.bySeverity[severity] || 0}</div><div class="label">${severity}</div></div>`);
-    cards.push(`<div class="stat"><div class="num">${stats.total}</div><div class="label">alerts</div></div>`);
+    cards.push(`<div class="stat"><div class="num">${stats.total}</div><div class="label">alerts (latest ${Number(stats.alertWindow?.limit) || 10000})</div></div>`);
     cards.push(`<div class="stat"><div class="num">${stats.open || 0}</div><div class="label">open</div></div>`);
     cards.push(`<div class="stat"><div class="num">${stats.endpoints || 0}</div><div class="label">endpoints</div></div>`);
     cards.push(`<div class="stat"><div class="num">${stats.events || 0}</div><div class="label">events</div></div>`);
@@ -1591,8 +1602,16 @@ async function loadEndpoints() {
             <td>${escapeHtml(endpoint.openAlerts)} / ${escapeHtml(endpoint.alerts)}</td>
             <td>${escapeHtml(endpoint.events)}</td><td class="optional-col">${escapeHtml(endpoint.processes)}</td>
             <td class="muted">${endpoint.lastSeen ? escapeHtml(new Date(endpoint.lastSeen).toLocaleString()) : 'Never'}</td>
-            <td><button class="btn btn-secondary" style="padding:4px 8px;font-size:12px" onclick="event.stopPropagation(); isolateEndpoint('${escapeHtml(endpoint.sourceId).replace(/'/g, '&#39;')}')">Isolate</button></td></tr>`).join('');
-        body.querySelectorAll('[data-endpoint-index]').forEach(row => row.addEventListener('click', () => showEndpoint(Number(row.dataset.endpointIndex))));
+            <td><button type="button" class="btn btn-secondary" style="padding:4px 8px;font-size:12px" data-isolate>Isolate</button></td></tr>`).join('');
+        body.querySelectorAll('[data-endpoint-index]').forEach(row => {
+            const index = Number(row.dataset.endpointIndex);
+            const sourceId = endpointData[index].sourceId;
+            row.querySelector('[data-isolate]').addEventListener('click', event => {
+                event.stopPropagation();
+                isolateEndpoint(sourceId);
+            });
+            row.addEventListener('click', () => showEndpoint(index));
+        });
     } catch (error) {
         document.getElementById('endpointCount').textContent = error.message;
         body.innerHTML = '<tr><td colspan="9" class="muted">Unable to load endpoints</td></tr>';
@@ -1676,7 +1695,10 @@ async function loadProcesses() {
             Number.isSafeInteger(inventory.evicted) && typeof inventory.truncated === 'boolean'
             ? `${inventory.retained.toLocaleString('en-US')} retained; ${inventory.evicted.toLocaleString('en-US')} evicted; ${inventory.truncated ? 'truncated' : 'complete'}`
             : 'inventory metadata unknown';
-        document.getElementById('processCount').textContent = `${count} process instances; ${inventoryLabel}`;
+        const clipped = response.headers?.get?.('X-EDR-Tree-Truncated') === 'true' ||
+            tree.some(node => node.query_truncated === true);
+        document.getElementById('processCount').textContent = `${count} process instances; ${inventoryLabel}` +
+            (clipped ? ' · query truncated' : '');
         document.getElementById('processTree').innerHTML = tree.length ? treeHtml(tree) : '<span class="muted">No process events</span>';
         document.querySelectorAll('[data-process-key]').forEach(row => row.addEventListener('click', () => loadTimeline(row.dataset.processKey)));
     } catch (_) { document.getElementById('processTree').textContent = 'Unable to load process tree'; }
@@ -2255,8 +2277,9 @@ function showAlert(index) {
     // Evidence entry — show only when alert event contains auto_response_evidence_path (read-only, no trigger actions)
     const evidencePathRaw = event.auto_response_evidence_path || alert.auto_response_evidence_path || event.evidence_path || '';
     const evidencePath = typeof evidencePathRaw === 'string' ? evidencePathRaw.trim() : '';
-    const evidenceField = evidencePath ? `<div class="field"><label>Evidence</label><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button class="btn btn-secondary" style="padding:4px 10px;font-size:12px" onclick="openEvidenceFromAlert('${escapeHtml(evidencePath).replace(/'/g, '&#39;')}')">View Evidence</button><code title="${escapeHtml(evidencePath)}" style="word-break:break-all">${escapeHtml(evidencePath)}</code></div><div class="muted" style="font-size:11px;margin-top:4px">Read-only — <code>GET /api/evidence/:id/manifest</code> + <code>GET /api/evidence/:id/file?file=</code> allowlist (snapshot.txt/process_tree.json/alert.json/response.json/manifest.json)</div></div>` : '';
-    document.getElementById('modalBody').innerHTML = `
+    const evidenceField = evidencePath ? `<div class="field"><label>Evidence</label><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button type="button" class="btn btn-secondary" style="padding:4px 10px;font-size:12px" data-open-evidence>View Evidence</button><code data-evidence-path style="word-break:break-all"></code></div><div class="muted" style="font-size:11px;margin-top:4px">Read-only — <code>GET /api/evidence/:id/manifest</code> + <code>GET /api/evidence/:id/file?file=</code> allowlist (snapshot.txt/process_tree.json/alert.json/response.json/manifest.json)</div></div>` : '';
+    const modalBody = document.getElementById('modalBody');
+    modalBody.innerHTML = `
         <div class="modal-section case-grid">
             <section>
                 <h3>Investigation</h3>
@@ -2288,6 +2311,12 @@ function showAlert(index) {
             <div id="alertTimeline" class="activity muted">Loading...</div>
         </div>
         <div class="modal-section"><h3>Raw Alert Data</h3><pre id="alertRaw"></pre></div>`;
+    if (evidencePath) {
+        const pathLabel = modalBody.querySelector('[data-evidence-path]');
+        pathLabel.textContent = evidencePath;
+        pathLabel.title = evidencePath;
+        modalBody.querySelector('[data-open-evidence]').addEventListener('click', () => openEvidenceFromAlert(evidencePath));
+    }
     document.getElementById('triageAdminKey').value = adminApiKey;
     document.getElementById('caseStatus').value = alert.triage?.status || 'new';
     document.getElementById('casePriority').value = alert.triage?.priority || 'normal';

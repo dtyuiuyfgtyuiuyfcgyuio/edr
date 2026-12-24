@@ -16,7 +16,7 @@ function makeUi(responses) {
     const elements = new Map();
     for (const id of ['evidenceRequestId', 'evidenceRule', 'evidenceSeverity', 'evidenceSince', 'evidenceUntil',
         'evidenceList', 'evidenceSummary', 'evidencePageInfo', 'evidencePrev', 'evidenceNext']) {
-        elements.set(id, { value: '', innerHTML: '', textContent: '', disabled: false });
+        elements.set(id, { value: '', innerHTML: '', textContent: '', disabled: false, querySelectorAll: () => [] });
     }
     const calls = [];
     const context = vm.createContext({

@@ -39,7 +39,8 @@ public partial class Form1 : Form
     private EndpointSnapshot? lastSnapshot;
     private bool isRefreshing;
     private bool allowClose;
-    private bool agentRunning;
+    private AgentServiceState agentServiceState = AgentServiceState.Unknown;
+    private bool agentProcessPresent;
 
     internal Form1(EdrApiClient apiClient)
     {
@@ -70,7 +71,8 @@ public partial class Form1 : Form
         isRefreshing = true;
         refreshButton.Enabled = false;
         refreshButton.Text = "正在刷新...";
-        agentRunning = IsAgentRunning();
+        agentServiceState = AgentServiceProbe.Query(AgentServiceProbe.AgentServiceName);
+        agentProcessPresent = IsAgentProcessPresent();
         UpdateProtectionState(false, "正在连接管理控制台...");
         connectionBadge.Text = "正在连接";
         connectionBadge.BackColor = Color.FromArgb(226, 232, 240);
@@ -345,7 +347,7 @@ public partial class Form1 : Form
         stateTable.RowStyles.Add(new RowStyle(SizeType.Percent, 33));
         stateTable.RowStyles.Add(new RowStyle(SizeType.Percent, 33));
         stateTable.RowStyles.Add(new RowStyle(SizeType.Percent, 34));
-        stateTable.Controls.Add(StateCaption("本地引擎"), 0, 0);
+        stateTable.Controls.Add(StateCaption("EDR 服务"), 0, 0);
         stateTable.Controls.Add(StateCaption("管理控制台"), 0, 1);
         stateTable.Controls.Add(StateCaption("同步状态"), 0, 2);
         agentStateLabel = StateValue("检查中");
@@ -698,8 +700,13 @@ public partial class Form1 : Form
 
     private void UpdateProtectionState(bool consoleConnected, string connectionMessage)
     {
-        agentStateLabel.Text = agentRunning ? "运行中" : "未检测到";
-        agentStateLabel.ForeColor = agentRunning ? HealthyColor : DangerColor;
+        agentStateLabel.Text = ProtectionStatus.ServiceStateText(agentServiceState);
+        agentStateLabel.ForeColor = agentServiceState switch
+        {
+            AgentServiceState.Running => HealthyColor,
+            AgentServiceState.NotRunning => DangerColor,
+            _ => WarningColor
+        };
         consoleStateLabel.Text = consoleConnected ? "已连接" : "未连接";
         consoleStateLabel.ForeColor = consoleConnected ? HealthyColor : WarningColor;
         syncStateLabel.Text = consoleConnected && lastSnapshot is not null
@@ -712,30 +719,18 @@ public partial class Form1 : Form
             : Color.FromArgb(254, 243, 199);
         connectionBadge.ForeColor = consoleConnected ? Color.FromArgb(4, 120, 87) : Color.FromArgb(146, 64, 14);
 
-        if (!agentRunning)
+        var protection = ProtectionStatus.Evaluate(
+            agentServiceState, agentProcessPresent, consoleConnected, connectionMessage);
+        var accent = protection.Level switch
         {
-            protectionTitle.Text = "需要检查 EDR 防护";
-            protectionSubtitle.Text = "未检测到本机 edr.exe 进程，请确认 EDR Agent 服务已经启动。";
-            protectionTitle.ForeColor = DangerColor;
-            protectionAccent.BackColor = DangerColor;
-            return;
-        }
-
-        if (!consoleConnected)
-        {
-            protectionTitle.Text = "本地防护正在运行";
-            protectionSubtitle.Text = string.IsNullOrWhiteSpace(connectionMessage)
-                ? "EDR 引擎正常，正在连接管理控制台。"
-                : $"EDR 引擎正常；{connectionMessage}";
-            protectionTitle.ForeColor = WarningColor;
-            protectionAccent.BackColor = WarningColor;
-            return;
-        }
-
-        protectionTitle.Text = "此设备受到保护";
-        protectionSubtitle.Text = "本地 EDR 引擎正在运行，检测数据已连接到管理控制台。";
-        protectionTitle.ForeColor = HealthyColor;
-        protectionAccent.BackColor = HealthyColor;
+            ProtectionLevel.Nominal => HealthyColor,
+            ProtectionLevel.Warning => WarningColor,
+            _ => DangerColor
+        };
+        protectionTitle.Text = protection.Title;
+        protectionSubtitle.Text = protection.Subtitle;
+        protectionTitle.ForeColor = accent;
+        protectionAccent.BackColor = accent;
     }
 
     private void ShowAlertDetails(EndpointAlert? alert)
@@ -820,7 +815,7 @@ public partial class Form1 : Form
         Hide();
     }
 
-    private static bool IsAgentRunning()
+    private static bool IsAgentProcessPresent()
     {
         try
         {

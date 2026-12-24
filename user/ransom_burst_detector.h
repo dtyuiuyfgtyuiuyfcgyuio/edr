@@ -32,6 +32,8 @@
 
 #include "edr_event.h"
 #include "event_bus.h"
+#include <map>
+#include <set>
 
 namespace edr {
 
@@ -52,7 +54,15 @@ public:
 private:
     struct KeyState {
         uint32_t count = 0;
-        std::set<std::string> extensions;
+        std::multimap<uint64_t, std::string> observations;
+        std::map<std::string, size_t> extensions;
+        void RemoveFirst() {
+            auto first = observations.begin();
+            auto ext = extensions.find(first->second);
+            if (--ext->second == 0) extensions.erase(ext);
+            observations.erase(first);
+            --count;
+        }
         bool flagged = false;
         uint64_t lastSeen100ns = 0;
     };
@@ -60,6 +70,7 @@ private:
     void PurgeExpired(uint64_t now100ns);
     void WriteState(Event& event, const KeyState& state);
 
+    uint64_t m_watermark = 0;
     bool m_enabled;
     uint64_t m_window100ns;
     uint32_t m_windowSeconds;

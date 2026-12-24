@@ -97,7 +97,7 @@ void ScheduledTaskDetector::Enrich(Event& event) {
         event.fields[field::kScheduledTaskSignals] = signals;
     }
     if (score >= 75) {
-        event.fields[field::kScheduledTaskVerdict] = "SUSPICIOUS";
+        event.fields[field::kScheduledTaskVerdict] = "MALICIOUS";
     } else if (score >= 55) {
         event.fields[field::kScheduledTaskVerdict] = "SUSPICIOUS";
     }

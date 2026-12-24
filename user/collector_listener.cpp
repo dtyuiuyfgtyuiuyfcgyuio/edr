@@ -355,7 +355,7 @@ private:
         event.fields[field::kListenerAddressFamily] = IsV6(domain) ? "ipv6" : "ipv4";
         if (!listener.imagePath.empty() && listener.processStartTime100ns != 0)
             event.fields[field::kListenerProcess] = listener.imagePath;
-        m_health.RecordEventSubmitted(!m_bus->Push(event));
+        m_health.RecordEventSubmitted(m_bus->PushDetailed(event));
     }
     void PollDelay() const {
         uint32_t waited = 0;

@@ -138,7 +138,7 @@ static int EdrPolicyValidate(const void* data, size_t size)
              * and limited broadcast. Private ranges remain valid targets. */
             if (ip == 0x00000000u || ip == 0xFFFFFFFFu ||
                 (ip & 0xFF000000u) == 0x7F000000u ||
-                (ip & 0xF0000000u) == 0xE0000000u ||
+                (ip & 0xF0000000u) >= 0xE0000000u ||
                 r->reserved != 0) {
                 return -1;
             }

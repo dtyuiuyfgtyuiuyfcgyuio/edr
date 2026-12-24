@@ -38,6 +38,15 @@ void TestRemovedRule() {
     edr::Event event = Rule("removed", "block", "out", "80", 2000000000ULL);
     detector.Enrich(event);
     FW_CHECK(event.fields.at(edr::field::kFirewallTamperScore) == "35");
+    // 35 is below every verdict tier; EDR-545 documents it as correlation evidence only.
+    FW_CHECK(event.fields.find(edr::field::kFirewallTamperVerdict) == event.fields.end());
+}
+void TestOtherInboundAllowIsBelowAlertThreshold() {
+    edr::FirewallTamperDetector detector(true, 300, 128);
+    edr::Event event = Rule("added", "allow", "in", "8080", 2000000000ULL);
+    detector.Enrich(event);
+    FW_CHECK(event.fields.at(edr::field::kFirewallTamperScore) == "50");
+    FW_CHECK(event.fields.find(edr::field::kFirewallTamperVerdict) == event.fields.end());
 }
 void TestDisabledRuleDoesNotCreateAllowFinding() {
     edr::FirewallTamperDetector detector(true, 300, 128);
@@ -56,6 +65,7 @@ void TestDisabled() {
 void RunFirewallTamperDetectorTests() {
     TestHighRiskAllow();
     TestRemovedRule();
+    TestOtherInboundAllowIsBelowAlertThreshold();
     TestDisabledRuleDoesNotCreateAllowFinding();
     TestDisabled();
 }

@@ -97,7 +97,7 @@ async function fixture(t, responseClient, extraEnv = {}, verifiedEvidence = fals
 
 test('playbook refuses missing file identity, stops, and exposes correlated audit', async t => {
     const runtime = await fixture(t, {
-        readiness: async () => ({ effective_mode: 'real', capabilities: { terminate: 'real' } }),
+        readiness: async () => ({ expected_mode_version: 2, effective_mode: 'real', capabilities: { terminate: 'real' } }),
     }, {}, true);
     const caseId = await runtime.alert({ type: 'PROCESS_START', pid: 1234,
         createTime100ns: '134000000000000000', image: 'C:\\Temp\\sample.exe' });
@@ -153,7 +153,7 @@ test('authenticated invalid business response is outcome_unknown and preserves n
         const socket = new AuthenticatedReplySocket(key, request => {
             received.push(request);
             if (request.action === 'readiness') {
-                return { requestId: request.requestId, ok: true, status: 'ready', effective_mode: 'real',
+                return { requestId: request.requestId, ok: true, status: 'ready', expected_mode_version: 2, effective_mode: 'real',
                     capabilities: { terminate: 'real' }, audit: { available: true, pending: false, writable: true } };
             }
             return { requestId: request.requestId, ok: true, status: 'invalid_business_status',
@@ -201,7 +201,7 @@ test('authenticated invalid business response is outcome_unknown and preserves n
 test('manual suspend playbook uses the native dry-run contract and records request ID', async t => {
     let suspendCalls = 0;
     const responseClient = {
-        readiness: async () => ({ effective_mode: 'dry_run', capabilities: { suspend: 'dry_run' } }),
+        readiness: async () => ({ expected_mode_version: 2, effective_mode: 'dry_run', capabilities: { suspend: 'dry_run' } }),
         suspend: async ({ target }) => {
             suspendCalls += 1;
             assert.deepEqual(target, { pid: 1234, createTime100ns: '134000000000000000' });
@@ -229,7 +229,7 @@ test('failed step and uncertain dispatch prevent later playbook actions', async 
     let terminateCalls = 0;
     let quarantineCalls = 0;
     const responseClient = {
-        readiness: async () => ({ effective_mode: 'real', capabilities: { terminate: 'real', quarantine: 'real' },
+        readiness: async () => ({ expected_mode_version: 2, effective_mode: 'real', capabilities: { terminate: 'real', quarantine: 'real' },
             audit: { available: true, pending: false, writable: true } }),
         terminate: async () => {
             terminateCalls += 1;
@@ -373,7 +373,7 @@ test('playbook reports outcome audit storage failure as unresolved with the curr
     let auditPath;
     let suspendCalls = 0;
     const responseClient = {
-        readiness: async () => ({ effective_mode: 'dry_run', capabilities: { suspend: 'dry_run' } }),
+        readiness: async () => ({ expected_mode_version: 2, effective_mode: 'dry_run', capabilities: { suspend: 'dry_run' } }),
         suspend: async () => {
             suspendCalls += 1;
             fs.unlinkSync(auditPath);
@@ -409,7 +409,7 @@ test('playbook stops with audit_failed before a real action when audit readiness
     ];
     let terminateCalls = 0;
     const responseClient = {
-        readiness: async () => ({ effective_mode: 'real', capabilities: { terminate: 'real' },
+        readiness: async () => ({ expected_mode_version: 2, effective_mode: 'real', capabilities: { terminate: 'real' },
             audit: states[(terminateCalls + readinessCalls++) % states.length] }),
         terminate: async () => {
             terminateCalls += 1;
@@ -452,7 +452,7 @@ test('playbook does not dispatch if the attempt cannot be audited', async t => {
 test('a dry-run step cannot lead into a real isolation step', async t => {
     let isolationCalls = 0;
     const responseClient = {
-        readiness: async () => ({ effective_mode: 'real', capabilities: { host_isolation: 'real' } }),
+        readiness: async () => ({ expected_mode_version: 2, effective_mode: 'real', capabilities: { terminate: 'real', host_isolation: 'real' } }),
         isolate: async () => { isolationCalls += 1; return { ok: true, status: 'isolated' }; },
     };
     const runtime = await fixture(t, responseClient, {
@@ -474,3 +474,35 @@ test('a dry-run step cannot lead into a real isolation step', async t => {
     const audit = await (await runtime.send(`/api/response/audit?runId=${body.runId}&phase=outcome`)).json();
     assert.equal(audit.records[0].error, 'a prior playbook step was dry_run');
 });
+
+for (const action of ['terminate', 'suspend', 'resume']) {
+    test('playbook binds dry run to the matching capability for ' + action, async t => {
+        let ready;
+        const calls = [];
+        const runtime = await fixture(t, {
+            readiness: async () => ready,
+            [action]: async input => {
+                calls.push(input);
+                return { ok: true, effective_mode: 'dry_run', status: 'accepted', requestId: crypto.randomUUID() };
+            },
+        }, {}, true);
+        const id = 'check-mode-' + action;
+        await createSingleStepPlaybook(runtime, id, action);
+        const caseId = await runtime.alert({ type: 'PROCESS_START', pid: 1234, createTime100ns: '134000000000000001' });
+        for (const [global, capability, version, status] of [
+            ['dry_run', 'real', 2, action === 'terminate' ? 'native_not_ready' : 'local_only'],
+            ['dry_run', undefined, 2, 'native_not_ready'],
+            ['dry_run', 'dry_run', undefined, 'local_only'],
+            ['dry_run', 'dry_run', 2, 'native_dry_run_accepted'],
+            ['real', 'dry_run', 2, action === 'terminate' ? 'native_not_ready' : 'native_dry_run_accepted'],
+        ]) {
+            calls.length = 0;
+            ready = { effective_mode: global, expected_mode_version: version, capabilities: { [action]: capability } };
+            const result = await runtime.send('/api/playbooks/' + id + '/run', 'admin-key', 'POST', { caseIds: [caseId] });
+            const body = await result.json();
+            assert.equal(calls.length, status === 'native_dry_run_accepted' ? 1 : 0, JSON.stringify(ready));
+            assert.equal(body.steps[0].status, status);
+            if (calls.length) assert.equal(calls[0].expectedMode, 'dry_run');
+        }
+    });
+}

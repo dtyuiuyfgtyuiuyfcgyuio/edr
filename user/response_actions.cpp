@@ -2,8 +2,7 @@
 
 #include <sddl.h>
 #include <tlhelp32.h>
-#include <bcrypt.h>
-#include <wincrypt.h>
+#include "quarantine_actions.h"
 #include <shlobj.h>
 
 #pragma comment(lib, "shell32.lib")
@@ -13,7 +12,6 @@
 #include "../common/edr_ioctl.h"
 
 #include <algorithm>
-#include <array>
 #include <cstring>
 #include <cwctype>
 #include <deque>
@@ -77,6 +75,8 @@ ResponseActionResult Reject(const ResponseActionRequest& request,
     ResponseActionResult result;
     result.requestId = request.requestId;
     result.status = status;
+    result.auditWritten = false;
+    result.auditSkipped = result.status != "audit_failed";
     result.win32Error = error;
     return result;
 }
@@ -87,6 +87,8 @@ DeleteFileResult RejectDeleteFile(const DeleteFileRequest& request,
     result.requestId = request.requestId;
     result.path = request.path;
     result.status = status;
+    result.auditWritten = false;
+    result.auditSkipped = result.status != "audit_failed";
     result.win32Error = error;
     return result;
 }
@@ -207,54 +209,6 @@ bool ValidDeletePath(const std::wstring& path) {
     return !IsProtectedPath(expandedPath);
 }
 
-std::string HexString(const unsigned char* data, size_t size) {
-    static const char kHex[] = "0123456789abcdef";
-    std::string out(size * 2, '0');
-    for (size_t i = 0; i < size; ++i) {
-        out[i * 2] = kHex[data[i] >> 4];
-        out[i * 2 + 1] = kHex[data[i] & 0x0f];
-    }
-    return out;
-}
-
-std::string Sha256HexFile(const std::wstring& path) {
-    BCRYPT_ALG_HANDLE alg = nullptr;
-    BCRYPT_HASH_HANDLE hash = nullptr;
-    DWORD objSize = 0, resultSize = 0;
-    std::vector<unsigned char> obj;
-    NTSTATUS status = BCryptOpenAlgorithmProvider(
-        &alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0);
-    if (status >= 0) status = BCryptGetProperty(
-        alg, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&objSize),
-        sizeof(objSize), &resultSize, 0);
-    if (status >= 0) {
-        obj.resize(objSize);
-        status = BCryptCreateHash(alg, &hash, obj.data(), objSize, nullptr, 0, 0);
-    }
-    struct Guard {
-        BCRYPT_ALG_HANDLE a; BCRYPT_HASH_HANDLE h;
-        ~Guard() { if (h) BCryptDestroyHash(h); if (a) BCryptCloseAlgorithmProvider(a, 0); }
-    } guard{alg, hash};
-    if (status < 0) return {};
-
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return {};
-    constexpr DWORD kChunk = 65536;
-    std::vector<unsigned char> buffer(kChunk);
-    DWORD read = 0;
-    while (ReadFile(file, buffer.data(), kChunk, &read, nullptr) && read > 0) {
-        status = BCryptHashData(hash, buffer.data(), read, 0);
-        if (status < 0) { CloseHandle(file); return {}; }
-    }
-    CloseHandle(file);
-    std::array<unsigned char, 32> digest{};
-    status = BCryptFinishHash(hash, digest.data(), static_cast<ULONG>(digest.size()), 0);
-    if (status < 0) return {};
-    return HexString(digest.data(), digest.size());
-}
-
 } // namespace
 
 bool ResponseFileIdentity::operator==(const ResponseFileIdentity& other) const {
@@ -304,25 +258,10 @@ bool NativeResponseActionPlatform::FileIdentity(const std::wstring& path,
     return true;
 }
 
-bool NativeResponseActionPlatform::OpenFileForDelete(
-        const std::wstring& path, HANDLE& file, ResponseFileIdentity& identity,
-        DWORD& error) {
-    file = CreateFileW(path.c_str(), DELETE | FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        file = nullptr;
-        error = LastErrorOr(ERROR_ACCESS_DENIED);
-        return false;
-    }
+namespace {
 
-    auto fail = [&](DWORD failure) {
-        error = failure;
-        CloseHandle(file);
-        file = nullptr;
-        return false;
-    };
-
+bool ValidateDeleteHandle(HANDLE file, DWORD& error) {
+    auto fail = [&](DWORD failure) { error = failure; return false; };
     FILE_ATTRIBUTE_TAG_INFO attributes = {};
     if (!GetFileInformationByHandleEx(file, FileAttributeTagInfo,
                                       &attributes, sizeof(attributes)))
@@ -346,6 +285,31 @@ bool NativeResponseActionPlatform::OpenFileForDelete(
         finalPath[2] != L'\\' || !ValidDeletePath(finalPath))
         return fail(ERROR_ACCESS_DENIED);
 
+    return true;
+}
+
+} // namespace
+
+bool NativeResponseActionPlatform::OpenFileForDelete(
+        const std::wstring& path, HANDLE& file, ResponseFileIdentity& identity,
+        DWORD& error, bool readContents) {
+    file = CreateFileW(path.c_str(), DELETE | FILE_READ_ATTRIBUTES |
+        (readContents ? GENERIC_READ : 0), FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        file = nullptr;
+        error = LastErrorOr(ERROR_ACCESS_DENIED);
+        return false;
+    }
+
+    auto fail = [&](DWORD failure) {
+        error = failure;
+        CloseHandle(file);
+        file = nullptr;
+        return false;
+    };
+
+    if (!ValidateDeleteHandle(file, error)) return fail(error);
     FILE_ID_INFO info = {};
     if (!GetFileInformationByHandleEx(file, FileIdInfo, &info, sizeof(info)))
         return fail(LastErrorOr(ERROR_NOT_SUPPORTED));
@@ -354,8 +318,16 @@ bool NativeResponseActionPlatform::OpenFileForDelete(
     return true;
 }
 
+bool NativeResponseActionPlatform::HashDeleteHandle(
+        HANDLE file, std::string& sha256Hex, DWORD& error) {
+    // The quarantine implementation rewinds the retained handle, rejects
+    // failed reads (including after a valid prefix) and uses CNG SHA-256.
+    return NativeQuarantinePlatform{}.Hash(file, sha256Hex, error);
+}
+
 bool NativeResponseActionPlatform::DeleteFileHandle(HANDLE file,
                                                      DWORD& error) {
+    if (!ValidateDeleteHandle(file, error)) return false;
     FILE_DISPOSITION_INFO disposition = {};
     disposition.DeleteFile = TRUE;
     if (SetFileInformationByHandle(file, FileDispositionInfo, &disposition,
@@ -534,20 +506,9 @@ bool NativeResponseActionPlatform::Terminate(HANDLE process, DWORD& error) {
         }
     }
 
-    /* Stage 2: suspend every thread first so a self-re-spawn watchdog
-     * cannot interfere, then retry termination on the same handle. */
-    if (pid != 0) {
-        DWORD suspendError = 0;
-        (void)Suspend(process, targetCreateTime, suspendError);
-        if (TerminateProcess(process, 1)) {
-            WaitForSingleObject(process, kEscalationSettleMs);
-            return true;
-        }
-        error = GetLastError();
-        if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0) return true;
-    }
-
-    /* Stage 3: contain inside a kill-on-close job object, then force
+    /* Never acquire an implicit suspension here. Only the executor knows
+     * which thread handles must be released on failure or an unconfirmed exit. */
+    /* Stage 2: contain inside a kill-on-close job object, then force
      * the job to terminate now rather than waiting for handle cleanup. */
     if (pid != 0) {
         HANDLE job = CreateJobObjectW(nullptr, nullptr);
@@ -709,81 +670,148 @@ bool ProcessHandleMatches(HANDLE process, uint64_t expectedCreateTime,
 
 } // namespace
 
-bool NativeResponseActionPlatform::Suspend(
-        HANDLE process, uint64_t expectedCreateTime100ns, DWORD& error) {
-    error = ERROR_SUCCESS;
-    if (!ProcessHandleMatches(process, expectedCreateTime100ns, error))
-        return false;
+bool NativeResponseActionPlatform::ThreadIds(
+        HANDLE process, uint64_t expected, std::vector<DWORD>& ids, DWORD& error) {
+    if (!ProcessHandleMatches(process, expected, error)) return false;
     const DWORD pid = GetProcessId(process);
-
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (snapshot == INVALID_HANDLE_VALUE) {
         error = LastErrorOr(ERROR_GEN_FAILURE);
         return false;
     }
-    DWORD suspended = 0;
+    struct SnapshotGuard {
+        HANDLE handle;
+        ~SnapshotGuard() { CloseHandle(handle); }
+    } guard{snapshot};
     THREADENTRY32 entry = {};
     entry.dwSize = sizeof(entry);
     for (BOOL ok = Thread32First(snapshot, &entry); ok;
          ok = Thread32Next(snapshot, &entry)) {
-        if (entry.th32OwnerProcessID != pid) continue;
-        HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME |
-                                   THREAD_QUERY_LIMITED_INFORMATION,
-                                   FALSE, entry.th32ThreadID);
-        if (thread != nullptr) {
-            if (GetProcessIdOfThread(thread) == pid &&
-                ProcessHandleMatches(process, expectedCreateTime100ns, error)) {
-                if (SuspendThread(thread) != static_cast<DWORD>(-1)) {
-                    if (ProcessHandleMatches(process,
-                            expectedCreateTime100ns, error)) {
-                        ++suspended;
-                    } else {
-                        (void)ResumeThread(thread);
-                    }
+        if (entry.th32OwnerProcessID == pid) ids.push_back(entry.th32ThreadID);
+    }
+    const DWORD last = GetLastError();
+    if (last != ERROR_NO_MORE_FILES || ids.empty()) {
+        error = last == ERROR_SUCCESS ? ERROR_GEN_FAILURE : last;
+        return false;
+    }
+    return ProcessHandleMatches(process, expected, error);
+}
+
+bool NativeResponseActionPlatform::OpenOwnedThread(
+        HANDLE process, uint64_t expected, DWORD tid, HANDLE& thread, DWORD& error) {
+    thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION |
+                        SYNCHRONIZE, FALSE, tid);
+    if (!thread) {
+        error = LastErrorOr(ERROR_ACCESS_DENIED);
+        return false;
+    }
+    if (GetProcessIdOfThread(thread) != GetProcessId(process) ||
+        !ProcessHandleMatches(process, expected, error)) {
+        CloseHandle(thread);
+        thread = nullptr;
+        error = ERROR_INVALID_HANDLE;
+        return false;
+    }
+    return true;
+}
+
+bool NativeResponseActionPlatform::ChangeThread(
+        HANDLE thread, bool suspend, DWORD& previous, DWORD& error) {
+    previous = suspend ? SuspendThread(thread) : ResumeThread(thread);
+    if (previous != static_cast<DWORD>(-1)) return true;
+    error = LastErrorOr(ERROR_ACCESS_DENIED);
+    return false;
+}
+
+bool NativeResponseActionPlatform::ThreadExited(HANDLE thread) {
+    return WaitForSingleObject(thread, 0) == WAIT_OBJECT_0;
+}
+
+namespace {
+
+/* A successful increment owns exactly one decrement on exactly this thread.
+ * Re-enumeration would also resume newly created threads or a reused TID. */
+class ThreadChange {
+public:
+    ThreadChange(IResponseActionPlatform& platform, ResponseActionResult& result)
+        : platform_(platform), result_(result) {}
+    ThreadChange(const ThreadChange&) = delete;
+    ThreadChange& operator=(const ThreadChange&) = delete;
+    ~ThreadChange() {
+        for (HANDLE thread : held_) {
+            if (!committed_ && !platform_.ThreadExited(thread)) {
+                DWORD previous = 0, error = ERROR_SUCCESS;
+                if (!platform_.ChangeThread(thread, false, previous, error) &&
+                    !platform_.ThreadExited(thread)) {
+                    ++result_.threadsRollbackFailed;
+                    result_.win32Error = error;
                 }
             }
-            CloseHandle(thread);
-            if (error == ERROR_INVALID_PARAMETER) break;
+            platform_.Close(thread);
         }
     }
-    CloseHandle(snapshot);
-    if (suspended == 0) { error = ERROR_ACCESS_DENIED; return false; }
-    return true;
-}
+    void Commit() { committed_ = true; }
 
-bool NativeResponseActionPlatform::Resume(
-        HANDLE process, uint64_t expectedCreateTime100ns, DWORD& error) {
-    error = ERROR_SUCCESS;
-    if (!ProcessHandleMatches(process, expectedCreateTime100ns, error))
-        return false;
-    const DWORD pid = GetProcessId(process);
-
-    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if (snapshot == INVALID_HANDLE_VALUE) {
-        error = LastErrorOr(ERROR_GEN_FAILURE);
-        return false;
-    }
-    DWORD resumed = 0;
-    THREADENTRY32 entry = {};
-    entry.dwSize = sizeof(entry);
-    for (BOOL ok = Thread32First(snapshot, &entry); ok;
-         ok = Thread32Next(snapshot, &entry)) {
-        if (entry.th32OwnerProcessID != pid) continue;
-        HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME |
-                                   THREAD_QUERY_LIMITED_INFORMATION,
-                                   FALSE, entry.th32ThreadID);
-        if (thread != nullptr) {
-            if (GetProcessIdOfThread(thread) == pid &&
-                ProcessHandleMatches(process, expectedCreateTime100ns, error) &&
-                ResumeThread(thread) != static_cast<DWORD>(-1)) ++resumed;
-            CloseHandle(thread);
-            if (error == ERROR_INVALID_PARAMETER) break;
+    bool Apply(HANDLE process, uint64_t expected, bool suspend, DWORD& error) {
+        error = ERROR_SUCCESS;
+        std::vector<DWORD> ids;
+        if (!platform_.ThreadIds(process, expected, ids, error)) return false;
+        held_.reserve(ids.size()); // no allocation after the first increment
+        const auto failures = result_.threadsFailed;
+        for (const DWORD id : ids) {
+            ++result_.threadsObserved;
+            HANDLE thread = nullptr;
+            DWORD local = ERROR_SUCCESS;
+            if (!platform_.OpenOwnedThread(process, expected, id, thread, local)) {
+                if (local == ERROR_INVALID_PARAMETER) ++result_.threadsExited;
+                else { ++result_.threadsFailed; error = local; }
+                continue;
+            }
+            DWORD previous = 0;
+            if (platform_.ThreadExited(thread)) {
+                ++result_.threadsExited;
+            } else if (!platform_.ChangeThread(thread, suspend, previous, local)) {
+                if (platform_.ThreadExited(thread)) ++result_.threadsExited;
+                else { ++result_.threadsFailed; error = local; }
+            } else {
+                ++changed_;
+                if (suspend) held_.push_back(thread);
+                if (!suspend && previous > 1) {
+                    // A prior suspension remains. Never drain multiple counts.
+                    ++result_.threadsFailed;
+                    error = ERROR_PARTIAL_COPY;
+                } else {
+                    ++result_.threadsSucceeded;
+                }
+                if (suspend) continue;
+            }
+            platform_.Close(thread);
         }
+        if (result_.threadsFailed != failures || changed_ == 0) {
+            if (error == ERROR_SUCCESS) error = ERROR_NOT_FOUND;
+            return false;
+        }
+        uint64_t observed = 0;
+        if (!platform_.CreateTime(process, observed, error) || observed != expected) {
+            if (error == ERROR_SUCCESS) error = ERROR_INVALID_PARAMETER;
+            return false;
+        }
+        return true;
     }
-    CloseHandle(snapshot);
-    if (resumed == 0) { error = ERROR_ACCESS_DENIED; return false; }
-    return true;
+    bool Partial() const { return changed_ > 0; }
+private:
+    IResponseActionPlatform& platform_;
+    ResponseActionResult& result_;
+    std::vector<HANDLE> held_;
+    size_t changed_ = 0;
+    bool committed_ = false;
+};
+
+void AccountForRollback(ResponseActionResult& result) {
+    if (result.threadsRollbackFailed) result.status = "outcome_unknown";
 }
+
+} // namespace
 
 bool NativeResponseActionPlatform::IsAlive(uint32_t pid, DWORD& error) {
     HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
@@ -890,6 +918,7 @@ ResponseActionResult ResponseActionExecutor::Execute(
             } catch (...) { snapshotOk = false; }
             result.snapshotCaptured = snapshotOk;
         }
+        ThreadChange change(platform_, result);
         if (!snapshotOk) {
             result.status = "snapshot_failed";
             result.evidencePath.clear();
@@ -900,6 +929,10 @@ ResponseActionResult ResponseActionExecutor::Execute(
             result.status = "identity_changed";
             result.win32Error = createTime == request.createTime100ns
                 ? error : ERROR_INVALID_PARAMETER;
+        } else if (request.suspendBeforeTerminate &&
+                   !change.Apply(raw, request.createTime100ns, true, error)) {
+            result.status = change.Partial() ? "partial_suspend" : "suspend_failed";
+            result.win32Error = error;
         } else if (!platform_.Terminate(raw, error)) {
             result.status = "terminate_failed";
             result.win32Error = error;
@@ -907,6 +940,7 @@ ResponseActionResult ResponseActionExecutor::Execute(
             result.terminationRequested = true;
             DWORD wait = platform_.Wait(raw, waitMs_, error);
             if (wait == WAIT_OBJECT_0) {
+                change.Commit();
                 result.exitObserved = true;
                 result.status = "terminated";
             } else if (wait == WAIT_TIMEOUT) {
@@ -918,6 +952,7 @@ ResponseActionResult ResponseActionExecutor::Execute(
             }
         }
     }
+    AccountForRollback(result);
     if (!audit_.Outcome(result, auditError)) {
         result.auditWritten = false;
         emergency_.AuditFailure(result, auditError);
@@ -983,7 +1018,6 @@ ResponseActionResult ResponseActionExecutor::ExecuteTree(
         ResponseProcessIdentity identity;
         uint32_t depth = 0;
         bool root = false;
-        std::wstring parentImage; /* parent process image path for whitelist */
     };
 
     std::vector<TreeNode> plan;
@@ -998,7 +1032,7 @@ ResponseActionResult ResponseActionExecutor::ExecuteTree(
     ResponseProcessIdentity rootIdentity;
     rootIdentity.pid = request.pid;
     rootIdentity.createTime100ns = request.createTime100ns;
-    frontier.push_back(TreeNode{rootIdentity, 0, true, L""});
+    frontier.push_back(TreeNode{rootIdentity, 0, true});
     queued.insert(request.pid);
 
     while (!frontier.empty()) {
@@ -1040,25 +1074,7 @@ ResponseActionResult ResponseActionExecutor::ExecuteTree(
                 truncated = true;
                 break;
             }
-            std::wstring parentImage;
-            if (current.identity.pid != request.pid) {
-                HANDLE parentHandle = nullptr;
-                DWORD parentError = ERROR_SUCCESS;
-                if (platform_.Open(current.identity.pid, parentHandle, parentError)) {
-                    std::wstring parentPath, parentBase;
-                    uint64_t openedParentCreateTime = 0;
-                    if (platform_.CreateTime(parentHandle,
-                            openedParentCreateTime, parentError) &&
-                        openedParentCreateTime == current.identity.createTime100ns &&
-                        platform_.Image(parentHandle, parentPath, parentBase,
-                                        parentError)) {
-                        parentImage = parentPath;
-                    }
-                    platform_.Close(parentHandle);
-                }
-            }
-            frontier.push_back(TreeNode{child, current.depth + 1, false,
-                                        parentImage});
+            frontier.push_back(TreeNode{child, current.depth + 1, false});
         }
     }
 
@@ -1157,28 +1173,40 @@ ResponseActionResult ResponseActionExecutor::ExecuteTree(
         return outcome;
     };
 
-    auto suspendIfRequested = [&](HANDLE process, uint64_t createTime,
-                                 std::string& status, bool& suspended) -> bool {
-        suspended = false;
-        if (!request.suspendBeforeTerminate) return true;
-        if (platform_.Suspend(process, createTime, error)) {
-            suspended = true;
-            ++result.treeSuspended;
-            return true;
+    auto parentPermitsAction = [&](const ResponseProcessIdentity& child) {
+        if (request.parentImageWhitelist.empty()) return true;
+        if (child.parentPid == request.pid) {
+            return !path.empty() && child.parentCreateTime100ns == request.createTime100ns &&
+                !ContainsWhitelistToken(path, request.parentImageWhitelist);
         }
-        status = "suspend_failed";
-        return false;
+        HANDLE parent = nullptr;
+        DWORD parentError = ERROR_SUCCESS;
+        if (!platform_.Open(child.parentPid, parent, parentError)) return false;
+        Guard parentGuard{platform_, parent};
+        uint64_t parentTime = 0;
+        std::wstring parentPath, parentBase;
+        return platform_.CreateTime(parent, parentTime, parentError) &&
+            parentTime == child.parentCreateTime100ns &&
+            platform_.Image(parent, parentPath, parentBase, parentError) &&
+            !parentPath.empty() &&
+            !ContainsWhitelistToken(parentPath, request.parentImageWhitelist);
     };
 
-    auto resumeIfNeeded = [&](HANDLE process, uint64_t createTime,
-                              bool suspended) {
-        if (!suspended) return;
-        DWORD resumeError = ERROR_SUCCESS;
-        platform_.Resume(process, createTime, resumeError);
+    auto suspendIfRequested = [&](ThreadChange& change, HANDLE process, uint64_t createTime) {
+        if (!request.suspendBeforeTerminate) return true;
+        if (!change.Apply(process, createTime, true, error)) {
+            result.status = change.Partial() ? "partial_suspend" : "suspend_failed";
+            result.win32Error = error;
+            return false;
+        }
+        ++result.treeSuspended;
+        return true;
     };
 
     std::vector<TreeNode> reversePlan(plan.rbegin(), plan.rend());
     for (const TreeNode& node : reversePlan) {
+        if (result.threadsRollbackFailed) break;
+        ThreadChange change(platform_, result);
         if (node.root) {
             uint64_t before = 0;
             if (!platform_.CreateTime(raw, before, error) ||
@@ -1188,23 +1216,16 @@ ResponseActionResult ResponseActionExecutor::ExecuteTree(
                     ? error : ERROR_INVALID_PARAMETER;
                 break;
             }
-            bool suspended = false;
-            if (!suspendIfRequested(raw, node.identity.createTime100ns,
-                                   result.status, suspended)) {
-                result.win32Error = error;
-                break;
-            }
+            if (!suspendIfRequested(change, raw, node.identity.createTime100ns)) break;
             uint64_t beforeTerminate = 0;
             if (!platform_.CreateTime(raw, beforeTerminate, error) ||
                 beforeTerminate != node.identity.createTime100ns) {
-                resumeIfNeeded(raw, node.identity.createTime100ns, suspended);
                 result.status = "identity_changed";
                 result.win32Error = beforeTerminate == node.identity.createTime100ns
                     ? error : ERROR_INVALID_PARAMETER;
                 break;
             }
             if (!platform_.Terminate(raw, error)) {
-                resumeIfNeeded(raw, node.identity.createTime100ns, suspended);
                 result.status = "terminate_failed";
                 result.win32Error = error;
                 break;
@@ -1212,6 +1233,7 @@ ResponseActionResult ResponseActionExecutor::ExecuteTree(
             result.terminationRequested = true;
             DWORD wait = settle(raw);
             if (wait == WAIT_OBJECT_0) {
+                change.Commit();
                 result.exitObserved = true;
                 result.status = "terminated";
             } else if (wait == WAIT_TIMEOUT) {
@@ -1227,8 +1249,7 @@ ResponseActionResult ResponseActionExecutor::ExecuteTree(
             result.childrenSkipped++;
             continue;
         }
-        if (!request.parentImageWhitelist.empty() &&
-            ContainsWhitelistToken(node.parentImage, request.parentImageWhitelist)) {
+        if (!parentPermitsAction(node.identity)) {
             result.childrenSkipped++;
             continue;
         }
@@ -1280,31 +1301,30 @@ ResponseActionResult ResponseActionExecutor::ExecuteTree(
             result.childrenSkipped++;
             continue;
         }
-        bool suspended = false;
-        if (!suspendIfRequested(process, node.identity.createTime100ns,
-                                result.status, suspended)) {
-            result.childrenSkipped++;
-            continue;
+        if (!suspendIfRequested(change, process, node.identity.createTime100ns)) {
+            ++result.childrenSkipped;
+            break;
         }
         uint64_t childRecheck = 0;
         if (!platform_.CreateTime(process, childRecheck, error) ||
             childRecheck != node.identity.createTime100ns) {
-            resumeIfNeeded(process, node.identity.createTime100ns, suspended);
             result.childrenSkipped++;
             continue;
         }
         if (!platform_.Terminate(process, error)) {
-            resumeIfNeeded(process, node.identity.createTime100ns, suspended);
             result.childrenFailed++;
             continue;
         }
         DWORD wait = settle(process);
-        if (wait == WAIT_OBJECT_0)
+        if (wait == WAIT_OBJECT_0) {
+            change.Commit();
             result.childrenTerminated++;
-        else
+        } else {
             result.childrenFailed++;
+        }
     }
 
+    AccountForRollback(result);
     if (result.status == "terminated") {
         if (result.childrenFailed > 0) result.status = "child_terminate_failed";
         else if (result.childrenSkipped > 0) result.status = "partial_tree";
@@ -1333,12 +1353,9 @@ ResponseActionResult ResponseActionExecutor::ExecuteResume(
 
 ResponseActionResult ResponseActionExecutor::ExecuteSimple(
         const ResponseActionRequest& request, SimpleAction action) {
-    const char* actionName = action == SimpleAction::Suspend ? "suspend"
-        : action == SimpleAction::Resume ? "resume" : "terminate";
-    const char* failStatus = action == SimpleAction::Suspend ? "suspend_failed"
-        : action == SimpleAction::Resume ? "resume_failed" : "terminate_failed";
-    const char* okStatus = action == SimpleAction::Suspend ? "suspended"
-        : action == SimpleAction::Resume ? "resumed" : "terminated";
+    const char* actionName = action == SimpleAction::Suspend ? "suspend" : "resume";
+    const char* failStatus = action == SimpleAction::Suspend ? "suspend_failed" : "resume_failed";
+    const char* okStatus = action == SimpleAction::Suspend ? "suspended" : "resumed";
     if (request.requestId.empty() || request.reason.empty() ||
         request.createTime100ns == 0 || request.pid == 0 || request.pid == 4 ||
         request.pid == GetCurrentProcessId())
@@ -1365,13 +1382,7 @@ ResponseActionResult ResponseActionExecutor::ExecuteSimple(
                !platform_.FileIdentity(selfPath, selfIdentity, error)) {
         return Reject(request, "identity_check_failed", error);
     }
-    // suspend/resume must respect same blacklist as terminate including svchost
-    bool denied = DeniedImage(base);
-    if (action != SimpleAction::Terminate) {
-        std::wstring lower = Lower(base);
-        if (lower == L"svchost.exe") denied = true;
-    }
-    if (denied || targetIdentity == selfIdentity ||
+    if (DeniedTreeChild(base) || targetIdentity == selfIdentity ||
         (!selfBase.empty() && Lower(base) == Lower(selfBase)))
         return Reject(request, "policy_rejected");
     if (!platform_.Critical(raw, critical, error) || critical)
@@ -1397,8 +1408,7 @@ ResponseActionResult ResponseActionExecutor::ExecuteSimple(
     ResponseActionResult result;
     result.requestId = request.requestId;
     if (action == SimpleAction::Suspend) result.suspendRequested = true;
-    else if (action == SimpleAction::Resume) result.resumeRequested = true;
-    else result.terminationRequested = true;
+    else result.resumeRequested = true;
 
     uint64_t recheck = 0;
     if (!platform_.CreateTime(raw, recheck, error) ||
@@ -1406,32 +1416,19 @@ ResponseActionResult ResponseActionExecutor::ExecuteSimple(
         result.status = "identity_changed";
         result.win32Error = recheck == request.createTime100ns ? error : ERROR_INVALID_PARAMETER;
     } else {
-        bool ok = false;
-        if (action == SimpleAction::Suspend)
-            ok = platform_.Suspend(raw, request.createTime100ns, error);
-        else if (action == SimpleAction::Resume)
-            ok = platform_.Resume(raw, request.createTime100ns, error);
-        else ok = platform_.Terminate(raw, error);
-        if (!ok) {
-            result.status = failStatus;
+        ThreadChange change(platform_, result);
+        const bool suspend = action == SimpleAction::Suspend;
+        if (!change.Apply(raw, request.createTime100ns, suspend, error)) {
+            result.status = change.Partial()
+                ? (suspend ? "partial_suspend" : "partial_resume") : failStatus;
             result.win32Error = error;
         } else {
+            change.Commit();
             result.status = okStatus;
             result.win32Error = ERROR_SUCCESS;
-            if (action == SimpleAction::Terminate) {
-                result.terminationRequested = true;
-                DWORD wait = platform_.Wait(raw, waitMs_, error);
-                if (wait == WAIT_OBJECT_0) result.exitObserved = true;
-                else if (wait == WAIT_TIMEOUT) {
-                    result.status = "termination_pending";
-                    result.win32Error = WAIT_TIMEOUT;
-                } else {
-                    result.status = "wait_failed";
-                    result.win32Error = error;
-                }
-            }
         }
     }
+    AccountForRollback(result);
     if (!audit_.OutcomeAction(result, actionName, auditError)) {
         result.auditWritten = false;
         emergency_.AuditFailure(result, auditError);
@@ -1439,17 +1436,8 @@ ResponseActionResult ResponseActionExecutor::ExecuteSimple(
     return result;
 }
 
-bool ResponseActionExecutor::VerifyNotSelf(const std::wstring& path,
-                                           DWORD& error) const {
-    ResponseFileIdentity identity;
-    if (!platform_.FileIdentity(path, identity, error)) {
-        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
-            error = ERROR_SUCCESS;
-            return true;
-        }
-        return false;
-    }
-
+bool ResponseActionExecutor::VerifyNotSelf(
+        const ResponseFileIdentity& identity, DWORD& error) const {
     /* The server normally supplies the agent identity at startup. Keep the
      * executor safe when embedded callers omit it: resolve the current image
      * through the platform seam before allowing a file delete. */
@@ -1484,33 +1472,42 @@ DeleteFileResult ResponseActionExecutor::ExecuteDeleteFile(
     }
 
     DWORD error = ERROR_SUCCESS;
-    if (!VerifyNotSelf(path, error)) {
+    ResponseFileIdentity expected, opened;
+    const bool existed = platform_.FileIdentity(path, expected, error);
+    if (!existed && error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)
+        return RejectDeleteFile(request, "identity_check_failed", error);
+    if (existed && !VerifyNotSelf(expected, error))
         return RejectDeleteFile(request, "policy_rejected", error);
-    }
 
-    if (!request.sha256Hex.empty()) {
-        std::string actual = Sha256HexFile(path);
-        std::string expected = request.sha256Hex;
-        std::transform(expected.begin(), expected.end(), expected.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        if (actual.empty() || actual != expected) {
-            return RejectDeleteFile(request, "hash_mismatch",
-                                    actual.empty() ? ERROR_FILE_NOT_FOUND
-                                   : ERROR_INVALID_DATA);
-        }
-    }
+    // Acquire a write/delete-exclusive handle before reading any content.
+    // The path observed by policy must still name this exact object.
+    HANDLE file = nullptr;
+    const bool needsHash = !request.sha256Hex.empty();
+    if (existed && !platform_.OpenFileForDelete(path, file, opened, error, needsHash) &&
+        error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)
+        return RejectDeleteFile(request, "identity_check_failed", error);
+    struct DeleteGuard {
+        IResponseActionPlatform& platform;
+        HANDLE handle;
+        ~DeleteGuard() { if (handle) platform.Close(handle); }
+    } guard{platform_, file};
+    if (file && !(opened == expected))
+        return RejectDeleteFile(request, "identity_changed", ERROR_INVALID_DATA);
 
-    /* Bind the audited request to the file object observed during policy
-     * validation. The eventual delete uses a retained handle whose identity
-     * is read from the handle itself; no path operation follows the check. */
-    ResponseFileIdentity expectedIdentity;
-    DWORD identityError = ERROR_SUCCESS;
-    bool expectedExists = platform_.FileIdentity(path, expectedIdentity,
-                                                 identityError);
-    if (!expectedExists && identityError != ERROR_FILE_NOT_FOUND &&
-        identityError != ERROR_PATH_NOT_FOUND) {
-        return RejectDeleteFile(request, "identity_check_failed", identityError);
-    }
+    std::string expectedHash = request.sha256Hex;
+    std::transform(expectedHash.begin(), expectedHash.end(), expectedHash.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    auto verifyContent = [&]() {
+        if (!needsHash) return true;
+        if (!file) { error = ERROR_FILE_NOT_FOUND; return false; }
+        std::string actual;
+        error = ERROR_SUCCESS;
+        if (!platform_.HashDeleteHandle(file, actual, error)) return false;
+        if (actual == expectedHash) return true;
+        error = ERROR_INVALID_DATA;
+        return false;
+    };
+    if (!verifyContent()) return RejectDeleteFile(request, "hash_mismatch", error);
 
     std::string auditError;
     if (!audit_.AttemptDeleteFile(request, auditError)) {
@@ -1524,41 +1521,35 @@ DeleteFileResult ResponseActionExecutor::ExecuteDeleteFile(
     result.requestId = request.requestId;
     result.path = request.path;
 
-    HANDLE deleteHandle = nullptr;
-    ResponseFileIdentity handleIdentity;
+    ResponseFileIdentity current;
     error = ERROR_SUCCESS;
-    if (!platform_.OpenFileForDelete(path, deleteHandle, handleIdentity, error)) {
-        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+    if (!file) {
+        // An absent target never authorizes an object appearing later.
+        if (platform_.FileIdentity(path, current, error)) {
+            result.status = "identity_changed";
+            result.win32Error = ERROR_INVALID_DATA;
+        } else if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
             result.deleted = true;
             result.status = "already_gone";
         } else {
             result.status = "identity_check_failed";
             result.win32Error = error;
         }
+    } else if (!platform_.FileIdentity(path, current, error)) {
+        result.status = "identity_check_failed";
+        result.win32Error = error;
+    } else if (!(current == opened)) {
+        result.status = "identity_changed";
+        result.win32Error = ERROR_INVALID_DATA;
+    } else if (!verifyContent()) {
+        result.status = "hash_mismatch";
+        result.win32Error = error;
+    } else if (!platform_.DeleteFileHandle(file, error)) {
+        result.status = "delete_failed";
+        result.win32Error = error;
     } else {
-        struct DeleteHandleGuard {
-            IResponseActionPlatform& platform;
-            HANDLE handle;
-            ~DeleteHandleGuard() { platform.Close(handle); }
-        } deleteGuard{platform_, deleteHandle};
-
-        if (!expectedExists) {
-            /* The request was audited while the path did not name a file.
-             * A later-created object cannot inherit that authorization. */
-            result.status = "identity_changed";
-            result.win32Error = ERROR_INVALID_DATA;
-        } else if (!(handleIdentity == expectedIdentity)) {
-            result.status = "identity_changed";
-            result.win32Error = ERROR_INVALID_DATA;
-        } else if (!platform_.DeleteFileHandle(deleteHandle, error)) {
-            /* No path-based or delayed reboot fallback: only the verified
-             * object handle may be marked for deletion. */
-            result.status = "delete_failed";
-            result.win32Error = error;
-        } else {
-            result.deleted = true;
-            result.status = "deleted";
-        }
+        result.deleted = true;
+        result.status = "deleted";
     }
 
     if (!audit_.OutcomeDeleteFile(result, auditError)) {

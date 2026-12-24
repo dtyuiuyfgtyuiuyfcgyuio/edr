@@ -249,7 +249,7 @@ private:
                 full.append(info->FileName, info->FileNameLength / sizeof(WCHAR));
                 ev.fields[field::kFilePath] = WideToUtf8(full.c_str());
                 if (m_bus != nullptr) {
-                    m_health.RecordEventSubmitted(!m_bus->Push(ev));
+                    m_health.RecordEventSubmitted(m_bus->PushDetailed(ev));
                 }
             }
             if (info->NextEntryOffset == 0) {

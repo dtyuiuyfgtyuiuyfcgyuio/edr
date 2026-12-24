@@ -263,6 +263,24 @@ void TestSubscriptionIncludesRawAccessRead() {
     }
 }
 
+void TestFileRecordMetadata() {
+    for (unsigned id : {11u, 23u, 26u}) {
+        edr::Event event;
+        auto xml = Xml(id, ValidData(id));
+        CHECK(edr::ParseSysmonXml(xml, event));
+        CHECK(!event.fields.count(edr::field::kSysmonRecordId));
+        const auto end = xml.find(L"</System>");
+        xml.insert(end, L"<EventRecordID>9007199254740993</EventRecordID>"
+                        L"<Channel>Microsoft-Windows-Sysmon/Operational</Channel>");
+        CHECK(edr::ParseSysmonXml(xml, event));
+        CHECK(event.fields[edr::field::kSysmonRecordId] == "9007199254740993");
+        CHECK(event.fields[edr::field::kSysmonChannel] == "Microsoft-Windows-Sysmon/Operational");
+        xml.insert(end, L"<EventRecordID>42</EventRecordID>");
+        CHECK(edr::ParseSysmonXml(xml, event));
+        CHECK(!event.fields.count(edr::field::kSysmonRecordId));
+    }
+}
+
 void TestProviderPidIsNotBehaviorIdentity() {
     edr::Event event;
     const auto process = Field(L"ProcessId", L"42") + Field(L"Image", L"a.exe");
@@ -278,6 +296,7 @@ int RunSysmonParserContractTests() {
     TestEverySupportedFamilyHasNativePositive();
     TestExactDuplicateAllowedAndConflictRejected();
     TestProviderPidIsNotBehaviorIdentity();
+    TestFileRecordMetadata();
     TestRawAccessReadContract();
     TestSubscriptionIncludesRawAccessRead();
     if (failures) std::fprintf(stderr, "%d Sysmon parser contract checks failed\n", failures);

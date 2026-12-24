@@ -1,4 +1,5 @@
 #include "event_bus.h"
+#include "edr_event.h"
 #include <cstdio>
 #include <optional>
 #include <vector>
@@ -90,9 +91,24 @@ static std::string SemanticKey(const Event& ev) {
         // operation: the same process can repeat the same write. Providers do
         // not share a stable per-operation identifier, so preserve both.
         return {};
-    case 4:
+    case EDR_EVT_FILE_CREATE:
+    case EDR_EVT_FILE_DELETE: {
+        // Same-path creates and deletes can be independent observations.
+        // Require the original channel record and its exact provider clock:
+        // record numbers alone can repeat after a channel reset.
+        const auto record = FieldValue(ev, field::kSysmonRecordId);
+        if (ev.source != "sysmon" ||
+            FieldValue(ev, field::kSysmonChannel) != "Microsoft-Windows-Sysmon/Operational" ||
+            FieldValue(ev, field::kTimestampProvenance) != "sysmon_system_time" ||
+            ev.ts100ns == 0 || record.empty() || record[0] == '0' ||
+            record.find_first_not_of("0123456789") != std::string::npos ||
+            FieldValue(ev, field::kFilePath).empty()) return {};
+        key.append("|sysmon_record=").append(record);
+        key.append("|time=").append(std::to_string(ev.ts100ns));
+        AppendField(key, ev, field::kSysmonEventId);
         AppendField(key, ev, field::kFilePath);
         break;
+    }
     case 5:
         AppendField(key, ev, field::kDstIp);
         AppendField(key, ev, field::kDstPort);
@@ -181,9 +197,6 @@ static std::string SemanticKey(const Event& ev) {
         AppendField(key, ev, field::kTargetPid);
         AppendField(key, ev, field::kBaseAddress);
         AppendField(key, ev, field::kMemorySize);
-        break;
-    case 23:
-        AppendField(key, ev, field::kFilePath);
         break;
     case 24:
         AppendField(key, ev, field::kUsbDriveLetter);
@@ -338,9 +351,12 @@ void EventBus::Stop() {
 }
 
 bool EventBus::Push(const Event& ev) {
+    return PushDetailed(ev) == EventPushResult::Accepted;
+}
+
+EventPushResult EventBus::PushDetailed(const Event& ev) {
     const size_t eventBytes = EventSizeBytes(ev);
     const bool byteLimited = m_byteCapacity != 0;
-    bool dropped = false;
     bool rejectIncoming = false;
     std::vector<Event> evicted;
     {
@@ -352,7 +368,6 @@ bool EventBus::Push(const Event& ev) {
             m_dropped.fetch_add(1);
             if (m_capacity == 0) ++m_stats.overflowDropped;
             else ++m_stats.oversizedDropped;
-            dropped = true;
             rejectIncoming = true;
         } else {
             /* Byte budget is enforced by evicting the oldest queued evidence,
@@ -370,7 +385,6 @@ bool EventBus::Push(const Event& ev) {
                 m_dropped.fetch_add(1);
                 if (countPressure) ++m_stats.overflowDropped;
                 else ++m_stats.byteEvicted;
-                dropped = true;
             }
             m_queue.push_back(
                 {ev, eventBytes, std::chrono::steady_clock::now()});
@@ -381,10 +395,14 @@ bool EventBus::Push(const Event& ev) {
                 m_stats.highWatermarkBytes = m_pendingBytes;
         }
     }
-    if (rejectIncoming) evicted.push_back(ev);
+    if (rejectIncoming) {
+        AcknowledgeConsumption(ev, false);
+        return EventPushResult::Rejected;
+    }
     for (const auto& item : evicted) AcknowledgeConsumption(item, false);
     m_cv.notify_one();
-    return !dropped;
+    return evicted.empty() ? EventPushResult::Accepted
+                           : EventPushResult::AcceptedWithEviction;
 }
 
 size_t EventBus::Pending() const {

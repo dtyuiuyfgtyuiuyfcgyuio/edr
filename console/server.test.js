@@ -737,7 +737,7 @@ test('terminate schema is exact and createTime100ns never accepts numeric input'
 test('terminate tree fields are optional, validated, and forwarded to native', async t => {
     const calls = [];
     const fake = {
-        async readiness() { return { effective_mode: 'dry_run' }; },
+        async readiness() { return { expected_mode_version: 2, effective_mode: 'dry_run', capabilities: { terminate: 'dry_run' } }; },
         async terminate(value) { calls.push(['terminate', value]); return { effective_mode: 'dry_run' }; },
     };
     const runtime = await fixture(t, {
@@ -781,7 +781,7 @@ test('terminate tree fields are optional, validated, and forwarded to native', a
 test('terminate dispatch requires enabled foundation and dry-run readiness; quarantine never dispatches', async t => {
     const calls = [];
     const fake = {
-        async readiness() { calls.push('readiness'); return true; },
+        async readiness() { calls.push('readiness'); return { expected_mode_version: 2, effective_mode: 'dry_run', capabilities: { terminate: 'dry_run' } }; },
         async terminate(value) { calls.push(['terminate', value]); return { effective_mode: 'dry_run' }; },
     };
     const disabled = await fixture(t, { EDR_ADMIN_API_KEY: 'admin-secret' }, { responseClient: fake });
@@ -865,11 +865,12 @@ test('real console flag without response foundation is not ready', async t => {
 test('real transport loss after dispatch is outcome unknown', async t => {
     const error = new Error('lost response');
     error.dispatched = true;
+    error.requestId = '11111111-2222-3333-4444-555555555555';
     const runtime = await fixture(t, {
         EDR_ADMIN_API_KEY: 'admin-secret', EDR_RESPONSE_CHANNEL_ENABLE: 'true',
         EDR_ENABLE_PROCESS_TERMINATION: 'true',
     }, { responseClient: {
-        async readiness() { return { ok: true, effective_mode: 'real', status: 'ready',
+        async readiness() { return { ok: true, effective_mode: 'real', status: 'ready', expected_mode_version: 2, capabilities: { terminate: 'real' },
             audit: { available: true, pending: false, writable: true } }; },
         async terminate() { throw error; },
     } });
@@ -881,13 +882,15 @@ test('real transport loss after dispatch is outcome unknown', async t => {
     const body = await response.json();
     assert.equal(body.ok, false);
     assert.equal(body.status, 'outcome_unknown');
+    assert.equal(body.requestId, error.requestId);
+    assert.equal(JSON.parse(fs.readFileSync(runtime.files.audit, 'utf8').trim()).requestId, error.requestId);
 });
 
 test('real quarantine and host isolation require capabilities and dispatch exact native actions', async t => {
     const calls = [];
     const fake = {
         async readiness() {
-            return { ok: true, effective_mode: 'dry_run', status: 'ready', capabilities: {
+            return { ok: true, effective_mode: 'dry_run', status: 'ready', expected_mode_version: 2, capabilities: {
                 terminate: 'dry_run', quarantine: 'real', host_isolation: 'real', isolation_status: 'real',
             }, audit: { available: true, pending: false, writable: true } };
         },
@@ -952,7 +955,7 @@ test('real response mutations require writable audit readiness while isolation s
     const fake = {
         async readiness() {
             const audit = states[readinessCalls++ % states.length];
-            return { ok: true, effective_mode: 'real', status: 'ready', audit,
+            return { ok: true, effective_mode: 'real', status: 'ready', expected_mode_version: 2, audit,
                 capabilities: { terminate: 'real', quarantine: 'real', delete_file: 'real',
                     suspend: 'real', resume: 'real', host_isolation: 'real', isolation_status: 'real' } };
         },
@@ -1054,7 +1057,7 @@ test('delete_file dry branch refuses native dispatch when delete_file capability
     const calls = [];
     const fake = {
         async readiness() {
-            return { ok: true, effective_mode: 'dry_run', status: 'ready',
+            return { ok: true, effective_mode: 'dry_run', status: 'ready', expected_mode_version: 2,
                 capabilities: { delete_file: 'real' },
                 audit: { available: true, pending: false, writable: true } };
         },
@@ -1085,7 +1088,7 @@ test('delete_file dry branch dispatches only after native dry-run capability is 
     const calls = [];
     const fake = {
         async readiness() {
-            return { ok: true, effective_mode: 'dry_run', status: 'ready',
+            return { ok: true, effective_mode: 'dry_run', status: 'ready', expected_mode_version: 2,
                 capabilities: { delete_file: 'dry_run' },
                 audit: { available: true, pending: false, writable: true } };
         },
@@ -1135,7 +1138,7 @@ test('suspend/resume dry branch refuses native dispatch when the native capabili
         const calls = [];
         const fake = {
             async readiness() {
-                return { ok: true, effective_mode: 'dry_run', status: 'ready',
+                return { ok: true, effective_mode: 'dry_run', status: 'ready', expected_mode_version: 2,
                     capabilities: { suspend: 'real', resume: 'real' },
                     audit: { available: true, pending: false, writable: true } };
             },
@@ -1168,7 +1171,7 @@ test('suspend/resume dry branch dispatches only after native dry-run capability 
         const calls = [];
         const fake = {
             async readiness() {
-                return { ok: true, effective_mode: 'dry_run', status: 'ready',
+                return { ok: true, effective_mode: 'dry_run', status: 'ready', expected_mode_version: 2,
                     capabilities: { suspend: 'dry_run', resume: 'dry_run' },
                     audit: { available: true, pending: false, writable: true } };
             },
@@ -2312,4 +2315,71 @@ test('process list, tree, and hunt expose bounded inventory metadata and keep PI
     const hunt = await (await runtime.send(
         `/api/process-hunt?processKey=${encodeURIComponent(processes[0].processKey)}`, { key: 'read-key' })).json();
     assert.deepEqual(hunt.inventory, { retained: 2, evicted: 0, truncated: false });
+});
+
+test('lost readiness is not a dispatched terminate operation', async t => {
+    let calls = 0;
+    const runtime = await fixture(t, {
+        EDR_ADMIN_API_KEY: 'admin-secret', EDR_RESPONSE_CHANNEL_ENABLE: 'true',
+        EDR_ENABLE_PROCESS_TERMINATION: 'true',
+    }, { responseClient: {
+        async readiness() {
+            throw Object.assign(new Error('lost readiness'), { dispatched: true, requestId: 'probe-only' });
+        },
+        async terminate() { calls++; },
+    } });
+    const response = await runtime.send('/api/response/terminate', {
+        method: 'POST', key: 'admin-secret',
+        body: { reason: 'test', target: { pid: 10, createTime100ns: '123' } },
+    });
+    const body = await response.json();
+    assert.equal(calls, 0);
+    assert.equal(body.status, 'not_ready');
+    assert.equal(body.requestId, undefined);
+    assert.equal(JSON.parse(fs.readFileSync(runtime.files.audit, 'utf8').trim()).requestId, undefined);
+});
+
+test('recent alert remains actionable across rollover and deduplicates on restart', async t => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'edr-rollover-'));
+    t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+    const sample = { rule: 'EDR-472', severity: 'high', timestamp: '2026-11-01T00:00:00Z',
+        event: { pid: 1234, type: 'PROCESS_START' } };
+    fs.writeFileSync(path.join(dataDir, 'alerts.jsonl'), Array.from({length: LIMITS.alerts},
+        (_, i) => JSON.stringify({ ...sample, rule: 'fixture-' + i })).join('\n') + '\n');
+    const env = { EDR_ADMIN_API_KEY: 'admin', EDR_INGEST_API_KEY: 'ingest' };
+    for (const restarted of [false, true]) {
+        const runtime = createRuntime({ dataDir, env, logger: quietLogger });
+        await runtime.start(0, '127.0.0.1');
+        const base = 'http://127.0.0.1:' + runtime.server.address().port;
+        try {
+            const result = await localHttpRequest(base + '/ingest', { method: 'POST',
+                headers: { 'x-api-key': 'ingest', 'content-type': 'application/json' }, body: JSON.stringify(sample) });
+            assert.equal((await result.json()).dedup, restarted);
+            const read = p => localHttpRequest(base + p, { headers: { 'x-api-key': 'admin' } });
+            const list = await (await read('/api/alerts?rule=fixture-1')).json();
+            assert.equal(list.total, 1);
+            assert.equal((await read('/api/alerts/' + list.alerts[0].caseId + '/activity')).status, 200);
+        } finally { await new Promise(resolve => runtime.server.close(resolve)); }
+    }
+});
+
+test('server tree counts all descendants and distinguishes query clipping from inventory eviction', async t => {
+    const runtime = await fixture(t);
+    for (let id = 1; id <= 80; id++) {
+        runtime.state.processes.set(String(id), { processKey: String(id),
+            parentProcessKey: String(id - 1), sourceId: 'test', pid: id });
+    }
+    for (const [query, expected] of [['?max_nodes=1', 1], ['?max_nodes=4', 4], ['', 64]]) {
+        const response = await runtime.send('/api/process-tree' + query);
+        assert.equal(response.status, 200);
+        const roots = await response.json();
+        let count = 0;
+        for (let node = roots[0]; node; node = node.children[0]) count++;
+        assert.equal(count, expected);
+        assert.equal(response.headers.get('x-edr-tree-truncated'), 'true');
+        assert.equal(roots[0].inventory.truncated, false);
+        assert.equal(roots[0].query_truncated, true);
+    }
+    assert.equal((await runtime.send('/api/process-tree?max_nodes=0')).status, 400);
+    assert.equal(runtime.state.processes.size, 80);
 });

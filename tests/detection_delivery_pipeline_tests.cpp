@@ -131,11 +131,36 @@ void TestParentInstances(const char* rules) {
     exact.Finish();
     CHECK(exact.hits == std::vector<std::string>({"EDR-300"}));
 }
+void TestSignalSpecificRules(const char* rules) {
+    RuleEngine engine;
+    engine.LoadFromFile(rules);
+    std::vector<std::string> hits;
+    engine.SetAlertCallback([&](const Alert& alert) { hits.push_back(alert.ruleId); });
+    auto verify = [&](const std::string& stem, const std::string& signals,
+                      std::vector<std::string> expected) {
+        Event e;
+        e.fields[stem + "_score"] = "80";
+        if (!signals.empty()) e.fields[stem + "_signals"] = signals;
+        hits.clear();
+        engine.OnEvent(e);
+        CHECK(hits == expected);
+    };
+    for (const auto* stem : {"reg_modify","wmi_exec","local_collect","lateral_transfer"})
+        verify(stem, "", {});
+    verify("reg_modify", "uac_enablelua", {"EDR-416"});
+    verify("reg_modify", "lsa_nolmhash,smb_requiresecuritysignature", {"EDR-417","EDR-418"});
+    verify("wmi_exec", "ps_invoke_create", {"EDR-421"});
+    verify("wmi_exec", "wmic_process_call_create,win32_processstartup_hidden", {"EDR-420","EDR-422"});
+    verify("local_collect", "profile_enumeration,archive_packaging", {"EDR-425"});
+    verify("lateral_transfer", "share_transfer_exec,multi_host_breadth", {"EDR-432","EDR-433"});
+    verify("lateral_transfer", "not_remote_exec", {});
+}
 } // namespace
 
 int main(int argc, char** argv) {
     try {
         CHECK(argc == 2);
+        TestSignalSpecificRules(argv[1]);
         TestPortWindows(argv[1]);
         TestParentInstances(argv[1]);
         std::puts("native XML -> EventBus -> detection -> production rule delivery passed");

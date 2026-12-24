@@ -8,6 +8,8 @@
 - `console/audit_chain.js` 的哈希信任与 `response_audit_semantics.js` / `console_audit_semantics.js` 的业务语义信任分离。显式 responseAudit 验证原生顺序响应，consoleAudit 以 runId/caseId/step/action 配对并容纳并发执行；共享同一验证快照，不向校验结果附加之后重开的普通 tail 数据。
 - `AutoResponder` 的隔离钩子返回 HostIsolationChange 三态；仅 Confirmed 继续，异常按 Unknown 记账并停止进程操作。自动隔离运行于外层持久 attempt 内，不递归申请第二条响应 attempt。
 - `console/tray/ConsoleAddressPolicy.cs` 统一验证连接地址；HTTP 只许回环，HTTP 客户端拒绝自动重定向。测试入口独立于 WinForms 程序，安装器暂不分发托盘。
+- `user/host_isolation_rules.h` 是隔离策略到 WFP 阻断规则的纯模型（层表、`BuildRules`、过滤条件、读回匹配），`user/host_isolation.cpp` 只保留引擎、事务与枚举。出站 `ALE_AUTH_CONNECT` 层只豁免回环与管理地址，例外端口只在入站层生效；`BuildRules(policy, true)` 是升级前的旧形态，仅用于读回识别与解除，不再用于下发。头文件要求包含方先按 `<winsock2.h>`、`<ws2tcpip.h>`、`<windows.h>`、`<initguid.h>`、`<fwpmu.h>` 的顺序引入：`fwpmu.h` 没有包含保护，重复引入会重定义全部 WFP 类型。
+- 托盘防护卡片的状态取自服务控制管理器中的 `edr` 服务（`console/tray/AgentServiceProbe.cs`）；`console/tray/ProtectionStatus.cs` 把服务状态、同名进程线索与控制台连接映射为只陈述事实的文案，任何组合都不输出“受保护”。
 
 ## 静态数量与验证边界
 
@@ -269,6 +271,9 @@ edr/
 ├── scripts/                     # 辅助脚本
 │  ├── install_ghidra.ps1      # Ghidra 安装脚本
 │  ├── run_auto_validation.ps1 # 自动化验证脚本
+│  ├── check_rule_lint_baseline.py # 规则 lint 告警基线门禁（基线 rule_lint_warning_baseline.json，见 docs/RULE_LINT_AND_CPP_COVERAGE.md）
+│  ├── collect_cpp_coverage.ps1 # OpenCppCoverage 覆盖率采集（仅语法校验）
+│  ├── collect_portable_cpp_coverage.sh # Linux gcov 覆盖率探针（仅语法校验）
 │  └── fix_toolset_libs.ps1    # 工具库修复脚本
 │
 ├── tests/                       # 单元测试
@@ -2179,15 +2184,15 @@ Incident/stage 的 `firstSeen100ns`、`lastSeen100ns` 由原生 writer 输出为
 
 1. **FirewallTamperDetector ([user/firewall_tamper_detector.h](file:///c:/Users/111/edr/user/firewall_tamper_detector.h))**：
    - 监听 FIREWALL_RULE 事件（来自 `enable_firewall_monitor` 采集器）；
-   - 对放行高危端口（如 3389 RDP、445 SMB、5985 WinRM 等）或移除阻断规则（tamper）进行行为特征打分（35~60 分）；
+   - 对放行高危端口（如 3389 RDP、445 SMB、5985 WinRM 等）或移除阻断规则（tamper）进行行为特征打分：60 = 高危端口或任意端口的入站放行，50 = 其他入站放行，35 = 移除阻断规则；
    - `firewall_enabled=false` 的规则不参与评分；窗口和容量参数目前未参与此无状态检测器的评分；
-   - 输出 `firewall_tamper_score` 与 `firewall_tamper_verdict`，由 `EDR-545`（T1562.004 防火墙篡改）规则进行告警匹配；
+   - 输出 `firewall_tamper_score` 与 `firewall_tamper_verdict`，由 `EDR-545`（T1562.004 防火墙篡改）规则按 ≥55 匹配，只有 60 分的信号会告警；50 与 35 只留在分值字段里供关联与狩猎使用，verdict 字段没有规则消费；
    - 接入配置段 `firewall_tamper`（`enable`, `window_seconds`, `state_capacity`），完成 9 点接线与原生测试接入。
 
 2. **ScheduledTaskDetector ([user/scheduled_task_detector.h](file:///c:/Users/111/edr/user/scheduled_task_detector.h))**：
    - 监听 TASK_SCHEDULER 事件（来自 Windows TaskScheduler Operational 4698/4699/4702 日志）；
-   - 识别指向临时/可疑目录（Temp, AppData, Users\Public）的可疑计划任务注册，以及 300 秒内快速注册后删除行为（45~80 分）；
-   - 输出 `scheduled_task_score`、`scheduled_task_signals`、`scheduled_task_verdict`，由 `EDR-546`（T1053.005 计划任务篡改）规则进行告警匹配；
+   - 任务名包含 Temp 路径、powershell 或 cmd.exe 时记 45 分（只看任务名，不看任务动作路径；低于 `EDR-546` 的 ≥55 阈值，只写入 `scheduled_task_signals`），在 `scheduled_task.window_seconds` 内注册后删除记 80 分；
+   - 输出 `scheduled_task_score`、`scheduled_task_signals`、`scheduled_task_verdict`，由 `EDR-546`（T1053.005 计划任务篡改）规则按 ≥55 匹配，即只有快速删除会告警；verdict 自 2026-12-20 起按 ≥75 记 MALICIOUS、55~74 记 SUSPICIOUS，没有规则消费该字段；
    - 注册状态按任务名有界保存，容量满时淘汰最早记录；早于已保存注册时间的删除不清除该记录；
    - `TaskAbuseDetector` 的删除突发窗口按用户上下文限额，乱序到达时仅统计当前事件时间之前的记录，容量淘汰写入诊断日志；
    - `console/audit_segments.js` 与既有验链器共用不安全数字检查；链式记录含精度不安全整数或非有限数时进入人工恢复状态，分段生产接线仍待完成。
@@ -2196,7 +2201,7 @@ Incident/stage 的 `firstSeen100ns`、`lastSeen100ns` 由原生 writer 输出为
 
 3. **测试覆盖与安全加固**：
    - 编写并接入 `tests/system_snapshot_tests.cpp`（CTest: `edr_system_snapshot_tests`）覆盖系统快照清单与脱敏生成；
-   - 编写并接入 `tests/host_isolation_tests.cpp`（CTest: `edr_host_isolation_tests`）覆盖主机隔离策略生成与白名单验证；
+   - 编写并接入 `tests/host_isolation_tests.cpp`（CTest: `edr_host_isolation_tests`）覆盖参数解析、规则构造（出站层无端口条件、入站层保留本地端口豁免、管理地址豁免随地址族）与读回匹配（当前形态与升级前旧形态均可识别，缺条、混合、重复与被改动的规则集被拒绝）；
    - 收紧 `IOCTL_EDR_SET_POLICY` 控制码权限，从 `FILE_ANY_ACCESS` 改为 `FILE_WRITE_ACCESS`，杜绝只读句柄越权修改内核防御策略；
    - 修复 `AutoResponder` 内部队列满丢弃响应时的审计盲区，在 `m_dropped++` 时生成 `queue_dropped` 审计记录。
 
@@ -2241,3 +2246,22 @@ Incident/stage 的 `firstSeen100ns`、`lastSeen100ns` 由原生 writer 输出为
 - **Spool 原子发布、EventBus 字节预算与 CanaryManager 测试（T14/T15）：** `user/reporter_spool.cpp` 采用受保护临时文件 flush 后原子重命名发布 `.spool`，崩溃残片不阻塞既有 backlog；`user/event_bus.*` 落成条数+字节双预算准入（`event_bus_max_bytes` / `event_bus_max_event_bytes`）；`tests/canary_manager_tests.cpp` 补齐 `CanaryManager` 独立单元测试。
 - **WFP Classify 动作契约与 Policy/Queue.ConfigMask 代际同步（T16/T17）：** `driver/wfp_classify_policy.h` 与 `driver/wfp_skeleton.c` 统一 inspection/enforcement callout 出口契约（`edr_wfp_classify_contract_tests`）；`driver/policy_queue_sync.h`、`driver/policy.c`（`EdrPolicyReplaceForQueue`）与 `driver/event_queue.c`（`EdrQueueSyncConfigMask`）在策略互斥锁与队列自旋锁下按单调 `CommitSequence` 同步 `ConfigMask` 与 `ConfigGeneration`，拒绝过期/乱序提交覆盖新代掩码（`edr_driver_protocol_tests`）。
 - **安装器卸载补偿恢复与 WDM 维护重启流程（T18）：** `packaging/windows/maintenance.ps1` 与 `packaging/windows/setup.ps1` 将 `Uninstall` 纳入持久维护事务，支持服务/守护进程/控制台计划任务/驱动删除中途失败或崩溃后的自动补偿重建与原启动/依赖/恢复策略/运行态还原；新增 `setup.ps1 -Action PrepareMaintenanceReboot` 为 `NONE`/`WFP` WDM 变体提供受控停用、重启前阻断与重启后原快照继承的完整维护流程（`tests/installer_maintenance_tests.ps1`）。
+
+## 2026-12-20 · 响应、事件归因与审计
+
+- `console/server.js` 的 actionMode 只用动作自己的能力，终止另核全局模式。readiness 使用 v1，`expected_mode_version=2` 表示支持绑定。六种可模拟动作使用 v2 请求，`expected_mode` 仅允许 real 和 dry_run。原生 ResponseModes 在业务入账和执行前拒绝模式不符，返回 `mode_mismatch` 与 `executed=false`。旧版无模式请求不得执行这六种真实动作。只读取证和独立主机隔离协议不变。
+- `user/response_actions.cpp` 在同一保留句柄上核验带摘要的删除请求。ThreadChange 持有本次暂停的线程句柄，区分部分完成、线程退出和回滚失败。响应和原生结果记录线程计数及隔离请求与结果标志。创建时间在告警中为十进制字符串，不借用事件时间。
+- `user/event_bus.h` 的 PushDetailed 明确 Accepted、AcceptedWithEviction、Rejected。旧 Push 表示无损接纳。文件创建与删除只凭确切来源、记录、原始时间和路径判重。采集健康中拒绝本条不计入成功提交。
+- `user/observation_identity.h` 按 PID 与创建时间、来源内身份、弱映像信息区分观察桶。C2 只保留每端点达到阈值所需的最近时间，勒索观察逐笔过期，横向地址与端口单独过期。端口数阈值由同一容量常量约束。EDR-416 至 EDR-433 结合分数和逗号分隔信号，不再凭单个分数整组命中。
+- `driver/registry_payload.h` 仅写完整 TLV。键放不下就只保留截断标志，后续字段不足也不发布部分字段。Minifilter 按高八位提取创建动作，拒绝的 CREATE 与 SET_INFORMATION 完成当前请求。内核代码尚缺 WDK 与 VM 验证。
+- `console/audit_chain.js` 在验尾、分配序号与持久写期间独占同路径附加锁。启动流式预验，缓存失效后超过 16 MiB 的同步冷写拒绝，避免在请求中读完整大文件。文件缓存校验包含 inode、大小、mtime 与 ctime。
+
+## 2026-12-22 · 拒收凭据与重连状态
+
+- Reporter 通过 X-EDR-Rejection-Receipt 选择 sha256-v1。控制台只在调用者通过鉴权、请求为单个 JSON 对象且发生格式错误时，向 ingest-rejections.jsonl 追加时间、来源、路由、字节数、原因类别和摘要并刷盘。原始内容不写入该文件。写入失败、未完成尾行或文件达到 16 MiB 时不发凭据。该上限是写入前检查，末条记录可跨过阈值。
+- WinHTTP 只对带匹配 X-EDR-Rejected-SHA256 的 HTTP 400 结束本条重试。rejected 是 failed 的子集，succeeded 不增加。已持久化队列仍要成功清理对应项，清理失败保持原有停机和重放语义。摘要仅关联请求内容，接收端身份仍依赖传输信任。批量、413、鉴权失败、无凭据、错摘要、限流与服务异常继续保留在途项。
+- Syslog 停止时对排队项默认给两秒排空预算。超时后剩余项计入 dropped 和其子集 abandonedOnStop，当前发送仍受套接字超时约束。Agent 在停止后分别输出告警、事件和 Syslog 计数，未确认项是否持久化取决于 spool 设置。
+- DriverPolicySession 在设备打开后发布一次策略，失败后 30 秒重试，断线立即清除确认。再次连接不继承旧的等待期限或成功状态。device_connected、policy_confirmed 和 policy_publish_errors 各自独立，发布成功只说明驱动接收策略，不保证所有回调均生效。
+- 自动响应的 auto_response_audit_written 在入账前拒绝时为 not_attempted，明确写失败为 false。跟进记录另含隔离请求、隔离成功、快照尝试和快照成功标志。
+
+- 控制台进程树按总节点数和最大 64 层深度迭代构建。X-EDR-Tree-Truncated 表示本次返回省略了节点，inventory.truncated 表示底层库存发生过驱逐。两者互相独立。GET /api/stats 的 alertWindow 标注当前内存告警窗口。

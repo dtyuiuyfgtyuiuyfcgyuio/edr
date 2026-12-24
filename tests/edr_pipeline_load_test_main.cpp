@@ -38,6 +38,7 @@ struct Scenario {
     unsigned durationSeconds = 0;
     unsigned eventsPerSecond = 0;
     size_t reporterCacheLimit = 0;
+    unsigned expectedAlerts = 0;
     int expectBusDrops = -1;
     int expectReporterDrops = -1;
     int expectDeliveryFailure = -1;
@@ -100,6 +101,10 @@ Scenario ReadScenario(const std::string& path, const std::string& name) {
     const auto& value = it->second;
     Scenario result;
     result.name = name;
+    if (name == "quick" || name == "baseline") {
+        result.expectedAlerts = Number(value, "expected_alerts");
+        LOAD_CHECK(result.expectedAlerts > 0);
+    }
     result.durationSeconds = Number(value, "duration_seconds");
     result.eventsPerSecond = Number(value, "events_per_second");
     result.reporterCacheLimit = Number(value, "reporter_cache_limit");
@@ -407,6 +412,7 @@ void Run(const Scenario& scenario, const std::string& rulesPath,
         static_cast<size_t>(droppedBeforeDrain);
     const bool drained = pipeline.WaitForConsumed(expectedConsumed,
                                                    std::chrono::minutes(2));
+    const auto stopStart = Clock::now();
     bus.Stop();
     const edr::EventBusStats busStats = bus.SnapshotStats();
     const double finalInterval = std::chrono::duration<double>(
@@ -415,6 +421,13 @@ void Run(const Scenario& scenario, const std::string& rulesPath,
         previousCpu100ns, finalInterval, &previousCpu100ns);
     resources.push_back(finalResources);
     const edr::Alerter::WriteStatus alertStatus = pipeline.alerts.GetWriteStatus();
+    if (scenario.expectedAlerts) {
+        const auto deadline = Clock::now() + std::chrono::seconds(5);
+        while (pipeline.reporter.QueuedCount() && Clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    pipeline.Close();
+    const double stopMs = std::chrono::duration<double, std::milli>(Clock::now() - stopStart).count();
     const edr::Reporter::DeliveryStats deliveryStats = pipeline.reporter.GetDeliveryStats();
     const uint64_t reporterDropped = pipeline.reporter.DroppedCount();
     const size_t reporterQueued = pipeline.reporter.QueuedCount();
@@ -424,7 +437,6 @@ void Run(const Scenario& scenario, const std::string& rulesPath,
         std::lock_guard<std::mutex> lock(metrics.mutex);
         alertLatencies = metrics.persistLatency;
     }
-    pipeline.Close();
 
     std::vector<double> persistMs;
     persistMs.reserve(alertLatencies.size());
@@ -475,9 +487,10 @@ void Run(const Scenario& scenario, const std::string& rulesPath,
            << "  \"schedule_lateness_ms_p50\": " << JsonNumber(Percentile(metrics.scheduleLatenessMs, .50)) << ",\n"
            << "  \"schedule_lateness_ms_p95\": " << JsonNumber(Percentile(metrics.scheduleLatenessMs, .95)) << ",\n"
            << "  \"schedule_lateness_ms_max\": " << JsonNumber(Maximum(metrics.scheduleLatenessMs)) << ",\n"
-           << "  \"push_to_alerter_persist_ms_p50\": " << JsonNumber(Percentile(persistMs, .50)) << ",\n"
-           << "  \"push_to_alerter_persist_ms_p95\": " << JsonNumber(Percentile(persistMs, .95)) << ",\n"
-           << "  \"push_to_alerter_persist_ms_max\": " << JsonNumber(Maximum(persistMs)) << ",\n"
+           << "  \"push_to_alerter_persist_ms_p50\": " << (persistMs.empty() ? "null" : JsonNumber(Percentile(persistMs, .50))) << ",\n"
+           << "  \"push_to_alerter_persist_ms_p95\": " << (persistMs.empty() ? "null" : JsonNumber(Percentile(persistMs, .95))) << ",\n"
+           << "  \"push_to_alerter_persist_ms_max\": " << (persistMs.empty() ? "null" : JsonNumber(Maximum(persistMs))) << ",\n"
+           << "  \"stop_duration_ms\": " << JsonNumber(stopMs) << ",\n"
            << "  \"persisted_alerts\": " << alertLatencies.size() << ",\n"
            << "  \"alerter_write_failures\": " << alertStatus.writeFailures << ",\n"
            << "  \"reporter_queue_limit\": " << scenario.reporterCacheLimit << ",\n"
@@ -511,6 +524,10 @@ void Run(const Scenario& scenario, const std::string& rulesPath,
     if (scenario.name == "quick" || scenario.name == "baseline")
         LOAD_CHECK(metrics.accepted == eventCount && metrics.rejected == 0 &&
                    busStats.consumed == eventCount && busStats.dropped == 0);
+    if (scenario.expectedAlerts) {
+        LOAD_CHECK(alertLatencies.size() == scenario.expectedAlerts);
+        LOAD_CHECK(deliveryStats.succeeded == scenario.expectedAlerts && reporterQueued == 0);
+    }
     LOAD_CHECK(reporterQueued <= scenario.reporterCacheLimit);
 
     std::printf("scenario=%s configured=%u/s for %us attempted=%zu accepted=%zu rejected=%zu "

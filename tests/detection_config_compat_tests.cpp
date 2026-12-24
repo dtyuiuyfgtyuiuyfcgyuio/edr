@@ -90,6 +90,18 @@ int main() {
         return 2;
 
     try {
+        RequireFailureContains(file, R"({"c2_becon":{"enable":true}})", "c2_becon");
+        RequireFailureContains(file, R"({"port_scan":{"min_distinct_ports":257}})", "port_scan.min_distinct_ports");
+        RequireFailureContains(file, R"({"port_scan":{"min_distinct_ports":1024}})", "port_scan.min_distinct_ports");
+        for (const auto threshold : {5, 20, 256})
+            LoadAndCaptureStderr(file, "{\"port_scan\":{\"min_distinct_ports\":" +
+                                       std::to_string(threshold) + "}}");
+        edr::Config previous;
+        previous.portScanMinDistinctPorts = 15;
+        WriteConfig(file, R"({"port_scan":{"min_distinct_ports":10},"unrecognized":true})");
+        std::string reason;
+        if (edr::LoadConfigFile(file, previous, reason) || previous.portScanMinDistinctPorts != 15)
+            throw std::runtime_error("invalid config partially committed");
         LoadAndCaptureStderr(file,
             R"({"audit_segments":{"max_retained_segments":1,"max_total_bytes":4294967296}})");
         const edr::Config defaults;

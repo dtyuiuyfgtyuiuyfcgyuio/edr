@@ -1306,6 +1306,7 @@ if(BUILD_TESTING)
 
     add_executable(edr_response_triage_tests
         tests/response_triage_test_main.cpp
+        tests/response_mode_tests.cpp
         tests/response_triage_tests.cpp
         user/response_triage.cpp
         user/response_server.cpp
@@ -1895,6 +1896,8 @@ COMMAND "${CMAKE_C_COMPILER}" /nologo /c /kernel /W4 /GS- /sdl-
                     "${CMAKE_CURRENT_SOURCE_DIR}/driver/${_src}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/driver/edrdrv.h"
                     "${CMAKE_CURRENT_SOURCE_DIR}/driver/lifecycle_cleanup.h"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/driver/protected_access.h"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/driver/registry_payload.h"
                     "${CMAKE_CURRENT_SOURCE_DIR}/driver/wfp_classify_policy.h"
                     "${CMAKE_CURRENT_SOURCE_DIR}/driver/policy_validate.h"
                     "${CMAKE_CURRENT_SOURCE_DIR}/driver/policy_queue_sync.h"

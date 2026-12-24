@@ -26,6 +26,10 @@ public:
         std::string image;
         uint64_t firstSeenMs = 0;
         uint64_t lastSeenMs = 0;
+        uint64_t started = 0;
+        uint64_t observed = 0;
+        std::string identity;
+        std::string parentIdentity;
     };
 
     ProcessTreeBuilder() = default;
@@ -44,13 +48,14 @@ public:
     /* Observe process starts. Other telemetry supplies no parent evidence and
      * must not replace established ancestry or invent a root process. */
     void Observe(const Event& event);
+    bool SeedInventory();
 
     /* Build a JSON representation of the process tree rooted at |pid|,
      * descending at most |maxDepth| levels.  Returns an empty JSON
      * object ("{}") when the pid is unknown. */
     std::string GetProcessTreeJson(uint32_t pid, uint32_t maxDepth = 5);
 
-    /* Remove every record whose lastSeenMs is older than |nowMs - maxAgeMs|. */
+    /* Expire stale observations, retaining live processes with matching creation time. */
     void PruneOldEntries(uint64_t nowMs, uint64_t maxAgeMs);
 
     /* Return true when a record for |pid| exists. */
@@ -64,11 +69,9 @@ public:
     std::vector<uint32_t> GetChildren(uint32_t pid);
 
 private:
-    /* Recursive helper for GetProcessTreeJson.  Caller must already hold
-     * m_mutex. */
-    void BuildNodeJsonLocked(uint32_t pid, uint32_t depth, uint32_t maxDepth,
-                             std::string& out);
-
+    void ForgetLocked(uint32_t pid);
+    bool m_inventoryComplete = false;
+    bool m_evicted = false;
     mutable std::mutex m_mutex;
     std::unordered_map<uint32_t, ProcessRecord> m_processes;
 };

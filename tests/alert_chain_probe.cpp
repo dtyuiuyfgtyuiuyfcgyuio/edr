@@ -35,6 +35,7 @@ int main(int argc, char** argv) {
                 if (end != ticks.size()) throw std::runtime_error("invalid timestamp");
                 event.type = EDR_EVT_PROCESS_START;
                 event.pid = 4242;
+                event.processStartTime100ns = 134000000000000001ULL;
                 event.fields["text"] = u8"中文 \U0001F680 \"quoted\" \\ \b\f\n\r\t\x01";
                 event.fields["exact_ticks"] = ticks;
                 edr::Alert alert;

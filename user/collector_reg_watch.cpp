@@ -798,8 +798,7 @@ private:
             ev.fields[field::kRegValue] = item.second;
             ev.fields[field::kRegOperation] = "SnapshotChange";
             if (m_bus) {
-                const bool overflowObserved = !m_bus->Push(ev);
-                m_runtimeHealth.RecordEventSubmitted(overflowObserved);
+                m_runtimeHealth.RecordEventSubmitted(m_bus->PushDetailed(ev));
             }
         }
     }

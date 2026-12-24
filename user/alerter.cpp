@@ -478,6 +478,8 @@ std::string AlertToJsonLine(const Alert& alert, bool redact) {
     line += std::to_string(ev.ts100ns);
     line += "\",\"pid\":";
     line += std::to_string(ev.pid);
+    if (ev.processStartTime100ns)
+        line += ",\"createTime100ns\":\"" + std::to_string(ev.processStartTime100ns) + "\"";
     line += ",\"type\":\"";
     line += EventTypeName(ev.type);
     line += "\",\"fields\":{";

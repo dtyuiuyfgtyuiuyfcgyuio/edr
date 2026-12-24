@@ -1164,10 +1164,12 @@ struct Config {
     bool selftest = false;
 };
 
-/* Load JSON config from path (missing file is not fatal: defaults kept),
- * then apply command-line overrides. Throws jsonlite::ParseError on
- * malformed JSON. */
+// The rolling destination map must be able to reach every accepted threshold.
+inline constexpr uint32_t kPortScanMaxPortsPerDest = 256;
+
+// Configuration updates are atomic. Only read-only triage may skip future keys.
 bool LoadConfigFile(const std::string& path, Config& cfg, std::string& err);
+bool LoadTriageConfigFile(const std::string& path, Config& cfg, std::string& err);
 
 /* UTF-16 -> UTF-8 and UTF-8 -> UTF-16 helpers. */
 std::string WideToUtf8(const wchar_t* wide, size_t len = (size_t)-1);

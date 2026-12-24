@@ -81,8 +81,14 @@ public:
         m_stop.store(false);
         m_sourceFailed.store(false);
         m_lastSourceError.store(0);
-        for (uint32_t i = 0; i < m_workerCount; ++i) {
-            m_workers.emplace_back(&SysmonCollector::WorkerLoop, this);
+        try {
+            for (uint32_t i = 0; i < m_workerCount; ++i) {
+                m_workers.emplace_back(&SysmonCollector::WorkerLoop, this);
+            }
+        } catch (...) {
+            StopWorkers();
+            m_bus.store(nullptr);
+            return false;
         }
 
         m_signalEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -213,11 +219,15 @@ public:
         sample.queueDropped = m_queueDropped.load();
         sample.renderErrors = m_renderErrors.load();
         sample.parseErrors = m_parseErrors.load();
-        sample.busDropped = m_busOverflowObserved.load();
+        const auto evictions = m_busOverflowObserved.load();
+        const auto rejected = m_busRejected.load();
+        sample.busDropped = evictions + rejected;
+        sample.countersAvailable = true;
+        sample.counters["bus_overflow_observed"] = evictions;
+        sample.counters["bus_rejected"] = rejected;
         sample.sourceErrors = m_subscriptionErrors.load();
         sample.eventsPushed = m_pushed.load();
         sample.lastSuccess100ns = m_lastSuccess100ns.load();
-        sample.countersAvailable = true;
         sample.counters["subscribe_attempts"] = m_subscribeAttempts.load();
         sample.counters["subscribe_successes"] = m_subscribeSuccesses.load();
         sample.counters["subscribe_failures"] = m_subscribeFailures.load();
@@ -338,7 +348,7 @@ private:
         if (logAggregate) {
             std::fprintf(stderr,
                 "[edr-sysmon] rendered=%llu queued=%llu queue_dropped=%llu "
-                "render_errors=%llu parse_errors=%llu pushed=%llu bus_overflow_observed=%llu "
+                "render_errors=%llu parse_errors=%llu pushed=%llu bus_overflow_observed=%llu bus_rejected=%llu "
                 "subscription_errors=%llu\n",
                 static_cast<unsigned long long>(m_rendered.load()),
                 static_cast<unsigned long long>(m_queued.load()),
@@ -347,6 +357,7 @@ private:
                 static_cast<unsigned long long>(m_parseErrors.load()),
                 static_cast<unsigned long long>(m_pushed.load()),
                 static_cast<unsigned long long>(m_busOverflowObserved.load()),
+                static_cast<unsigned long long>(m_busRejected.load()),
                 static_cast<unsigned long long>(m_subscriptionErrors.load()));
         }
     }
@@ -705,8 +716,8 @@ private:
             // The live delivery probe enables native metadata rendering. Keep
             // the exact ID in the event so the persisted alert can be joined.
             if (item.metadataAvailable && item.eventId == 9 && item.recordId != 0) {
-                event.fields["sysmon_record_id"] = std::to_string(item.recordId);
-                event.fields["sysmon_channel"] = "Microsoft-Windows-Sysmon/Operational";
+                event.fields[field::kSysmonRecordId] = std::to_string(item.recordId);
+                event.fields[field::kSysmonChannel] = "Microsoft-Windows-Sysmon/Operational";
             }
             EnrichFileReputation(event);
             Trace("parse", true, "parsed", ERROR_SUCCESS,
@@ -720,17 +731,21 @@ private:
                         (void)replay->Complete(token, accepted);
                     };
                 }
-                /* false reports that an older event was evicted; this event
-                 * was still accepted into the bounded bus. */
-                const bool retained = bus->Push(event);
-                if (!retained) m_busOverflowObserved.fetch_add(1);
+                const auto admission = bus->PushDetailed(event);
+                if (admission == EventPushResult::Rejected) {
+                    m_busRejected.fetch_add(1);
+                    Trace("bus", false, "rejected", ERROR_NOT_ENOUGH_QUOTA, WorkItemTraceFields(item));
+                    continue; // PushDetailed has already failed the incoming receipt.
+                }
+                if (admission == EventPushResult::AcceptedWithEviction)
+                    m_busOverflowObserved.fetch_add(1);
                 m_pushed.fetch_add(1);
                 FILETIME now = {};
                 GetSystemTimePreciseAsFileTime(&now);
                 m_lastSuccess100ns.store(
                     (static_cast<uint64_t>(now.dwHighDateTime) << 32) |
                     now.dwLowDateTime);
-                Trace("bus", true, retained ? "pushed" : "pushed_with_eviction",
+                Trace("bus", true, admission == EventPushResult::Accepted ? "pushed" : "pushed_with_eviction",
                     ERROR_SUCCESS, WorkItemTraceFields(item));
             } else if (m_replay) {
                 (void)m_replay->Complete(item.token, false);
@@ -902,6 +917,7 @@ private:
     std::atomic<uint64_t> m_parseErrors{0};
     std::atomic<uint64_t> m_pushed{0};
     std::atomic<uint64_t> m_busOverflowObserved{0};
+    std::atomic<uint64_t> m_busRejected{0};
     std::atomic<uint64_t> m_subscriptionErrors{0};
     std::atomic<uint64_t> m_subscribeAttempts{0};
     std::atomic<uint64_t> m_subscribeSuccesses{0};

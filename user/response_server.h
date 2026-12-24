@@ -52,6 +52,18 @@ struct ResponseRequest {
     /* triage_file optional content patterns: validated hex strings (2..128
      * hex chars, at most 8 entries), decoded before execution. */
     std::vector<std::string> triageFilePatterns;
+    enum class Mode { Legacy, DryRun, Real } expectedMode = Mode::Legacy;
+};
+
+/* Immutable from listener startup until the listener is joined. */
+struct ResponseModes {
+    bool realTermination = false;
+    bool realQuarantine = false;
+    bool realDeleteFile = false;
+    bool realSuspend = false;
+    bool realResume = false;
+
+    bool AcceptsMode(const ResponseRequest& request, bool& actualReal) const;
 };
 
 struct ResponseIsolationResult {

@@ -27,6 +27,7 @@
  * above PASSIVE_LEVEL.
  */
 #include "edrdrv.h"
+#include "registry_payload.h"
 
 static EDR_QUEUE* g_RegQueue;
 static LARGE_INTEGER g_RegCookie;
@@ -188,7 +189,11 @@ static NTSTATUS EdrRegistryCallback(_In_ PVOID CallbackContext,
 
     /* CM-owned name: no caller pool allocation on the unfiltered hot path. */
     status = CmCallbackGetKeyObjectIDEx(&g_RegCookie, object, NULL, &keyName, 0);
-    if (!NT_SUCCESS(status) || keyName == NULL || keyName->Buffer == NULL) {
+    if (!NT_SUCCESS(status) || keyName == NULL) {
+        return STATUS_SUCCESS;
+    }
+    if (keyName->Buffer == NULL) {
+        CmCallbackReleaseKeyObjectIDEx(keyName);
         return STATUS_SUCCESS;
     }
     nameBytes = keyName->Length;
@@ -208,9 +213,7 @@ static NTSTATUS EdrRegistryCallback(_In_ PVOID CallbackContext,
     {
         EDR_EVENT_HEADER hdr;
         UCHAR payload[EDR_SLOT_SIZE - sizeof(EDR_EVENT_HEADER)];
-        EDR_TLV_HEADER tlv;
-        ULONG payloadBytes = 0;
-        ULONG available;
+        ULONG payloadBytes;
 
         memset(&hdr, 0, sizeof(hdr));
         hdr.magic = EDR_EVENT_MAGIC;
@@ -219,39 +222,9 @@ static NTSTATUS EdrRegistryCallback(_In_ PVOID CallbackContext,
         KeQuerySystemTime((PLARGE_INTEGER)&hdr.ts_100ns);
         hdr.pid = (unsigned int)(ULONG_PTR)PsGetCurrentProcessId();
 
-        tlv.tag = EDR_TAG_REG_KEY;
-        tlv.len = nameBytes;
-        memcpy(payload, &tlv, sizeof(tlv));
-        memcpy(payload + sizeof(tlv), keyPath, nameBytes);
-        payloadBytes = (ULONG)sizeof(tlv) + nameBytes;
-
-        /* For REG_DELETE events, include the REG_OPERATION tag. */
-        if (eventType == EDR_EVT_REG_DELETE) {
-            available = (ULONG)sizeof(payload) - payloadBytes;
-            if (available >= (ULONG)sizeof(tlv) + sizeof(UCHAR)) {
-                tlv.tag = EDR_TAG_REG_OPERATION;
-                tlv.len = sizeof(UCHAR);
-                memcpy(payload + payloadBytes, &tlv, sizeof(tlv));
-                memcpy(payload + payloadBytes + sizeof(tlv),
-                       &regOperation, sizeof(regOperation));
-                payloadBytes += (ULONG)sizeof(tlv) + sizeof(UCHAR);
-            } else {
-                hdr.flags |= EDR_FLAG_TRUNCATED;
-            }
-        }
-
-        available = (ULONG)sizeof(payload) - payloadBytes;
-        if (available >= (ULONG)sizeof(tlv) + valueNameBytes) {
-            tlv.tag = EDR_TAG_REG_VALUE;
-            tlv.len = valueNameBytes;
-            memcpy(payload + payloadBytes, &tlv, sizeof(tlv));
-            memcpy(payload + payloadBytes + sizeof(tlv),
-                   valueName, valueNameBytes);
-            payloadBytes += (ULONG)sizeof(tlv) + valueNameBytes;
-        } else {
-            hdr.flags |= EDR_FLAG_TRUNCATED;
-        }
-
+        payloadBytes = EdrBuildRegistryPayload(
+            &hdr, payload, (ULONG)sizeof(payload), keyPath, nameBytes,
+            regOperation, valueName, valueNameBytes);
         EdrQueuePush(g_RegQueue, &hdr, payload, payloadBytes);
     }
 

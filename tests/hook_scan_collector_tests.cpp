@@ -550,8 +550,8 @@ void BusOverflowIsCountedWithoutLosingSubmittedEvents() {
     Require(collector->Start(&fullBus), "overflow fixture starts");
     Require(WaitUntil([&] {
         const auto health = collector->GetHealthSnapshot();
-        return health.busDropped == 2 && health.eventsPushed == 2;
-    }), "both attempted writes are counted when the event queue rejects them");
+        return health.busDropped == 2 && health.eventsPushed == 0;
+    }), "both writes are rejected with zero successful submissions");
     collector->Stop();
 }
 

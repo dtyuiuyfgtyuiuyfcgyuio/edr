@@ -352,3 +352,20 @@ test('unsafe chain sequence numbers fail closed', () => {
     assert.equal(res.brokenAt,1);
     assert.ok(res.issues.some(s=>s.includes('invalid chain_seq')));
 });
+
+test('a competing writer cannot append or take over a paused writer', async t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'edr-append-exclusion-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, 'audit.jsonl');
+    appendChainedRecord(file, { action: 'one' });
+    const lock = file + '.writer.lock';
+    fs.writeFileSync(lock, 'other');
+    assert.throws(() => appendChainedRecord(file, { action: 'two' }), { code: 'EDR_AUDIT_BUSY' });
+    assert.equal(fs.readFileSync(lock, 'utf8'), 'other');
+    assert.equal(verifyFile(file).total, 1);
+    fs.unlinkSync(lock);
+    await require('./audit_chain').prepareAuditWriter(file);
+    appendChainedRecord(file, { action: 'three' });
+    assert.equal(verifyFile(file).valid, true);
+    assert.equal(verifyFile(file).total, 2);
+});

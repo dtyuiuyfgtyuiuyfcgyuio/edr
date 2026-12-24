@@ -401,8 +401,9 @@ void HealthTracksSuccessOverflowStopFatalAndDeadWorkerRestart() {
     }), "health records active worker and successful source timestamp");
     script.Set(Complete());
     Require(WaitUntil([&] {
-        return fixture.collector->GetHealthSnapshot().eventsPushed != 0;
-    }), "termination is submitted even when bus capacity is zero");
+        const auto health = fixture.collector->GetHealthSnapshot();
+        return health.busDropped == 1 && health.eventsPushed == 0;
+    }), "a zero-capacity bus rejects the event without counting a submission");
     auto health = fixture.collector->GetHealthSnapshot();
     Require(health.busDropped == 1 && health.sourceErrors == 0,
             "bus overflow is tracked independently from source failures");

@@ -6589,6 +6589,13 @@ public:
     bool enumerateFail = false;
     bool suspendFail = false;
     bool resumeFail = false;
+    uint32_t threadsPerProcess = 1;
+    DWORD failThread = 0;
+    DWORD exitedThread = 0;
+    uint32_t inaccessibleParent = 0;
+    std::vector<uint32_t> grandchildren;
+    std::unordered_map<DWORD, DWORD> suspendCounts;
+    std::unordered_map<HANDLE, DWORD> openThreadIds;
     int suspendCalls = 0;
     int resumeCalls = 0;
     int terminateCalls = 0;
@@ -6597,6 +6604,17 @@ public:
     bool childIdentitySelf = false; /* children equal the agent identity */
     int imageCalls = 0;
     int fileIdentityCalls = 0;
+    int deleteDispositionCalls = 0;
+    int hashCalls = 0;
+    int failHashAt = 0;
+    bool syntheticDelete = false;
+    bool changeHash = false;
+    bool handleIdentityChanged = false;
+    HANDLE syntheticFile = reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(123456));
+    bool syntheticFileOpen = false;
+    bool initialDeleteMissing = false;
+    DWORD replacedThread = 0;
+    uint32_t replacedParent = 0;
     bool mutateDeleteIdentity = false;
     bool replaceChildPidAfterEnumeration = false;
     bool childPidReplaced = false;
@@ -6630,6 +6648,11 @@ public:
         return true;
     }
     void Close(HANDLE handle) override {
+        if (openThreadIds.erase(handle)) return;
+        if (syntheticDelete && handle == syntheticFile) {
+            syntheticFileOpen = false;
+            return;
+        }
         if (deleteFileHandles.erase(handle) != 0) {
             deleteFilePaths.erase(handle);
             CloseHandle(handle);
@@ -6645,6 +6668,7 @@ public:
             return true;
         }
         ++imageCalls;
+        if (it->second == inaccessibleParent) { error = ERROR_ACCESS_DENIED; return false; }
         if (it->second == 100) {
             path = L"C:\\test\\child.exe";
             base = L"child.exe";
@@ -6658,6 +6682,12 @@ public:
                       DWORD& error) override {
         if (failure == Failure::FileIdentity) { error = 2; return false; }
         ++fileIdentityCalls;
+        if ((initialDeleteMissing && fileIdentityCalls == 1) ||
+            (!syntheticDelete && path.find(L"edr-response-delete-") != std::wstring::npos &&
+             GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES)) {
+            error = ERROR_FILE_NOT_FOUND;
+            return false;
+        }
         id.volumeSerial = 7;
         bool root = path == L"C:\\test\\child.exe";
         bool child = !root && path == L"C:\\test\\" + childBase;
@@ -6735,7 +6765,8 @@ public:
             error = 5; return false;
         }
         value = (failure == Failure::CreateSecond && createCalls == 2) ? 124
-              : (childPidReplaced && PidOf(process) != 100 ? 124 : 123);
+              : ((childPidReplaced && PidOf(process) != 100) || PidOf(process) == replacedParent
+                     ? 124 : 123);
         return true;
     }
     bool Terminate(HANDLE process, DWORD& error) override {
@@ -6754,7 +6785,8 @@ public:
                            std::vector<uint32_t>& childPids,
                            DWORD& error) override {
         if (enumerateFail) { error = 5; return false; }
-        childPids = (parentPid == 100) ? children : std::vector<uint32_t>{};
+        childPids = (parentPid == 100) ? children :
+            (parentPid == 200 ? grandchildren : std::vector<uint32_t>{});
         return true;
     }
     bool EnumerateChildren(const ResponseProcessIdentity& parent,
@@ -6775,32 +6807,58 @@ public:
             childPidReplaced = true;
         return true;
     }
-    bool Suspend(HANDLE process, uint64_t expectedCreateTime100ns,
-                 DWORD& error) override {
-        ++suspendCalls;
-        suspendedPids.push_back(PidOf(process));
-        if (expectedCreateTime100ns != 123 ||
-            (childPidReplaced && PidOf(process) != 100)) {
-            error = ERROR_INVALID_PARAMETER;
-            return false;
+    bool ThreadIds(HANDLE process, uint64_t expected, std::vector<DWORD>& ids,
+                   DWORD& error) override {
+        if (expected != 123 || (childPidReplaced && PidOf(process) != 100)) {
+            error = ERROR_INVALID_PARAMETER; return false;
         }
-        if (suspendFail) { error = 5; return false; }
+        for (DWORD i = 0; i < threadsPerProcess; ++i)
+            ids.push_back(PidOf(process) * 10 + i);
         return true;
     }
-    bool Resume(HANDLE process, uint64_t expectedCreateTime100ns,
-                DWORD& error) override {
-        ++resumeCalls;
-        resumedPids.push_back(PidOf(process));
-        if (expectedCreateTime100ns != 123) {
-            error = ERROR_INVALID_PARAMETER;
+    bool OpenOwnedThread(HANDLE process, uint64_t expected, DWORD tid,
+                         HANDLE& thread, DWORD& error) override {
+        if (tid == replacedThread) { error = ERROR_INVALID_HANDLE; return false; }
+        if (tid == exitedThread || expected != 123 || tid / 10 != PidOf(process)) {
+            error = ERROR_INVALID_PARAMETER; return false;
+        }
+        thread = reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(100000 + tid));
+        openThreadIds[thread] = tid;
+        return true;
+    }
+    bool ChangeThread(HANDLE thread, bool suspend, DWORD& previous, DWORD& error) override {
+        DWORD tid = openThreadIds.at(thread);
+        if (suspend) {
+            ++suspendCalls;
+            suspendedPids.push_back(tid / 10);
+        } else {
+            ++resumeCalls;
+            resumedPids.push_back(tid / 10);
+        }
+        if (tid == failThread || (suspend ? suspendFail : resumeFail)) {
+            error = ERROR_ACCESS_DENIED;
             return false;
         }
-        if (resumeFail) { error = 5; return false; }
+        previous = suspendCounts[tid];
+        if (suspend) ++suspendCounts[tid];
+        else if (previous) --suspendCounts[tid];
         return true;
+    }
+    bool ThreadExited(HANDLE thread) override {
+        return openThreadIds.at(thread) == exitedThread;
     }
     bool OpenFileForDelete(const std::wstring& path, HANDLE& file,
                            ResponseFileIdentity& identity,
-                           DWORD& error) override {
+                           DWORD& error, bool readContents) override {
+        if (syntheticDelete) {
+            CHECK(readContents);
+            CHECK(!syntheticFileOpen);
+            syntheticFileOpen = true;
+            file = syntheticFile;
+            if (!FileIdentity(path, identity, error)) return false;
+            if (handleIdentityChanged) identity.fileId[0] ^= 1;
+            return true;
+        }
         file = CreateFileW(path.c_str(), DELETE | FILE_READ_ATTRIBUTES,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -6818,7 +6876,22 @@ public:
         deleteFilePaths[file] = path;
         return true;
     }
+    bool HashDeleteHandle(HANDLE file, std::string& hash, DWORD& error) override {
+        CHECK(syntheticDelete && syntheticFileOpen && file == syntheticFile);
+        ++hashCalls;
+        if (failHashAt == hashCalls) {
+            error = ERROR_READ_FAULT;
+            return false;
+        }
+        hash = std::string(64, changeHash ? 'b' : 'a');
+        return true;
+    }
     bool DeleteFileHandle(HANDLE file, DWORD& error) override {
+        ++deleteDispositionCalls;
+        if (syntheticDelete) {
+            CHECK(syntheticFileOpen && file == syntheticFile);
+            return true;
+        }
         FILE_DISPOSITION_INFO disposition = {};
         disposition.DeleteFile = TRUE;
         if (!SetFileInformationByHandle(file, FileDispositionInfo, &disposition,
@@ -6841,6 +6914,7 @@ public:
     bool failOutcomeDeleteFile = false;
     int attempts = 0;
     int outcomes = 0;
+    std::function<void()> onDeleteAttempt;
     int attemptDeleteFiles = 0;
     int outcomeDeleteFiles = 0;
     bool Attempt(const ResponseActionRequest&, std::string& error) override {
@@ -6855,6 +6929,7 @@ public:
     }
     bool AttemptDeleteFile(const DeleteFileRequest&, std::string& error) override {
         ++attemptDeleteFiles;
+        if (onDeleteAttempt) onDeleteAttempt();
         if (failAttemptDeleteFile) { error = "write failed"; return false; }
         return true;
     }
@@ -7031,6 +7106,55 @@ static void TestResponseDeleteFilePathPolicy() {
     CHECK(audit.attemptDeleteFiles == 2 && audit.outcomeDeleteFiles == 2);
 }
 
+static void TestResponseRetainedDeleteHash() {
+    // No filesystem action: the directory is real for the path policy, but
+    // every file handle and read/disposition operation below is synthetic.
+    wchar_t temp[MAX_PATH] = {};
+    CHECK(GetTempPathW(MAX_PATH, temp) > 0);
+    DeleteFileRequest request;
+    request.requestId = "eeeeeeee-1234-1234-1234-123456789abc";
+    request.reason = "retained file identity";
+    request.path = WideToUtf8((std::wstring(temp) + L"edr-response-delete-fixture-" +
+                               std::to_wstring(GetCurrentProcessId())).c_str());
+    request.sha256Hex = std::string(64, 'a');
+    ResponseFileIdentity self;
+    self.volumeSerial = 99;
+    for (int scenario = 0; scenario < 8; ++scenario) {
+        FakeResponsePlatform platform;
+        platform.syntheticDelete = true;
+        FakeResponseAudit audit;
+        FakeEmergencySink emergency;
+        ResponseActionExecutor executor(platform, audit, emergency, 1, &self);
+        if (scenario == 1) platform.handleIdentityChanged = true;
+        if (scenario == 2) platform.failHashAt = 1;
+        if (scenario == 3) platform.failHashAt = 2;
+        if (scenario == 4) platform.changeHash = true;
+        if (scenario == 6) audit.failAttemptDeleteFile = true;
+        if (scenario == 7) {
+            platform.initialDeleteMissing = true;
+            request.sha256Hex.clear();
+        }
+        audit.onDeleteAttempt = [&] {
+            if (scenario == 7) { CHECK(!platform.syntheticFileOpen); return; }
+            CHECK(platform.syntheticFileOpen && platform.hashCalls == 1);
+            if (scenario == 5) platform.changeHash = true;
+        };
+        const auto result = executor.ExecuteDeleteFile(request);
+        CHECK(!platform.syntheticFileOpen);
+        CHECK(platform.deleteDispositionCalls == (scenario == 0 ? 1 : 0));
+        CHECK(result.deleted == (scenario == 0));
+        if (scenario == 1 || scenario == 7) CHECK(result.status == "identity_changed");
+        if (scenario == 2 || scenario == 3)
+            CHECK(result.status == "hash_mismatch" && result.win32Error == ERROR_READ_FAULT);
+        if (scenario == 4 || scenario == 5) CHECK(result.status == "hash_mismatch");
+        if (scenario == 6) CHECK(result.status == "audit_failed");
+        CHECK(audit.attemptDeleteFiles == (scenario == 0 || scenario == 3 ||
+                                           scenario == 5 || scenario == 6 || scenario == 7 ? 1 : 0));
+        CHECK(audit.outcomeDeleteFiles == (scenario == 0 || scenario == 3 ||
+                                           scenario == 5 || scenario == 7 ? 1 : 0));
+    }
+}
+
 static void TestResponseDeleteFileIdentityBinding() {
     wchar_t temp[MAX_PATH] = {};
     CHECK(GetTempPathW(MAX_PATH, temp) > 0);
@@ -7171,6 +7295,103 @@ static ResponseActionResult ExecuteFakeTree(FakeResponsePlatform& platform,
     request.maxTreeSize = requestTreeSize;
     request.suspendBeforeTerminate = suspend;
     return executor.Execute(request);
+}
+
+static void TestResponseThreadOwnershipAndParentPolicy() {
+    FakeEmergencySink emergency;
+    for (bool suspend : {false, true}) {
+        FakeResponsePlatform platform;
+        FakeResponseAudit audit;
+        platform.failure = FakeResponsePlatform::Failure::Terminate;
+        platform.suspendCounts[1000] = 2;
+        ResponseActionExecutor executor(platform, audit, emergency, 1);
+        auto request = TestActionRequest();
+        request.suspendBeforeTerminate = suspend;
+        const auto result = executor.Execute(request);
+        CHECK(result.status == "terminate_failed" && !result.exitObserved);
+        CHECK(platform.openThreadIds.empty() && platform.suspendCounts[1000] == 2);
+        CHECK(platform.suspendCalls == (suspend ? 1 : 0));
+        CHECK(platform.resumeCalls == platform.suspendCalls);
+    }
+    {
+        FakeResponsePlatform platform;
+        FakeResponseAudit audit;
+        platform.children = {200, 300};
+        platform.failChildTerminates = 1;
+        platform.resumeFail = true;
+        auto result = ExecuteFakeTree(platform, audit, emergency, 8, 32, true);
+        CHECK(result.status == "outcome_unknown" && result.threadsRollbackFailed == 1);
+        CHECK(platform.terminateCalls == 1 && !result.terminationRequested);
+        CHECK(platform.openThreadIds.empty());
+    }
+    for (int scenario = 0; scenario < 5; ++scenario) {
+        FakeResponsePlatform platform;
+        FakeResponseAudit audit;
+        platform.threadsPerProcess = 2;
+        platform.suspendCounts[1000] = 3;
+        if (scenario == 0 || scenario == 1) platform.failure = FakeResponsePlatform::Failure::Terminate;
+        if (scenario == 1) platform.resumeFail = true;
+        if (scenario == 2) platform.failThread = 1001;
+        if (scenario == 3) platform.waitResult = WAIT_TIMEOUT;
+        if (scenario == 4) platform.failure = FakeResponsePlatform::Failure::Wait;
+        const auto result = ExecuteFakeTree(platform, audit, emergency, 8, 32, true);
+        CHECK(platform.openThreadIds.empty());
+        CHECK(audit.attempts == 1 && audit.outcomes == 1);
+        CHECK(result.threadsObserved == 2);
+        CHECK(result.threadsSucceeded == (scenario == 2 ? 1u : 2u));
+        CHECK(result.threadsFailed == (scenario == 2 ? 1u : 0u));
+        CHECK(platform.resumeCalls == (scenario == 2 ? 1 : 2));
+        CHECK(result.threadsRollbackFailed == (scenario == 1 ? 2u : 0u));
+        CHECK(platform.suspendCounts[1000] == (scenario == 1 ? 4u : 3u));
+        CHECK(platform.suspendCounts[1001] == (scenario == 1 ? 1u : 0u));
+        if (scenario == 0) CHECK(result.status == "terminate_failed");
+        if (scenario == 1) CHECK(result.status == "outcome_unknown");
+        if (scenario == 2) CHECK(result.status == "partial_suspend" && !platform.terminateCalled);
+        if (scenario == 3) CHECK(result.status == "termination_pending");
+        if (scenario == 4) CHECK(result.status == "wait_failed");
+    }
+    for (int scenario = 0; scenario < 5; ++scenario) {
+        FakeResponsePlatform platform;
+        FakeResponseAudit audit;
+        platform.threadsPerProcess = 2;
+        if (scenario < 2) platform.failThread = 1001;
+        if (scenario == 2) platform.exitedThread = 1001;
+        if (scenario == 3) platform.suspendCounts[1000] = 2;
+        if (scenario == 4) platform.replacedThread = 1001;
+        ResponseActionExecutor executor(platform, audit, emergency, 1);
+        const auto result = (scenario == 1 || scenario == 3)
+            ? executor.ExecuteResume(TestActionRequest()) : executor.ExecuteSuspend(TestActionRequest());
+        CHECK(platform.openThreadIds.empty());
+        CHECK(result.threadsObserved == 2);
+        CHECK(result.threadsExited == (scenario == 2 ? 1u : 0u));
+        if (scenario == 0 || scenario == 4) CHECK(result.status == "partial_suspend" && platform.suspendCounts[1000] == 0);
+        if (scenario == 1 || scenario == 3) CHECK(result.status == "partial_resume");
+        if (scenario == 2) CHECK(result.status == "suspended");
+        if (scenario == 3) CHECK(platform.suspendCounts[1000] == 1);
+    }
+    for (int scenario = 0; scenario < 5; ++scenario) {
+        FakeResponsePlatform platform;
+        FakeResponseAudit audit;
+        platform.children = {200};
+        platform.grandchildren = {300};
+        platform.childBase = L"middle.exe";
+        if (scenario == 2) platform.inaccessibleParent = 200;
+        if (scenario == 4) platform.replacedParent = 200;
+        auto request = TestActionRequest();
+        request.maxTreeSize = 8;
+        request.parentImageWhitelist = {scenario == 0 ? "child.exe" :
+                                        scenario == 1 ? "middle.exe" : "protected.exe"};
+        ResponseActionExecutor executor(platform, audit, emergency, 1);
+        auto result = executor.Execute(request);
+        const auto touched = [&](uint32_t pid) {
+            return std::find(platform.terminatedPids.begin(), platform.terminatedPids.end(), pid)
+                   != platform.terminatedPids.end();
+        };
+        CHECK(touched(100));
+        CHECK(touched(200) == (scenario == 1 || scenario == 3));
+        CHECK(touched(300) == (scenario == 0 || scenario == 3));
+        CHECK(result.status == (scenario == 3 ? "tree_terminated" : "partial_tree"));
+    }
 }
 
 static void TestResponseActionTreeRejectsReusedChildPid() {
@@ -7888,11 +8109,11 @@ static void TestQuarantineSidecarCollisionRollback() {
     wchar_t temp[MAX_PATH] = {};
     CHECK(GetTempPathW(MAX_PATH, temp) > 0);
     std::wstring root = std::wstring(temp) + L"edr-quarantine-rollback-" +
-        std::to_wstring(GetCurrentProcessId());
+        std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
     std::wstring sourceDir = root + L"\\source";
     std::wstring quarantineDir = root + L"\\quarantine";
     std::wstring source = sourceDir + L"\\owned.bin";
-    RemoveTree(root);
+    CHECK(CreateDirectoryW(root.c_str(), nullptr));
     CreateDirs(sourceDir);
     CreateDirs(quarantineDir);
     WriteTestFile(source, "rollback collision content");
@@ -7931,30 +8152,15 @@ static void TestQuarantineControlledFile() {
     wchar_t temp[MAX_PATH] = {};
     CHECK(GetTempPathW(MAX_PATH, temp) > 0);
     std::wstring root = std::wstring(temp) + L"edr-quarantine-test-" +
-        std::to_wstring(GetCurrentProcessId());
+        std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64());
     std::wstring sourceDir = root + L"\\source";
     std::wstring quarantineDir = root + L"\\quarantine";
     std::wstring source = sourceDir + L"\\owned.bin";
+    CHECK(CreateDirectoryW(root.c_str(), nullptr));
     struct Cleanup {
-        std::wstring root, sourceDir, quarantineDir, source;
-        ~Cleanup() {
-            DeleteFileW(source.c_str());
-            WIN32_FIND_DATAW data = {};
-            HANDLE find = FindFirstFileW((quarantineDir + L"\\*").c_str(), &data);
-            if (find != INVALID_HANDLE_VALUE) {
-                do {
-                    if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
-                        DeleteFileW((quarantineDir + L"\\" + data.cFileName).c_str());
-                } while (FindNextFileW(find, &data));
-                FindClose(find);
-            }
-            DeleteFileW((root + L"\\audit.jsonl").c_str());
-            RemoveDirectoryW(quarantineDir.c_str());
-            RemoveDirectoryW(sourceDir.c_str());
-            RemoveDirectoryW(root.c_str());
-        }
-    } cleanup{root, sourceDir, quarantineDir, source};
-    CreateDirectoryW(root.c_str(), nullptr);
+        std::wstring root;
+        ~Cleanup() { RemoveTree(root); }
+    } cleanup{root};
     CHECK(CreateDirectoryW(sourceDir.c_str(), nullptr));
     HANDLE file = CreateFileW(source.c_str(), GENERIC_WRITE, 0, nullptr,
         CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -7966,7 +8172,7 @@ static void TestQuarantineControlledFile() {
     std::string auditPath = WideToUtf8((root + L"\\audit.jsonl").c_str());
     ResponseAuditLedger audit;
     std::string error;
-    CHECK(audit.Open(auditPath, error));
+    if (!audit.Open(auditPath, error)) throw std::runtime_error("controlled ledger: " + error);
     NativeQuarantinePlatform platform;
     FakeEmergencySink emergency;
     QuarantineExecutor executor(platform, audit, emergency,
@@ -8644,6 +8850,7 @@ if (argc == 2 && std::strcmp(argv[1], "--startup-watch") == 0) {
     if (argc == 2 && std::strcmp(argv[1], "--response-path") == 0) {
         try {
             TestResponseDeleteFilePathPolicy();
+            TestResponseRetainedDeleteHash();
             TestResponseDeleteFileIdentityBinding();
             TestResponseDeleteFileHandleBinding();
         } catch (const std::exception& error) {
@@ -8667,8 +8874,10 @@ if (argc == 2 && std::strcmp(argv[1], "--startup-watch") == 0) {
             TestResponseActionPolicySeams();
             TestResponseActionAuditAndOutcomeSeams();
             TestResponseActionTreeSeams();
+            TestResponseThreadOwnershipAndParentPolicy();
             TestResponseActionTreeRejectsReusedChildPid();
             TestResponseTreeChildPolicySkips();
+            TestResponseRetainedDeleteHash();
             TestResponseDeleteFileIdentityBinding();
             TestResponseDeleteFileHandleBinding();
         } catch (const std::exception& error) {
@@ -9037,10 +9246,12 @@ TestAmsiConfigStrictAtomic();
     TestResponseActionPolicySeams();
     TestResponseActionAuditAndOutcomeSeams();
     TestResponseDeleteFilePathPolicy();
+    TestResponseRetainedDeleteHash();
     TestResponseDeleteFileIdentityBinding();
     TestResponseDeleteFileHandleBinding();
     TestResponseActionControlledChild();
     TestResponseActionTreeSeams();
+    TestResponseThreadOwnershipAndParentPolicy();
     TestResponseActionTreeRejectsReusedChildPid();
     TestResponseTreeChildPolicySkips();
     TestResponseActionControlledTree();

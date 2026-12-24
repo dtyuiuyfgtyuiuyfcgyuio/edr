@@ -21,7 +21,7 @@ function fixture(t) {
     const driverBuildDir = path.join(root, 'driver-build'); fs.mkdirSync(driverBuildDir);
     fs.writeFileSync(path.join(driverBuildDir, 'CMakeCache.txt'), 'CMAKE_BUILD_TYPE:STRING=Release\nEDR_DRIVER_FEATURES:STRING=ALL\nCMAKE_CXX_COMPILER:FILEPATH=compiler\n');
     const driverPath = path.join(driverBuildDir, 'edrdrv.sys'); fs.writeFileSync(driverPath, 'driver ALL');
-    const tests = ['ctest', 'native', 'selftest', 'console', 'sigma', 'readme', 'agents', 'syslog', 'sysmon-runner', 'installer-maintenance'].map(name => {
+    const tests = ['ctest', 'native', 'selftest', 'console', 'sigma', 'readme', 'agents', 'agents-tests', 'syslog', 'sysmon-runner', 'sysmon-probe', 'installer-maintenance', 'provenance-tests'].map(name => {
         const evidencePath = path.join(root, `${name}.log`);
         fs.writeFileSync(evidencePath, `${name} passed\n`);
         return { name, exit_code: 0, skipped: 0, command: ['gate', name], evidence_path: evidencePath };
@@ -198,4 +198,27 @@ test('payload rejects a deleted tracked rule left in the packaged output', t => 
     assert.throws(() => verifyPayloadSources(manifest, { root: options.root, payloadDir }), /deleted.*payload/i);
     fs.unlinkSync(path.join(payloadDir, 'rules/old.json'));
     assert.equal(verifyPayloadSources(manifest, { root: options.root, payloadDir }).valid, true);
+});
+
+test('every Windows CI gate has exactly one verifiable evidence record', t => {
+    const options = fixture(t);
+    const windows = fs.readFileSync(path.join(__dirname, '../scripts/ci_windows.ps1'), 'utf8');
+    const names = Array.from(windows.matchAll(/^Invoke-Gate '([^']+)'/gm), hit => hit[1]);
+    const expected = options.tests.map(row => row.name);
+    assert.deepEqual(names.sort(), expected.sort());
+    const manifest = createManifest(options);
+    for (const name of names) {
+        const item = manifest.tests.find(row => row.name === name);
+        const rest = manifest.tests.filter(row => row.name !== name);
+        const error = new RegExp('mandatory gate ' + name);
+        for (const tests of [rest, [...manifest.tests, item], [...rest, { ...item, exit_code: 1 }]])
+            assert.throws(() => verifyManifest({ ...manifest, tests }, options), error);
+        assert.ok(item.evidence && !item.evidence_path);
+        const log = path.join(options.root, item.evidence.path);
+        const bytes = fs.readFileSync(log);
+        fs.appendFileSync(log, 'extra');
+        assert.throws(() => verifyManifest(manifest, options), /evidence/);
+        fs.writeFileSync(log, bytes);
+    }
+    assert.throws(() => verifyManifest({ ...manifest, gate_contract: undefined }, options), /gate contract/);
 });

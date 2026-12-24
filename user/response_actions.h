@@ -58,6 +58,7 @@ struct ResponseActionResult {
     DWORD win32Error = ERROR_SUCCESS;
     std::string requestId;
     bool auditWritten = true;
+    bool auditSkipped = false;  // Pre-admission rejection; no new ledger record.
     bool treeRequested = false;
     uint32_t childrenTerminated = 0;
     uint32_t childrenSkipped = 0;
@@ -67,6 +68,11 @@ struct ResponseActionResult {
     uint32_t treeDescendants = 0;     /* total descendant processes found */
     uint32_t treeDepth = 0;           /* maximum depth of the process tree */
     uint32_t treeDepthLimit = 0;      /* configured maximum depth, 0 = none */
+    uint32_t threadsObserved = 0;
+    uint32_t threadsSucceeded = 0;  /* completed transitions, including ones rolled back */
+    uint32_t threadsFailed = 0;
+    uint32_t threadsExited = 0;
+    uint32_t threadsRollbackFailed = 0;
     uint32_t treeSuspended = 0;       /* processes successfully suspended */
     bool treeTruncated = false;       /* true if tree was capped by maxTreeSize */
     bool isolationRequested = false;  /* combined response requested isolation */
@@ -90,6 +96,7 @@ struct DeleteFileResult {
     DWORD win32Error = ERROR_SUCCESS;
     std::string requestId;
     bool auditWritten = true;
+    bool auditSkipped = false;  // Pre-admission rejection; no new ledger record.
     bool deleted = false;
     std::string path;
 };
@@ -126,7 +133,9 @@ public:
      * handle. The returned handle must name that object until Close(). */
     virtual bool OpenFileForDelete(const std::wstring& path, HANDLE& file,
                                    ResponseFileIdentity& identity,
-                                   DWORD& error) = 0;
+                                   DWORD& error, bool readContents) = 0;
+    virtual bool HashDeleteHandle(HANDLE file, std::string& sha256Hex,
+                                  DWORD& error) = 0;
     virtual bool DeleteFileHandle(HANDLE file, DWORD& error) = 0;
     virtual bool Critical(HANDLE process, bool& critical, DWORD& error) = 0;
     virtual bool Protected(HANDLE process, bool& protectedProcess,
@@ -143,10 +152,12 @@ public:
     virtual bool EnumerateChildren(
         const ResponseProcessIdentity& parent,
         std::vector<ResponseProcessIdentity>& children, DWORD& error) = 0;
-    virtual bool Suspend(HANDLE process, uint64_t expectedCreateTime100ns,
-                         DWORD& error) = 0;
-    virtual bool Resume(HANDLE process, uint64_t expectedCreateTime100ns,
-                        DWORD& error) = 0;
+    virtual bool ThreadIds(HANDLE process, uint64_t expected, std::vector<DWORD>& ids,
+                           DWORD& error) = 0;
+    virtual bool OpenOwnedThread(HANDLE process, uint64_t expected, DWORD tid,
+                                 HANDLE& thread, DWORD& error) = 0;
+    virtual bool ChangeThread(HANDLE thread, bool suspend, DWORD& previous, DWORD& error) = 0;
+    virtual bool ThreadExited(HANDLE thread) = 0;
     virtual bool IsAlive(uint32_t pid, DWORD& error) = 0;
 };
 
@@ -199,7 +210,9 @@ public:
                       DWORD& error) override;
     bool OpenFileForDelete(const std::wstring& path, HANDLE& file,
                            ResponseFileIdentity& identity,
-                           DWORD& error) override;
+                           DWORD& error, bool readContents) override;
+    bool HashDeleteHandle(HANDLE file, std::string& sha256Hex,
+                          DWORD& error) override;
     bool DeleteFileHandle(HANDLE file, DWORD& error) override;
     bool Critical(HANDLE process, bool& critical, DWORD& error) override;
     bool Protected(HANDLE process, bool& protectedProcess,
@@ -214,10 +227,12 @@ public:
     bool EnumerateChildren(const ResponseProcessIdentity& parent,
                            std::vector<ResponseProcessIdentity>& children,
                            DWORD& error) override;
-    bool Suspend(HANDLE process, uint64_t expectedCreateTime100ns,
-                 DWORD& error) override;
-    bool Resume(HANDLE process, uint64_t expectedCreateTime100ns,
-                DWORD& error) override;
+    bool ThreadIds(HANDLE process, uint64_t expected, std::vector<DWORD>& ids,
+                   DWORD& error) override;
+    bool OpenOwnedThread(HANDLE process, uint64_t expected, DWORD tid,
+                         HANDLE& thread, DWORD& error) override;
+    bool ChangeThread(HANDLE thread, bool suspend, DWORD& previous, DWORD& error) override;
+    bool ThreadExited(HANDLE thread) override;
     bool IsAlive(uint32_t pid, DWORD& error) override;
 };
 
@@ -245,12 +260,12 @@ public:
     DeleteFileResult ExecuteDeleteFile(const DeleteFileRequest& request);
 
 private:
-    enum class SimpleAction { Terminate, Suspend, Resume };
+    enum class SimpleAction { Suspend, Resume };
     ResponseActionResult ExecuteTree(const ResponseActionRequest& request);
     ResponseActionResult ExecuteSimple(const ResponseActionRequest& request,
                                        SimpleAction action);
 
-    bool VerifyNotSelf(const std::wstring& path, DWORD& error) const;
+    bool VerifyNotSelf(const ResponseFileIdentity& identity, DWORD& error) const;
 
     IResponseActionPlatform& platform_;
     IResponseActionAudit& audit_;

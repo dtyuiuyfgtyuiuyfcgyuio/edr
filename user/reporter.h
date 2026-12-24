@@ -41,6 +41,7 @@ public:
         uint64_t attempts = 0;
         uint64_t succeeded = 0;
         uint64_t failed = 0;
+        uint64_t rejected = 0; // Subset of failed with a durable receiver receipt.
         uint64_t consecutiveFailures = 0;
         /* FILETIME epoch in 100ns ticks; zero means no such delivery yet. */
         uint64_t lastAttempt100ns = 0;
@@ -80,7 +81,7 @@ private:
     };
 
     void WorkerLoop();
-    bool Post(const std::string& body);
+    bool Post(const std::string& body, bool& rejected);
     static uint32_t NextBackoff(uint32_t current);
 
     std::string m_url;

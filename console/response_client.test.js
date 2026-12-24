@@ -88,7 +88,7 @@ test('readiness rejects a writable claim for blocked storage', async () => {
 const responseActions = [
     {
         name: 'terminate',
-        invoke: client => client.terminate({
+        invoke: client => client.terminate({ expectedMode: 'real',
             reason: 'test', target: { pid: 10, createTime100ns: '123' },
         }),
         invalidResult: payload => ({
@@ -99,7 +99,7 @@ const responseActions = [
     },
     {
         name: 'quarantine',
-        invoke: client => client.quarantine({
+        invoke: client => client.quarantine({ expectedMode: 'real',
             reason: 'test', target: { path: 'C:\\fixture.bin', sha256: 'ab'.repeat(32) },
         }),
         invalidResult: payload => ({
@@ -110,7 +110,7 @@ const responseActions = [
     {
         name: 'restoreQuarantine',
         wireAction: 'restore_quarantine',
-        invoke: client => client.restoreQuarantine({
+        invoke: client => client.restoreQuarantine({ expectedMode: 'real',
             reason: 'test', sourceRequestId,
         }),
         invalidResult: payload => ({
@@ -122,7 +122,7 @@ const responseActions = [
     {
         name: 'deleteFile',
         wireAction: 'delete_file',
-        invoke: client => client.deleteFile({
+        invoke: client => client.deleteFile({ expectedMode: 'real',
             reason: 'test', target: { path: 'C:\\fixture.bin', sha256: 'ab'.repeat(32) },
         }),
         invalidResult: payload => ({
@@ -147,7 +147,7 @@ const responseActions = [
     },
     {
         name: 'suspend',
-        invoke: client => client.suspend({
+        invoke: client => client.suspend({ expectedMode: 'real',
             reason: 'test', target: { pid: 10, createTime100ns: '123' },
         }),
         invalidResult: payload => ({
@@ -157,7 +157,7 @@ const responseActions = [
     },
     {
         name: 'resume',
-        invoke: client => client.resume({
+        invoke: client => client.resume({ expectedMode: 'real',
             reason: 'test', target: { pid: 10, createTime100ns: '123' },
         }),
         invalidResult: payload => ({
@@ -219,7 +219,7 @@ test('a connection closed after sending retains the native request identity', as
         return socket;
     };
     try {
-        await assert.rejects(client.terminate({reason:'test', target:{pid:10, createTime100ns:'123'}}), error => {
+        await assert.rejects(client.terminate({ expectedMode: 'real', reason:'test', target:{pid:10, createTime100ns:'123'}}), error => {
             assert.equal(error.dispatched, true);
             assert.equal(error.requestId, sentId);
             return true;
@@ -243,7 +243,7 @@ test('an unauthenticated reply after sending remains an unknown dispatched resul
         return socket;
     };
     try {
-        await assert.rejects(client.terminate({reason:'test', target:{pid:10, createTime100ns:'123'}}), error => {
+        await assert.rejects(client.terminate({ expectedMode: 'real', reason:'test', target:{pid:10, createTime100ns:'123'}}), error => {
             assert.match(error.message, /authentication failed/);
             assert.equal(error.dispatched, true);
             assert.equal(error.requestId, sentId);
@@ -257,7 +257,7 @@ test('restore request identity validation remains local and undispatched', async
     const client = Object.create(ResponseClient.prototype);
     client.request = async () => { requests++; };
 
-    await assert.rejects(client.restoreQuarantine({
+    await assert.rejects(client.restoreQuarantine({ expectedMode: 'real',
         reason: 'test', sourceRequestId: '../invalid',
     }), error => {
         assert.match(error.message, /source request ID was invalid/);
@@ -266,4 +266,24 @@ test('restore request identity validation remains local and undispatched', async
         return true;
     });
     assert.equal(requests, 0);
+});
+
+test('versioned requests bind mode and distinguish refusal from an uncertain action', async () => {
+    const client = clientWithTransportKey();
+    const requests = [];
+    await withAuthenticatedReplies(client, request => {
+        requests.push(request);
+        return { version: 1, requestId: request.requestId, ok: false,
+            effective_mode: 'real', status: 'mode_mismatch', executed: false };
+    }, async () => {
+        for (const item of responseActions.filter(a => !['isolate', 'unisolate'].includes(a.name))) {
+            await assert.rejects(item.invoke(client), { code: 'EDR_RESPONSE_MODE_MISMATCH', dispatched: false });
+        }
+        await assert.rejects(client.suspend({ reason: 'test', target: { pid: 10, createTime100ns: '123' },
+            expectedMode: 'dry_run' }), { code: 'EDR_RESPONSE_MODE_MISMATCH', dispatched: false });
+        await assert.rejects(client.resume({ reason: 'test', target: {} }), /explicit expected mode/);
+    });
+    assert.equal(requests.length, 7);
+    for (const request of requests) assert.equal(request.version, 2);
+    assert.deepEqual(requests.map(x => x.expected_mode), [...Array(6).fill('real'), 'dry_run']);
 });

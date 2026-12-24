@@ -152,6 +152,19 @@ void RunAccessibilityHijackDetectorTests() {
         AH_CHECK(!HasScore(wrongRegistry));
     }
 
+    std::fprintf(stderr, "[accessibility-hijack] TestStagedBinaryIsStampedAtSixty\n");
+    {
+        /* 60 clears the detector floor (55) but stays below EDR-451's threshold (70):
+         * it is stamped for correlation and hunting, not alerted by that rule. */
+        auto event = MakeEvent(EDR_EVT_FILE_CREATE);
+        event.fields[edr::field::kFilePath] = "C:\\Users\\Public\\magnify.exe";
+        edr::AccessibilityHijackDetector detector(true, 55);
+        detector.Enrich(event);
+        AH_CHECK(HasScore(event));
+        AH_CHECK(Score(event) == 60);
+        AH_CHECK(event.fields.at(edr::field::kAccessibilityHijackVerdict) == "suspicious");
+    }
+
     std::fprintf(stderr, "[accessibility-hijack] TestMinScoreFilter\n");
     {
         edr::AccessibilityHijackDetector strict(true, 70);

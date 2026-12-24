@@ -76,10 +76,10 @@ bool CorrelationRollup::Publish(const CorrelationAnnotation& annotation,
                                      : std::string();
     if (!endpoint.empty()) ev.fields[field::kEndpointId] = endpoint;
 
-    if (!m_bus->Push(ev)) return false;
+    if (m_bus->PushDetailed(ev) == EventPushResult::Rejected) return false;
 
     /* Record the announcement only once it is actually queued, so a rejected
-     * push (overflow) leaves the incident free to retry on the next alert. */
+     * push leaves the incident free to retry on the next alert. */
     if (!known && m_last.size() >= m_capacity) {
         m_last.erase(m_order.front());
         m_order.pop_front();

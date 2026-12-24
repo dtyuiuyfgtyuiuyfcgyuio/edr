@@ -262,7 +262,8 @@ BOOLEAN EdrPolicyMatchFile(_In_ const WCHAR* Path, _In_ SIZE_T PathChars,
                 break;
             }
         }
-        if (j == need) {
+        if (j == need && (PathChars == need || Path[need] == L'\\' ||
+                          (need != 0 && r->path[need - 1] == L'\\'))) {
             matched = TRUE;
             if (RuleIndex != NULL) {
                 *RuleIndex = i;

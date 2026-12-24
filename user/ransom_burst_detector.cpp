@@ -12,6 +12,7 @@
  * full basename as the extension so extensionless files count as distinct.
  */
 #include "ransom_burst_detector.h"
+#include "observation_identity.h"
 
 #include <windows.h>
 
@@ -109,8 +110,12 @@ bool RansomBurstDetector::Inspects(uint16_t type) {
 
 void RansomBurstDetector::PurgeExpired(uint64_t now100ns) {
     for (auto it = m_keys.begin(); it != m_keys.end();) {
-        if (now100ns >= it->second.lastSeen100ns &&
-            now100ns - it->second.lastSeen100ns > m_window100ns)
+        auto& state = it->second;
+        while (!state.observations.empty() && now100ns - state.observations.begin()->first > m_window100ns)
+            state.RemoveFirst();
+        if (state.count < m_minFileCount || state.extensions.size() < m_minDistinctExtensions)
+            state.flagged = false;
+        if (!state.count)
             it = m_keys.erase(it);
         else
             ++it;
@@ -119,9 +124,9 @@ void RansomBurstDetector::PurgeExpired(uint64_t now100ns) {
 
 void RansomBurstDetector::WriteState(Event& event, const KeyState& state) {
     std::vector<std::string> extensions;
-    for (const std::string& extension : state.extensions) {
+    for (const auto& extension : state.extensions) {
         if (extensions.size() >= kMaxExtensionsField) break;
-        extensions.push_back(extension);
+        extensions.push_back(extension.first);
     }
     event.fields[field::kRansomBurstScore] =
         std::to_string(std::min(100u, state.count));
@@ -135,14 +140,16 @@ void RansomBurstDetector::Enrich(Event& event) {
     if (!m_enabled) return;
 
     const uint64_t now = EventTime(event);
-    PurgeExpired(now);
+    m_watermark = (std::max)(m_watermark, now);
+    if (m_watermark - now > m_window100ns) return;
+    PurgeExpired(m_watermark);
 
     const std::string image = FieldValue(event, field::kImage);
     const std::string filePath = FieldValue(event, field::kFilePath);
 
     std::string key;
-    if (event.pid > 0 && !image.empty()) {
-        key = "pid:" + std::to_string(event.pid) + "@" + BaseName(image);
+    if (event.pid > 0 && (!image.empty() || event.processStartTime100ns || !event.processIdentity.empty())) {
+        key = ObservationIdentity(event, BaseName(image));
     } else if (!filePath.empty()) {
         key = "dir:" + DirectoryName(filePath);
     } else {
@@ -151,8 +158,14 @@ void RansomBurstDetector::Enrich(Event& event) {
 
     KeyState& state = m_keys[key];
     ++state.count;
-    state.extensions.insert(ExtensionOf(filePath));
-    state.lastSeen100ns = now;
+    const auto ext = ExtensionOf(filePath);
+    state.observations.emplace(now, ext);
+    ++state.extensions[ext];
+    if (state.observations.size() > (std::max)({4096u, m_minFileCount, m_minDistinctExtensions})) {
+        state.RemoveFirst();
+        event.fields["ransom_burst_capacity_evicted"] = "true";
+    }
+    state.lastSeen100ns = (std::max)(state.lastSeen100ns, now);
 
     if (!state.flagged && state.count >= m_minFileCount &&
         state.extensions.size() >= m_minDistinctExtensions) {

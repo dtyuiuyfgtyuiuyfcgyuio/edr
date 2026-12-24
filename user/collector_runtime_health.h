@@ -42,11 +42,17 @@ public:
         MarkSourceAvailable();
     }
 
-    /* Push(false) means an older queued event was evicted; this event was
-     * still submitted. Keep submitted count separate from overflow evidence. */
-    void RecordEventSubmitted(bool pushReportedOverflow) noexcept {
+    /* A rejected item is never submitted. An admitted item can displace a
+     * different source's older event, whose own receipt reports the loss. */
+    bool RecordEventSubmitted(EventPushResult result) noexcept {
+        if (result == EventPushResult::Rejected) {
+            m_busRejected.fetch_add(1);
+            return false;
+        }
         m_eventsSubmitted.fetch_add(1);
-        if (pushReportedOverflow) m_busOverflowObserved.fetch_add(1);
+        if (result == EventPushResult::AcceptedWithEviction)
+            m_busOverflowObserved.fetch_add(1);
+        return true;
     }
 
     void ObserveKernelQueueDropped(uint32_t wireCount) noexcept {
@@ -81,7 +87,9 @@ public:
             sourceState == 1 ? "running" : "starting";
         sample.sourceErrors = m_sourceErrors.load();
         sample.parseErrors = m_parseErrors.load();
-        sample.busDropped = m_busOverflowObserved.load();
+        const auto evictions = m_busOverflowObserved.load();
+        const auto rejected = m_busRejected.load();
+        sample.busDropped = evictions + rejected;
         sample.eventsPushed = m_eventsSubmitted.load();
         sample.lastSuccess100ns = m_lastSuccess100ns.load();
         sample.countersAvailable = true;
@@ -89,7 +97,8 @@ public:
             {"worker_active", sample.running ? 1u : 0u},
             {"source_errors", sample.sourceErrors},
             {"parse_errors", sample.parseErrors},
-            {"bus_overflow_observed", sample.busDropped},
+            {"bus_overflow_observed", evictions},
+            {"bus_rejected", rejected},
             {"events_submitted", sample.eventsPushed},
             {"successful_snapshots", m_successfulSnapshots.load()},
         };
@@ -119,6 +128,7 @@ private:
     std::atomic<uint64_t> m_sourceErrors{0};
     std::atomic<uint64_t> m_parseErrors{0};
     std::atomic<uint64_t> m_busOverflowObserved{0};
+    std::atomic<uint64_t> m_busRejected{0};
     std::atomic<uint64_t> m_eventsSubmitted{0};
     std::atomic<uint64_t> m_successfulSnapshots{0};
     std::atomic<uint64_t> m_lastSuccess100ns{0};

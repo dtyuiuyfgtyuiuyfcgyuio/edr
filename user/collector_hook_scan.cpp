@@ -627,8 +627,7 @@ void HookScanCollector::ScanAndDiff() {
                                 event.fields[field::kType] = "REG_WRITE";
                                 event.fields[field::kRegKey] = value.first;
                                 event.fields[field::kRegValue] = value.second;
-                                if (!m_bus->Push(event)) m_health.RecordEventSubmitted(true);
-                                else m_health.RecordEventSubmitted(false);
+                                m_health.RecordEventSubmitted(m_bus->PushDetailed(event));
                             }
                         }
                     }

@@ -42,6 +42,7 @@ public:
     ReporterSpool(const ReporterSpool&) = delete;
     ReporterSpool& operator=(const ReporterSpool&) = delete;
 
+    static std::string Hash(const std::string& value);
     bool Open(std::vector<ReporterSpoolItem>& recovered);
     bool Store(const std::string& body, ReporterSpoolItem& item);
     bool Acknowledge(const std::string& id);
@@ -71,7 +72,6 @@ private:
                          std::string& error) const;
     std::wstring StagingPath(const std::string& id) const;
     static std::string MakeId(uint64_t sequence);
-    static std::string Hash(const std::string& value);
 
     ReporterSpoolOptions m_options;
     std::string m_destinationFingerprint;

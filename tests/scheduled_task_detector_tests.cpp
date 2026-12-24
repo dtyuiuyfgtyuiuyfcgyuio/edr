@@ -30,6 +30,8 @@ void TestSuspiciousTask() {
     detector.Enrich(event);
     ST_CHECK(event.fields.at(edr::field::kScheduledTaskScore) == "45");
     ST_CHECK(event.fields.at(edr::field::kScheduledTaskSignals).find("suspicious_task") != std::string::npos);
+    // 45 is below both verdict tiers: the name alone is evidence for correlation, not a verdict.
+    ST_CHECK(event.fields.find(edr::field::kScheduledTaskVerdict) == event.fields.end());
 }
 void TestRepeatedDeletion() {
     edr::ScheduledTaskDetector detector(true, 300, 128);
@@ -39,7 +41,7 @@ void TestRepeatedDeletion() {
     edr::Event event = Task("TASK_DELETED", "\\Temp\\UpdateTask", "SYSTEM", base + 1);
     detector.Enrich(event);
     ST_CHECK(event.fields.at(edr::field::kScheduledTaskScore) == "80");
-    ST_CHECK(event.fields.at(edr::field::kScheduledTaskVerdict) == "SUSPICIOUS");
+    ST_CHECK(event.fields.at(edr::field::kScheduledTaskVerdict) == "MALICIOUS");
 }
 void TestCapacityPreservesUnrelatedRecentTask() {
     edr::ScheduledTaskDetector detector(true, 300, 2);

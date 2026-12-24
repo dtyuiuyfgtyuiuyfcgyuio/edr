@@ -219,7 +219,7 @@ private:
                     ev.fields[field::kImage] = image;
                 }
                 if (m_bus != nullptr) {
-                    m_health.RecordEventSubmitted(!m_bus->Push(ev));
+                    m_health.RecordEventSubmitted(m_bus->PushDetailed(ev));
                 }
             }
             previous = std::move(current);

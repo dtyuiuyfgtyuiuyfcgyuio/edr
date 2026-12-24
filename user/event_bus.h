@@ -278,6 +278,8 @@ constexpr const char* kSignatureStatusCode = "signature_status_code";
 constexpr const char* kSignerCertificateSha256 = "signer_certificate_sha256";
 constexpr const char* kSignerIssuer = "signer_issuer";
 constexpr const char* kSignerSubject = "signer_subject";
+constexpr const char* kSysmonRecordId = "sysmon_record_id";
+constexpr const char* kSysmonChannel = "sysmon_channel";
 constexpr const char* kSysmonEventId = "sysmon_event_id";
 constexpr const char* kSysmonUtcTime = "sysmon_utc_time";
 constexpr const char* kSysmonWmiEventType = "sysmon_wmi_event_type";
@@ -1412,6 +1414,10 @@ struct EventBusStats {
     uint64_t oldestPendingMs = 0;
 };
 
+/* Admission describes this input. Evicted records keep their own failure
+ * receipts; acceptance here does not imply successful sink delivery. */
+enum class EventPushResult { Accepted, AcceptedWithEviction, Rejected };
+
 class EventBus {
 public:
     static constexpr size_t kDefaultCapacity = 8192;
@@ -1432,6 +1438,8 @@ public:
     bool Configure(size_t capacity, size_t byteCapacity, size_t maxEventBytes);
     void Start(ISink* sink);
     void Stop();
+    EventPushResult PushDetailed(const Event& ev);
+    // Legacy loss-free predicate. Call PushDetailed to test this item's admission.
     bool Push(const Event& ev);
     uint64_t DroppedCount() const { return m_dropped.load(); }
     size_t Pending() const;

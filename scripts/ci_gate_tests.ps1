@@ -63,6 +63,24 @@ try {
         throw ('Expected successful stdout and stderr in gate log; got: ' + $successfulLog)
     }
 
+    $catalog = @('unit', 'privileged')
+    $cases = @(([xml]'<testsuite><testcase name="unit"/><testcase name="privileged"><skipped/></testcase></testsuite>').SelectNodes('//testcase'))
+    Assert-CiTestCases $cases $catalog @('privileged')
+    foreach ($bad in @('missing','duplicate','strict','failed','disabled')) {
+        $sample = $cases
+        $allowed = @('privileged')
+        switch ($bad) {
+            'missing' { $sample = @($cases[0]) }
+            'duplicate' { $sample = @($cases[0],$cases[0]) }
+            'strict' { $allowed = @() }
+            'failed' { $sample = @($cases[0],([xml]'<testcase name="privileged"><failure/></testcase>').DocumentElement) }
+            'disabled' { $sample = @($cases[0],([xml]'<testcase name="privileged" status="disabled"/>').DocumentElement) }
+        }
+        $rejected = $false
+        try { Assert-CiTestCases $sample $catalog $allowed } catch { $rejected = $true }
+        if (-not $rejected) { throw "Invalid CTest evidence accepted: $bad" }
+    }
+
     $responseTest = Join-Path $PSScriptRoot '../console/response_channel.integration.test.js'
     $savedEdrBin = $env:EDR_BIN
     $savedCtestMode = $env:EDR_RESPONSE_CTEST

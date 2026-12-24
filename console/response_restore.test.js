@@ -18,7 +18,7 @@ async function fixture(t, { readiness, restore, restoreError, env = {} } = {}) {
         async readiness() {
             calls.push(['readiness']);
             return readiness || {
-                ok: true, effective_mode: 'real', status: 'ready',
+                ok: true, effective_mode: 'real', status: 'ready', expected_mode_version: 2,
                 capabilities: { quarantine_restore: 'real' },
                 audit: { available: true, pending: false, writable: true },
             };
@@ -99,16 +99,16 @@ test('restore route requires admin, accepts only a source request ID, and dispat
     assert.equal(result.restored, true);
     assert.equal(runtime.calls[0][0], 'readiness');
     assert.deepEqual(runtime.calls[1], ['restoreQuarantine', {
-        reason: 'reviewed recovery', sourceRequestId,
+        expectedMode: 'real', reason: 'reviewed recovery', sourceRequestId,
     }]);
 });
 
 test('restore real mode fails closed when capability or writable audit is unavailable', async t => {
     for (const readiness of [
-        { ok: true, effective_mode: 'real', status: 'ready',
+        { ok: true, effective_mode: 'real', status: 'ready', expected_mode_version: 2,
             capabilities: { quarantine_restore: 'dry_run' },
             audit: { available: true, pending: false, writable: true } },
-        { ok: true, effective_mode: 'real', status: 'ready',
+        { ok: true, effective_mode: 'real', status: 'ready', expected_mode_version: 2,
             capabilities: { quarantine_restore: 'real' },
             audit: { available: false, pending: false, writable: false } },
     ]) {
@@ -162,17 +162,17 @@ test('native restore client sends no path and validates identity and outcome con
             partial_restore: false, audit_written: true, win32_error: 0,
         };
     };
-    const result = await client.restoreQuarantine({
+    const result = await client.restoreQuarantine({ expectedMode: 'real',
         reason: 'reviewed recovery', sourceRequestId,
     });
     assert.equal(sent.action, 'restore_quarantine');
     assert.equal(sent.sourceRequestId, sourceRequestId);
     assert.deepEqual(Object.keys(sent).sort(), [
-        'action', 'reason', 'requestId', 'sourceRequestId', 'timestamp', 'version',
+        'action', 'expected_mode', 'reason', 'requestId', 'sourceRequestId', 'timestamp', 'version',
     ]);
     assert.equal(result.restored, true);
 
-    await assert.rejects(client.restoreQuarantine({
+    await assert.rejects(client.restoreQuarantine({ expectedMode: 'real',
         reason: 'reviewed recovery', sourceRequestId: '../outside-restore-id',
     }), /source request ID was invalid/);
     client.request = async payload => ({
@@ -180,10 +180,10 @@ test('native restore client sends no path and validates identity and outcome con
         effective_mode: 'real', status: 'restored', restored: true,
         partial_restore: false, audit_written: true, win32_error: 0,
     });
-    await assert.rejects(client.restoreQuarantine({
+    await assert.rejects(client.restoreQuarantine({ expectedMode: 'real',
         reason: 'reviewed recovery', sourceRequestId,
     }), /native quarantine restore result was invalid/);
-    await assert.rejects(client.restoreQuarantine({
+    await assert.rejects(client.restoreQuarantine({ expectedMode: 'real',
         reason: 'reviewed recovery', sourceRequestId,
     }), error => error.message === 'native quarantine restore result was invalid' &&
         error.dispatched === true);

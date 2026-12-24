@@ -364,7 +364,7 @@ private:
         if (!rule.app.empty()) event.fields[field::kFirewallApp] = rule.app;
         if (!rule.service.empty()) event.fields[field::kFirewallService] = rule.service;
         event.fields[field::kFirewallEnabled] = rule.enabled ? "true" : "false";
-        if (m_bus) m_health.RecordEventSubmitted(!m_bus->Push(event));
+        if (m_bus) m_health.RecordEventSubmitted(m_bus->PushDetailed(event));
     }
 
     bool ReadSnapshot(FirewallCollectorSnapshot& result) {

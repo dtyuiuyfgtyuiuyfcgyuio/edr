@@ -14,6 +14,7 @@
  * private RFC-1918 ranges) are counted.
  */
 #include "lateral_movement_detector.h"
+#include "observation_identity.h"
 
 #include <windows.h>
 
@@ -121,8 +122,15 @@ bool LateralMovementDetector::IsLoopback(const std::string& ip) {
 
 void LateralMovementDetector::PurgeExpired(uint64_t now100ns) {
     for (auto it = m_keys.begin(); it != m_keys.end();) {
-        if (now100ns >= it->second.lastSeen100ns &&
-            now100ns - it->second.lastSeen100ns > m_window100ns)
+        auto& state = it->second;
+        for (auto* values : {&state.destIps, &state.ports}) {
+            for (auto item = values->begin(); item != values->end();) {
+                if (now100ns - item->second > m_window100ns) item = values->erase(item);
+                else ++item;
+            }
+        }
+        if (state.destIps.size() < m_minDestCount) state.flagged = false;
+        if (state.destIps.empty())
             it = m_keys.erase(it);
         else
             ++it;
@@ -135,7 +143,9 @@ void LateralMovementDetector::WriteState(Event& event,
     const uint32_t score = std::min(100u, count * m_scorePerDest);
     event.fields[field::kLateralMoveScore] = std::to_string(score);
     event.fields[field::kLateralMoveDestCount] = std::to_string(count);
-    event.fields[field::kLateralMovePorts] = Join(state.ports, ",");
+    std::set<std::string> ports;
+    for (const auto& item : state.ports) ports.insert(item.first);
+    event.fields[field::kLateralMovePorts] = Join(ports, ",");
     event.fields[field::kLateralMoveWindowSeconds] =
         std::to_string(m_windowSeconds);
 }
@@ -152,13 +162,15 @@ void LateralMovementDetector::Enrich(Event& event) {
     if (destIp.empty() || IsLoopback(destIp)) return;
 
     const uint64_t now = EventTime(event);
-    PurgeExpired(now);
+    m_watermark = (std::max)(m_watermark, now);
+    if (m_watermark - now > m_window100ns) return;
+    PurgeExpired(m_watermark);
 
     const std::string image = FieldValue(event, field::kImage);
 
     std::string key;
-    if (event.pid > 0 && !image.empty()) {
-        key = "pid:" + std::to_string(event.pid) + "@" + BaseName(image);
+    if (event.pid > 0 && (!image.empty() || event.processStartTime100ns || !event.processIdentity.empty())) {
+        key = ObservationIdentity(event, BaseName(image));
     } else if (!image.empty()) {
         key = "img:" + BaseName(image);
     } else {
@@ -166,9 +178,17 @@ void LateralMovementDetector::Enrich(Event& event) {
     }
 
     KeyState& state = m_keys[key];
-    state.destIps.insert(destIp);
-    state.ports.insert(matchedPort);
-    state.lastSeen100ns = now;
+    auto& last = state.destIps[destIp];
+    last = (std::max)(last, now);
+    auto& portTime = state.ports[matchedPort];
+    portTime = (std::max)(portTime, now);
+    if (state.destIps.size() > (std::max)(1024u, m_minDestCount)) {
+        auto oldest = std::min_element(state.destIps.begin(), state.destIps.end(),
+            [](const auto& a, const auto& b) { return a.second < b.second; });
+        state.destIps.erase(oldest);
+        event.fields["lateral_move_capacity_evicted"] = "true";
+    }
+    state.lastSeen100ns = (std::max)(state.lastSeen100ns, now);
 
     if (!state.flagged &&
         state.destIps.size() >= m_minDestCount) {

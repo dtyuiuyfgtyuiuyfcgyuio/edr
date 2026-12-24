@@ -37,8 +37,7 @@ const pagination = {
   offset: {
     type: "integer",
     description:
-      "Record offset. Note: /api/alerts counts from the newest end, while " +
-      "/api/incidents sorts newest-first but slices from the oldest end.",
+      "Record offset. Alerts and incidents both start at the newest end.",
     minimum: 0,
   },
 };
@@ -536,20 +535,39 @@ export function buildHandlers(client) {
       const args = requireObject(raw);
       const sourceId = optionalString(args.source_id, "source_id", 256);
       const maxNodes = boundedInteger(args.max_nodes, "max_nodes", 200, 1, 2000);
-      // Bare array, unfiltered and uncapped server-side (server.js:1306-1316).
+      // Preserve the legacy array shape and the unfiltered root count.
       const roots = await read("/api/process-tree");
       if (!Array.isArray(roots)) {
         throw new Error("console returned an unexpected process-tree shape");
       }
       const filtered = sourceId ? roots.filter((node) => node?.sourceId === sourceId) : roots;
+      const bounded = [];
+      let count = 0;
+      let truncated = roots.some(node => node.query_truncated === true);
+      // Copy only the retained nodes. A single root can contain the entire inventory.
+      const stack = [{ input: filtered, output: bounded, index: 0 }];
+      while (stack.length) {
+        const current = stack[stack.length - 1];
+        if (current.index === current.input.length) { stack.pop(); continue; }
+        if (count >= maxNodes) { truncated = true; break; }
+        const node = current.input[current.index++];
+        const copy = { ...node, children: [] };
+        current.output.push(copy);
+        count++;
+        if (Array.isArray(node.children) && node.children.length) {
+          if (stack.length >= 64) { truncated = true; continue; }
+          stack.push({ input: node.children, output: copy.children, index: 0 });
+        }
+      }
       return {
         sourceId: sourceId ?? null,
         rootCount: filtered.length,
-        truncated: filtered.length > maxNodes,
+        nodeCount: count,
+        truncated,
         note: sourceId
-          ? "Filtered client-side: the console route takes no parameters."
+          ? "Filtered client-side by source_id."
           : "Unfiltered. Pass source_id to narrow to one endpoint.",
-        roots: filtered.slice(0, maxNodes),
+        roots: bounded,
       };
     },
 
@@ -603,13 +621,9 @@ export function buildHandlers(client) {
       });
       const result = await readIntegrity("/api/incidents", { query });
       if (result.unavailable) return result;
-      // The route sorts newest-first but slices from the tail (server.js:2022-2023),
-      // so offset 0 yields the OLDEST page. Say so rather than hide it.
       return {
         ...result,
-        paginationNote:
-          "incidents are sorted newest-first but sliced from the oldest end; " +
-          "offset 0 returns the oldest records in the filtered set.",
+        paginationNote: "Incidents are sorted newest-first. offset 0 returns the newest page.",
         data: result.data,
       };
     },

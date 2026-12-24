@@ -4,6 +4,7 @@
 #include <winhttp.h>
 
 #include <chrono>
+#include <algorithm>
 #include <exception>
 #include <utility>
 
@@ -209,7 +210,7 @@ Reporter::DeliveryStats Reporter::GetDeliveryStats() const {
     return m_deliveryStats;
 }
 
-bool Reporter::Post(const std::string& body) {
+bool Reporter::Post(const std::string& body, bool& rejected) {
     std::wstring url = Utf8ToWide(m_url);
 
     URL_COMPONENTS uc = {};
@@ -244,6 +245,7 @@ bool Reporter::Post(const std::string& body) {
                                                flags);
         if (request != nullptr) {
             std::wstring headers = L"Content-Type: application/json\r\n";
+            headers += L"X-EDR-Rejection-Receipt: sha256-v1\r\n";
             if (!m_apiKey.empty()) {
                 headers += L"X-API-Key: " + Utf8ToWide(m_apiKey) + L"\r\n";
             }
@@ -258,6 +260,17 @@ bool Reporter::Post(const std::string& body) {
                     WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize,
                     WINHTTP_NO_HEADER_INDEX);
                 ok = status >= 200 && status < 300;
+                if (status == 400) {
+                    wchar_t receipt[65] = {};
+                    DWORD length = sizeof(receipt);
+                    if (WinHttpQueryHeaders(request, WINHTTP_QUERY_CUSTOM,
+                            L"X-EDR-Rejected-SHA256", receipt, &length, WINHTTP_NO_HEADER_INDEX) &&
+                        length == 64 * sizeof(wchar_t)) {
+                        const auto digest = ReporterSpool::Hash(body);
+                        rejected = digest.size() == 64 &&
+                            std::equal(digest.begin(), digest.end(), receipt);
+                    }
+                }
             }
             WinHttpCloseHandle(request);
         }
@@ -295,8 +308,9 @@ void Reporter::WorkerLoop() {
         }
 
         bool posted = false;
+        bool rejected = false;
         try {
-            posted = m_postFn ? m_postFn(item.body) : Post(item.body);
+            posted = m_postFn ? m_postFn(item.body) : Post(item.body, rejected);
         } catch (...) {
             /* A transport exception is a failed POST; preserve the same
              * in-flight item for the next attempt. */
@@ -311,12 +325,13 @@ void Reporter::WorkerLoop() {
                 m_deliveryStats.lastSuccess100ns = CurrentFiletime100ns();
             } else {
                 ++m_deliveryStats.failed;
+                if (rejected) ++m_deliveryStats.rejected;
                 ++m_deliveryStats.consecutiveFailures;
             }
         }
-        if (posted) {
+        if (posted || rejected) {
             if (m_spool && !m_spool->Acknowledge(item.id)) {
-                /* The receiver accepted the request, but durable deletion did
+                /* The receiver persisted the outcome, but durable deletion did
                  * not complete. Keep this exact item in flight and stop the
                  * worker; replay after restart is at-least-once. */
                 std::lock_guard<std::mutex> lock(m_mutex);

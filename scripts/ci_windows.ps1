@@ -12,6 +12,11 @@ $ErrorActionPreference = 'Stop'
 & chcp.com 65001 > $null
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $OutputEncoding = [Text.UTF8Encoding]::new($false)
+$ctestBanner = (& ctest --version | Select-Object -First 1)
+if ($LASTEXITCODE -ne 0 -or $ctestBanner -notmatch '^ctest version (\d+\.\d+)' -or
+    [version]$Matches[1] -lt [version]'3.21') { throw 'CTest 3.21 or later is required for JUnit output.' }
+& py -3.12 -c 'import sys; print(sys.version)'
+if ($LASTEXITCODE -ne 0) { throw 'Python 3.12 is required for Windows CI.' }
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 Set-Location -LiteralPath $repo
 $build = [IO.Path]::GetFullPath((Join-Path $repo $BuildDir))
@@ -84,12 +89,16 @@ $env:EDR_ALERT_CHAIN_PROBE = Join-Path $build 'edr_alert_chain_probe.exe'
 $env:EDR_INCIDENT_CHAIN_PROBE = Join-Path $build 'edr_incident_chain_probe.exe'
 $env:EDR_REQUIRE_NATIVE_RESPONSE = if ($RequireNativeResponse) { '1' } else { '' }
 $ctestXml = Join-Path $report 'ctest.xml'
-$requiredCTest = @()
-if ($RequireNativeResponse) {
-    $requiredCTest = @('edr_response_channel_integration_tests','edr_quarantine_restore_native_tests')
+# Require every declared test, even when Python or Node was missed at configure time.
+$requiredCTest = @([regex]::Matches([IO.File]::ReadAllText((Join-Path $repo 'CMakeLists.txt')),
+    '(?m)^\s*add_test\(\s*NAME\s+([A-Za-z0-9_]+)\b') | ForEach-Object { $_.Groups[1].Value })
+if ($requiredCTest.Count -eq 0) { throw 'No CTest registration contracts found.' }
+$permittedSkips = @()
+if (-not $RequireNativeResponse) {
+    $permittedSkips = @('edr_response_channel_integration_tests','edr_quarantine_restore_native_tests')
 }
 $ctestArgs = @('--test-dir',$build,'-C','Release','--output-on-failure','--output-junit',$ctestXml)
-Invoke-Gate 'ctest' (@('ctest') + $ctestArgs) { Invoke-Checked ctest $ctestArgs } $ctestXml $requiredCTest
+Invoke-Gate 'ctest' (@('ctest') + $ctestArgs) { Invoke-Checked ctest $ctestArgs } $ctestXml $requiredCTest $permittedSkips
 $selftestRules = Join-Path $build 'rules/rules.json'
 $selftestAlerts = Join-Path $report 'selftest-alerts.jsonl'
 $selftestIncidents = Join-Path $report 'selftest-incidents.jsonl'
@@ -166,6 +175,9 @@ Invoke-Gate 'syslog' @('node','--test','scripts/syslog_verify_receiver.test.js')
 }
 Invoke-Gate 'sysmon-runner' @('powershell.exe','-File','tests/sysmon_live_runner_tests.ps1') {
     Invoke-Checked powershell.exe @('-NoProfile','-ExecutionPolicy','Bypass','-File','tests/sysmon_live_runner_tests.ps1')
+}
+Invoke-Gate 'sysmon-probe' @('py','-3.12','tests/sysmon_live_probe_contract_tests.py',(Join-Path $build 'edr_sysmon_live_probe.exe')) {
+    Invoke-Checked py @('-3.12','tests/sysmon_live_probe_contract_tests.py',(Join-Path $build 'edr_sysmon_live_probe.exe'))
 }
 Invoke-Gate 'installer-maintenance' @('powershell.exe','-File','tests/installer_maintenance_tests.ps1') {
     Invoke-Checked powershell.exe @('-NoProfile','-ExecutionPolicy','Bypass','-File','tests/installer_maintenance_tests.ps1')

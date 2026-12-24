@@ -193,7 +193,7 @@ void AutoResponder::ProcessAlert(const Alert& alert) {
         try {
             DeleteFileResult result = m_deleteFileFn(request);
             EmitFollowUp(alert, result.status, request.requestId, {}, result.status,
-                         result.auditWritten ? "true" : "false");
+                         result.auditSkipped ? "not_attempted" : (result.auditWritten ? "true" : "false"));
         } catch (const std::exception&) {
             EmitFollowUp(alert, "executor_exception", request.requestId);
         } catch (...) {
@@ -231,7 +231,8 @@ void AutoResponder::ProcessAlert(const Alert& alert) {
     try {
         ResponseActionResult result = m_executeFn(request);
         EmitFollowUp(alert, result.status, request.requestId, result.evidencePath,
-                     result.status, result.auditWritten ? "true" : "false");
+                     result.status, result.auditSkipped ? "not_attempted" :
+                         (result.auditWritten ? "true" : "false"), &result);
     } catch (const std::exception&) {
         EmitFollowUp(alert, "executor_exception", request.requestId);
     } catch (...) {
@@ -243,7 +244,8 @@ void AutoResponder::EmitFollowUp(const Alert& alert, const std::string& status,
                                  const std::string& requestId,
                                  const std::string& evidencePath,
                                  const std::string& actionStatus,
-                                 const std::string& auditWritten) {
+                                 const std::string& auditWritten,
+                                 const ResponseActionResult* stages) {
     if (m_alerter == nullptr) {
         return;
     }
@@ -253,6 +255,12 @@ void AutoResponder::EmitFollowUp(const Alert& alert, const std::string& status,
         ? "audit_failed" : status;
     if (!actionStatus.empty()) {
         eventCopy.fields[field::kAutoResponseActionStatus] = actionStatus;
+    }
+    if (stages) {
+        eventCopy.fields["auto_response_isolation_requested"] = stages->isolationRequested ? "true" : "false";
+        eventCopy.fields["auto_response_isolation_succeeded"] = stages->isolationSucceeded ? "true" : "false";
+        eventCopy.fields["auto_response_snapshot_attempted"] = stages->snapshotAttempted ? "true" : "false";
+        eventCopy.fields["auto_response_snapshot_captured"] = stages->snapshotCaptured ? "true" : "false";
     }
     if (!auditWritten.empty()) {
         eventCopy.fields[field::kAutoResponseAuditWritten] = auditWritten;

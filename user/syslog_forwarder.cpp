@@ -222,13 +222,14 @@ bool SyslogForwarder::Start() {
     return true;
 }
 
-void SyslogForwarder::Stop() {
+void SyslogForwarder::Stop(std::chrono::milliseconds drainBudget) {
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (!m_thread.joinable()) {
             return;
         }
         m_stop = true;
+        m_drainDeadline = std::chrono::steady_clock::now() + drainBudget;
         m_stats.state = "stopping";
     }
     m_cv.notify_all();
@@ -282,6 +283,13 @@ void SyslogForwarder::WorkerLoop() {
             m_cv.wait(lock, [this] {
                 return m_stop || !m_queue.empty();
             });
+            // The in-flight send retains its socket timeout. Do not give every
+            // pending datagram another independent timeout during shutdown.
+            if (m_stop && std::chrono::steady_clock::now() >= m_drainDeadline) {
+                m_stats.abandonedOnStop += m_queue.size();
+                m_stats.dropped += m_queue.size();
+                m_queue.clear();
+            }
             if (m_stop && m_queue.empty()) {
                 m_stats.running = false;
                 break;

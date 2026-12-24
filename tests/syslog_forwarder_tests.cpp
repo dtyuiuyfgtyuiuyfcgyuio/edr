@@ -225,6 +225,32 @@ void TestOverflowDropsOldestPendingAndStopDrains() {
     CheckAccounting(stats);
 }
 
+void TestStopBudgetIncludesQueuedDatagrams() {
+    auto state = std::make_shared<TransportState>();
+    state->blockSend = true;
+    Forwarder forwarder("127.0.0.1", 514, 16, "test", 3, Transport(state));
+    ReleaseOnExit release{state};
+    CHECK(forwarder.Start());
+    CHECK(forwarder.Enqueue("high", "EDR-001", "active"));
+    WaitForSend(state, 1);
+    CHECK(forwarder.Enqueue("high", "EDR-002", "queued"));
+    CHECK(forwarder.Enqueue("high", "EDR-003", "queued"));
+    std::thread stopper([&] { forwarder.Stop(std::chrono::milliseconds(0)); });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (forwarder.GetStatsSnapshot().state != "stopping" &&
+           std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->blockSend = false;
+        state->cv.notify_all();
+    }
+    stopper.join();
+    const auto stats = forwarder.GetStatsSnapshot();
+    CHECK(stats.sent == 1 && stats.abandonedOnStop == 2 && stats.dropped == 2);
+    CHECK(stats.pending == 0 && !stats.running && state->datagrams.size() == 1);
+    CheckAccounting(stats);
+}
+
 void TestInFlightAtCapacityRejectsNewAndRecordsSendFailure() {
     auto state = std::make_shared<TransportState>();
     state->blockSend = true;
@@ -349,12 +375,13 @@ int main() {
         TestDuplicateStartStopAndRestartPreserveCounters();
         TestZeroCapacityRejectsWithoutQueueAccess();
         TestOverflowDropsOldestPendingAndStopDrains();
+        TestStopBudgetIncludesQueuedDatagrams();
         TestInFlightAtCapacityRejectsNewAndRecordsSendFailure();
         TestConcurrentSnapshotsRemainConsistent();
         TestNativeLoopbackDatagramAndCounters();
         TestInvalidConfigurationIsVisible();
 #endif
-        std::puts("syslog_forwarder_tests: PASS (10 scenarios)");
+        std::puts("syslog_forwarder_tests: PASS (11 scenarios)");
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

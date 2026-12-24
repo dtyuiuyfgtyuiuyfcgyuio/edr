@@ -206,7 +206,7 @@ private:
         if (!share.path.empty()) ev.fields[field::kSharePath] = share.path;
         if (!share.type.empty()) ev.fields[field::kShareType] = share.type;
         if (!share.remark.empty()) ev.fields[field::kShareRemark] = share.remark;
-        if (m_bus) m_health.RecordEventSubmitted(!m_bus->Push(ev));
+        if (m_bus) m_health.RecordEventSubmitted(m_bus->PushDetailed(ev));
     }
     void Run() noexcept {
         m_health.WorkerStarted();

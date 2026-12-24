@@ -16,6 +16,8 @@
  * in-window out-of-order samples without backdating observations.
  */
 #include "port_scan_detector.h"
+#include "observation_identity.h"
+#include "config.h"
 
 #include <windows.h>
 
@@ -28,7 +30,6 @@ namespace edr {
 namespace {
 
 constexpr uint64_t kFiletimeTicksPerSecond = 10000000ULL;
-constexpr size_t kMaxPortsPerDest = 256;
 constexpr size_t kMaxDestsPerKey = 256;
 constexpr size_t kSamplePortLimit = 8;
 
@@ -171,7 +172,7 @@ void PortScanDetector::Enrich(Event& event) {
     PurgeExpired(m_watermark100ns);
 
     const std::string image = BaseName(FieldValue(event, field::kImage));
-    const std::string key = std::to_string(event.pid) + "@" + image;
+    const std::string key = ObservationIdentity(event, image);
 
     KeyState& state = m_keys[key];
     auto destination = state.dests.find(ip);
@@ -188,7 +189,7 @@ void PortScanDetector::Enrich(Event& event) {
     DestState& dest = destination->second;
     auto observation = dest.portTimes100ns.find(port);
     if (observation == dest.portTimes100ns.end()) {
-        if (dest.portTimes100ns.size() >= kMaxPortsPerDest) {
+        if (dest.portTimes100ns.size() >= kPortScanMaxPortsPerDest) {
             auto oldest = std::min_element(dest.portTimes100ns.begin(),
                 dest.portTimes100ns.end(), [](const auto& left,
                                                const auto& right) {

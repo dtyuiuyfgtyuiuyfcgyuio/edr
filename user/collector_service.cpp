@@ -308,11 +308,8 @@ private:
             event.fields[field::kServiceImagePath] = service.imagePath;
 
         if (m_bus) {
-            const bool overflowObserved = !m_bus->Push(event);
-            /* Push(false) means the previous queued event was evicted; the
-             * current service event was still submitted to the bus. */
-            m_health.RecordEventSubmitted(overflowObserved);
-            m_emitCount.fetch_add(1);
+            if (m_health.RecordEventSubmitted(m_bus->PushDetailed(event)))
+                m_emitCount.fetch_add(1);
         }
     }
 

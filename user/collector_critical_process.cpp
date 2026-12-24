@@ -170,9 +170,8 @@ private:
         ev.fields[field::kCriticalProcessAction] = action;
         ev.fields[field::kCriticalProcessImage] = image;
         if (reason != nullptr) ev.fields[field::kCriticalProcessReason] = reason;
-        if (m_bus != nullptr)
-            m_health.RecordEventSubmitted(!m_bus->Push(ev));
-        ++m_emitCount;
+        if (m_bus && m_health.RecordEventSubmitted(m_bus->PushDetailed(ev)))
+            ++m_emitCount;
     }
 
     void Run() noexcept {

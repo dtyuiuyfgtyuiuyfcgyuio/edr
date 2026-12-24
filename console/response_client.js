@@ -88,6 +88,12 @@ function parseFrame(data, key) {
     return JSON.parse(fatalUtf8.decode(body));
 }
 
+function modeContract(expectedMode) {
+    if (expectedMode !== 'dry_run' && expectedMode !== 'real')
+        throw new Error('response action requires an explicit expected mode');
+    return { version: 2, expected_mode: expectedMode };
+}
+
 class ResponseClient {
     constructor({ pipeName = '\\\\.\\pipe\\edr-response-v1', keyFile, timeoutMs = 5000 } = {}) {
         this.pipeName = pipeName;
@@ -111,6 +117,13 @@ class ResponseClient {
                     error.dispatched = dispatched;
                     if (dispatched) error.requestId = payload.requestId;
                     reject(error);
+                } else if (payload.version === 2 && value?.requestId === payload.requestId &&
+                    value.ok === false && value.status === 'mode_mismatch' && value.executed === false) {
+                    const mismatch = new Error('native response mode changed before execution');
+                    mismatch.code = 'EDR_RESPONSE_MODE_MISMATCH';
+                    mismatch.dispatched = false;
+                    mismatch.requestId = payload.requestId;
+                    reject(mismatch);
                 } else resolve(value);
             };
             socket.setTimeout(this.timeoutMs, () => finish(new Error('response channel timed out')));
@@ -187,10 +200,10 @@ class ResponseClient {
         return result;
     }
 
-    async terminate({ reason, target, maxTreeSize, suspendBeforeTerminate }) {
+    async terminate({ expectedMode, reason, target, maxTreeSize, suspendBeforeTerminate }) {
         const requestId = crypto.randomUUID();
         const payload = {
-            version: 1, requestId, timestamp: nowFiletime(), action: 'terminate',
+            ...modeContract(expectedMode), requestId, timestamp: nowFiletime(), action: 'terminate',
             reason, target: { pid: target.pid, createTime100ns: target.createTime100ns },
         };
         if (maxTreeSize !== undefined) payload.maxTreeSize = maxTreeSize;
@@ -209,10 +222,10 @@ class ResponseClient {
         return result;
     }
 
-    async quarantine({ reason, target }) {
+    async quarantine({ expectedMode, reason, target }) {
         const requestId = crypto.randomUUID();
         const result = await this.request({
-            version: 1, requestId, timestamp: nowFiletime(), action: 'quarantine',
+            ...modeContract(expectedMode), requestId, timestamp: nowFiletime(), action: 'quarantine',
             reason, target: { path: target.path, sha256: target.sha256 },
         });
         if (!result || result.requestId !== requestId || typeof result.ok !== 'boolean' ||
@@ -229,14 +242,14 @@ class ResponseClient {
         return result;
     }
 
-    async restoreQuarantine({ reason, sourceRequestId }) {
+    async restoreQuarantine({ expectedMode, reason, sourceRequestId }) {
         if (typeof sourceRequestId !== 'string' ||
             !/^[A-Za-z0-9-]{16,64}$/.test(sourceRequestId) ||
             !sourceRequestId.includes('-'))
             throw new Error('native quarantine restore source request ID was invalid');
         const requestId = crypto.randomUUID();
         const result = await this.request({
-            version: 1, requestId, timestamp: nowFiletime(),
+            ...modeContract(expectedMode), requestId, timestamp: nowFiletime(),
             action: 'restore_quarantine', reason, sourceRequestId,
         });
         try {
@@ -274,10 +287,10 @@ class ResponseClient {
         }
     }
 
-    async deleteFile({ reason, target }) {
+    async deleteFile({ expectedMode, reason, target }) {
         const requestId = crypto.randomUUID();
         const result = await this.request({
-            version: 1, requestId, timestamp: nowFiletime(), action: 'delete_file',
+            ...modeContract(expectedMode), requestId, timestamp: nowFiletime(), action: 'delete_file',
             reason, target: { path: target.path, sha256: target.sha256 },
         });
         if (!result || result.requestId !== requestId ||
@@ -336,10 +349,10 @@ class ResponseClient {
         return result;
     }
 
-    async suspend({ reason, target }) {
+    async suspend({ expectedMode, reason, target }) {
         const requestId = crypto.randomUUID();
         const result = await this.request({
-            version: 1, requestId, timestamp: nowFiletime(), action: 'suspend',
+            ...modeContract(expectedMode), requestId, timestamp: nowFiletime(), action: 'suspend',
             reason, target: { pid: target.pid, createTime100ns: target.createTime100ns },
         });
         if (!result || result.requestId !== requestId ||
@@ -352,10 +365,10 @@ class ResponseClient {
         return result;
     }
 
-    async resume({ reason, target }) {
+    async resume({ expectedMode, reason, target }) {
         const requestId = crypto.randomUUID();
         const result = await this.request({
-            version: 1, requestId, timestamp: nowFiletime(), action: 'resume',
+            ...modeContract(expectedMode), requestId, timestamp: nowFiletime(), action: 'resume',
             reason, target: { pid: target.pid, createTime100ns: target.createTime100ns },
         });
         if (!result || result.requestId !== requestId ||

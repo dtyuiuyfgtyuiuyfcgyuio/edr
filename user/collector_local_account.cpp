@@ -295,7 +295,7 @@ private:
         event.ts100ns = (static_cast<uint64_t>(now.dwHighDateTime) << 32) | now.dwLowDateTime;
         event.fields[field::kSource] = event.source;
         event.fields[field::kType] = "LOCAL_ACCOUNT";
-        if (m_bus) m_health.RecordEventSubmitted(!m_bus->Push(event));
+        if (m_bus) m_health.RecordEventSubmitted(m_bus->PushDetailed(event));
     }
     void EmitUser(const LocalAccountUser& user, const char* action) {
         Event event;

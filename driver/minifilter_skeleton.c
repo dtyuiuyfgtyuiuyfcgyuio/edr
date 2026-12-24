@@ -280,7 +280,7 @@ EdrMiniPreCreate(_Inout_ PFLT_CALLBACK_DATA Data,
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
     }
 
-    disposition = Data->Iopb->Parameters.Create.Options & 0xF;
+    disposition = (Data->Iopb->Parameters.Create.Options >> 24) & 0xFFu;
     if (disposition != FILE_SUPERSEDE && disposition != FILE_CREATE &&
         disposition != FILE_OPEN_IF && disposition != FILE_OVERWRITE_IF) {
         return FLT_PREOP_SUCCESS_NO_CALLBACK;
@@ -299,7 +299,7 @@ EdrMiniPreCreate(_Inout_ PFLT_CALLBACK_DATA Data,
             Data->IoStatus.Status = STATUS_ACCESS_DENIED;
             Data->IoStatus.Information = 0;
             EmitBlockFileEvent(path, pathBytes, ruleIndex);
-            return FLT_PREOP_DISALLOW_FSFILTER_IO;
+            return FLT_PREOP_COMPLETE;
         }
     }
 
@@ -464,7 +464,7 @@ EdrMiniPreSetInfo(_Inout_ PFLT_CALLBACK_DATA Data,
             Data->IoStatus.Status = STATUS_ACCESS_DENIED;
             Data->IoStatus.Information = 0;
             EmitBlockFileEvent(path, pathBytes, ruleIndex);
-            return FLT_PREOP_DISALLOW_FSFILTER_IO;
+            return FLT_PREOP_COMPLETE;
         }
     }
 

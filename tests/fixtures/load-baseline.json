@@ -13,6 +13,7 @@
   ],
   "scenarios": {
     "quick": {
+      "expected_alerts": 16,
       "duration_seconds": 2,
       "events_per_second": 100,
       "reporter_cache_limit": 1000,
@@ -21,6 +22,7 @@
       "expect_delivery_failure": false
     },
     "baseline": {
+      "expected_alerts": 15000,
       "duration_seconds": 1800,
       "events_per_second": 100,
       "reporter_cache_limit": 1000,

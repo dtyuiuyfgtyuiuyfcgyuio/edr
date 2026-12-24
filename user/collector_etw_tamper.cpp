@@ -516,7 +516,7 @@ private:
         if (!data.detail.empty())
             ev.fields[field::kEtwTamperDetail] = data.detail;
         if (m_bus != nullptr) {
-            if (m_bus->Push(ev)) m_emitCount.fetch_add(1);
+            if (m_bus->PushDetailed(ev) != EventPushResult::Rejected) m_emitCount.fetch_add(1);
         }
     }
 

@@ -83,7 +83,8 @@ private:
                       const std::string& requestId,
                       const std::string& evidencePath = {},
                       const std::string& actionStatus = {},
-                      const std::string& auditWritten = {});
+                      const std::string& auditWritten = {},
+                      const ResponseActionResult* stages = nullptr);
 
     ExecuteFn m_executeFn;
     DeleteFileExecuteFn m_deleteFileFn;

@@ -601,7 +601,7 @@ function Invoke-EdrSetup {
                 $ownedJournal = Get-Content -LiteralPath (Join-Path $root 'journal.json') -Raw -Encoding UTF8 | ConvertFrom-Json
                 if ($ownedJournal.transaction_id -cne $TransactionId) { throw 'Installation rollback transaction ID mismatch.' }
             }
-            Restore-EdrMaintenance $AppDir $DataDir
+            Restore-EdrMaintenance $AppDir $DataDir -StartupRecovery:($Action -eq 'Recover')
             return
         }
         if (-not $TransactionId) { throw 'Installation requires a transaction ID shared by Preflight, Install and Commit.' }

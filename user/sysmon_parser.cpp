@@ -225,6 +225,26 @@ static bool ParseSysmonRawAccessEventData(const std::wstring& xml,
     return true;
 }
 
+// Read from the System envelope even when diagnostic tracing is disabled.
+// Missing/ambiguous metadata disables deduplication, not event delivery.
+static void SetFileRecordIdentity(const std::wstring& xml, Event& event) {
+    const auto start = xml.find(L"<System>");
+    if (start == std::wstring::npos || xml.find(L"<System>", start + 8) != std::wstring::npos)
+        return;
+    const auto end = xml.find(L"</System>", start);
+    std::wstring provider, channel, record;
+    uint64_t id = 0;
+    if (end == std::wstring::npos ||
+        !ReadUniqueSystemAttribute(xml, start, end, L"Provider", L"Name", provider) ||
+        provider != L"Microsoft-Windows-Sysmon" ||
+        !ReadUniqueSystemText(xml, start, end, L"Channel", channel) ||
+        channel != L"Microsoft-Windows-Sysmon/Operational" ||
+        !ReadUniqueSystemText(xml, start, end, L"EventRecordID", record) ||
+        !ParseUnsigned(record, UINT64_MAX, id) || id == 0) return;
+    event.fields[field::kSysmonChannel] = "Microsoft-Windows-Sysmon/Operational";
+    event.fields[field::kSysmonRecordId] = std::to_string(id);
+}
+
 static bool IsSysmonRawAccessReadEnvelope(const std::wstring& xml) {
     const size_t systemStart = xml.find(L"<System>");
     if (systemStart == std::wstring::npos ||
@@ -744,6 +764,8 @@ bool ParseSysmonXml(const std::wstring& xml, Event& event) {
         data = EventData(xml);
     }
     if (!MapEvent(id, data, event)) return false;
+    if (event.type == EDR_EVT_FILE_CREATE || event.type == EDR_EVT_FILE_DELETE)
+        SetFileRecordIdentity(xml, event);
     if (id == 1) {
         auto utcTime = data.find(L"UtcTime");
         if (utcTime != data.end())

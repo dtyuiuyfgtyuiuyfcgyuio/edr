@@ -9024,6 +9024,9 @@
       ],
       "comments": "UAC security-control downgrade (reg_modify.enable, off by default): EnableLUA=0 / ConsentPromptBehaviorAdmin=0 / PromptOnSecureDesktop=0 / FilterAdministratorToken=0 / LocalAccountTokenFilterPolicy=1. 55+ alerted; 75+ malicious (EnableLUA alone is 75).",
       "match": {
+        "reg_modify_signals": {
+          "regex": "(^|,)(?:uac_[a-z]+)(,|$)"
+        },
         "reg_modify_score": {
           "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
@@ -9042,6 +9045,9 @@
       ],
       "comments": "LSA / authentication policy downgrade: LmCompatibilityLevel<3, NoLMHash=0, RunAsPPL=0, LimitBlankPasswordUse=0, RestrictAnonymous=0, DisableDomainCreds=1. Deliberately excludes the LSA DisableRestrictedAdmin value owned by EDR-298 and the WDigest SecurityProviders write owned by EDR-260.",
       "match": {
+        "reg_modify_signals": {
+          "regex": "(^|,)(?:lsa_[a-z]+)(,|$)"
+        },
         "reg_modify_score": {
           "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
@@ -9060,6 +9066,9 @@
       ],
       "comments": "SMB signing disabled (LanmanServer\\Parameters RequireSecuritySignature=0) and machine-level PowerShell execution policy flipped to Bypass/Unrestricted. Excludes Run-key (registry_persistence), COM/Winlogon, service-DLL, file-assoc and screensaver persistence owned by other detectors.",
       "match": {
+        "reg_modify_signals": {
+          "regex": "(^|,)(?:smb_requiresecuritysignature|powershell_executionpolicy)(,|$)"
+        },
         "reg_modify_score": {
           "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
@@ -9078,6 +9087,9 @@
       ],
       "comments": "SmartScreen disabled (EnableSmartScreen / SmartScreen = 0|off|disable) and same-host multi-key breadth escalation: score = min(100, peak base + (distinct security-control keys - 1) * 19), so three or more distinct tampered keys cross into the malicious band.",
       "match": {
+        "reg_modify_signals": {
+          "regex": "(^|,)(?:smartscreen_smartscreen)(,|$)"
+        },
         "reg_modify_score": {
           "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
@@ -9096,6 +9108,9 @@
       ],
       "comments": "wmic process call create / wmic process create (WmiExecDetector, wmi_exec.enable, off by default). 75+ -> malicious. Complements the raw command-line rules EDR-144 / EDR-268, which stay unchanged: this detector adds aggregation, non-system32 image paths and scoring.",
       "match": {
+        "wmi_exec_signals": {
+          "regex": "(^|,)(?:wmic_process_call_create)(,|$)"
+        },
         "wmi_exec_score": {
           "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
@@ -9114,6 +9129,9 @@
       ],
       "comments": "WMI process creation from the PowerShell CIM/WMI surface: Invoke-CimMethod / Invoke-WmiMethod with -MethodName Create, and Get-WmiObject / Get-CimInstance Win32_Process followed by .Create( . This is the surface the existing wmic.exe regex rules cannot see.",
       "match": {
+        "wmi_exec_signals": {
+          "regex": "(^|,)(?:ps_invoke_create|ps_getwin32_create)(,|$)"
+        },
         "wmi_exec_score": {
           "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
@@ -9133,6 +9151,9 @@
       ],
       "comments": "Win32_ProcessStartup hidden-window evasion (ShowWindow / CreateFlags) used to make a WMI-spawned process invisible. 75+ -> malicious.",
       "match": {
+        "wmi_exec_signals": {
+          "regex": "(^|,)(?:win32_processstartup_hidden)(,|$)"
+        },
         "wmi_exec_score": {
           "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
@@ -9152,6 +9173,9 @@
       ],
       "comments": "wmic /node:<host> remote execution with explicit credentials (-u/-p) and/or wmic run from a non-system32 user-writable or temp path. 55-74 -> suspicious (remote+creds lands at 74). WMI event-subscription persistence stays owned by wmi_persistence / persist_burst.",
       "match": {
+        "wmi_exec_signals": {
+          "regex": "(^|,)(?:wmic_remote_creds|wmic_nonsystem32|wmic_relative_name|wmic_node_remote)(,|$)"
+        },
         "wmi_exec_score": {
           "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
@@ -9170,6 +9194,9 @@
       ],
       "comments": "Recursive enumeration of a user profile directory (Desktop / Documents / Downloads / OneDrive / AppData) combined with a copy to a local staging path (LocalCollectDetector, local_collect.enable, off by default). 60 -> suspicious.",
       "match": {
+        "local_collect_signals": {
+          "regex": "(^|,)(?:profile_enumeration,([^,]+,)*staging_copy)(,|$)"
+        },
         "local_collect_score": {
           "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
@@ -9188,6 +9215,9 @@
       ],
       "comments": "Compress-Archive / archive tool packaging a user profile directory together with enumeration (75 -> malicious). Opposite direction to archive_staging (T1560.001), which detects extraction and landing.",
       "match": {
+        "local_collect_signals": {
+          "regex": "(^|,)(?:archive_packaging)(,|$)"
+        },
         "local_collect_score": {
           "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
@@ -9206,6 +9236,9 @@
       ],
       "comments": "Short-window document READ burst followed by a same-name file appearing in a staging directory (65 -> suspicious). The per-process correlation state expires on a hardcoded 900s episode window, which is deliberately separate from the dedup window.",
       "match": {
+        "local_collect_signals": {
+          "regex": "(^|,)(?:staging_landing)(,|$)"
+        },
         "local_collect_score": {
           "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
@@ -9224,6 +9257,9 @@
       ],
       "comments": "Large document READ burst (>= 8 document reads in one process episode) ending in a staged copy or landing (75 -> malicious). A single document read or an ordinary archiving command stays silent.",
       "match": {
+        "local_collect_signals": {
+          "regex": "(^|,)(?:document_burst)(,|$)"
+        },
         "local_collect_score": {
           "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
@@ -9242,6 +9278,9 @@
       ],
       "comments": "Bulk local collection / staging of user-profile material (enumeration + staging copy + document burst) crossing the malicious band. Excludes cred_file_hunt / reg_cred_hunt, data_exfiltration / web_exfil, browser_theft, usb_exfil and canary.",
       "match": {
+        "local_collect_signals": {
+          "regex": "(^|,)(?:profile_enumeration,([^,]+,)*staging_copy,([^,]+,)*document_burst)(,|$)"
+        },
         "local_collect_score": {
           "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
@@ -9260,6 +9299,9 @@
       ],
       "comments": "Direct remote payload execution (LateralTransferDetector, lateral_transfer.enable, off by default): the process image itself is a UNC path to an executable or script (\\\\host\\share\\tool.exe). Score 90 -> malicious.",
       "match": {
+        "lateral_transfer_signals": {
+          "regex": "(^|,)(?:remote_exec)(,|$)"
+        },
         "lateral_transfer_score": {
           "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
@@ -9279,6 +9321,9 @@
       ],
       "comments": "Tool pull or push through an SMB administrative share (\\\\host\\c$ | admin$ | ipc$) with a transfer verb, or an executable/script written out to a remote admin share. Score 90 -> malicious.",
       "match": {
+        "lateral_transfer_signals": {
+          "regex": "(^|,)(?:admin_share_transfer|remote_tool_push)(,|$)"
+        },
         "lateral_transfer_score": {
           "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
@@ -9298,6 +9343,9 @@
       ],
       "comments": "esentutl /y against a UNC target (LOLBin copy trick) or PowerShell remoting file copy (Copy-Item / Move-Item / Get-Content -FromSession). Score 90 -> malicious.",
       "match": {
+        "lateral_transfer_signals": {
+          "regex": "(^|,)(?:esentutl_unc|ps_session_pull)(,|$)"
+        },
         "lateral_transfer_score": {
           "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
@@ -9316,6 +9364,9 @@
       ],
       "comments": "Transfer verb against a non-administrative remote share: executable/script payload at 85 (malicious), generic file at 75 (malicious), admin-share executable reference at 74 (suspicious), plain-share executable reference at 55 (suspicious). Excludes BITS (bits_abuse, T1105) and authenticated SMB/RDP/WinRM movement (lateral_movement, T1021).",
       "match": {
+        "lateral_transfer_signals": {
+          "regex": "(^|,)(?:share_transfer_exec|share_transfer|admin_share_reference|share_reference_exec)(,|$)"
+        },
         "lateral_transfer_score": {
           "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
@@ -9334,6 +9385,9 @@
       ],
       "comments": "Multi-host breadth escalation: distinct remote hosts touched through remote-share tool references inside the hardcoded 900s episode window add +10 to the score (a 54 reference escalates to 64 and alerts). Catches farming a fleet with a single tool.",
       "match": {
+        "lateral_transfer_signals": {
+          "regex": "(^|,)(?:multi_host_breadth)(,|$)"
+        },
         "lateral_transfer_score": {
           "regex": "^(?:5[5-9]|[6-9][0-9]|100)$"
         }
@@ -9664,7 +9718,7 @@
         "Privilege Escalation",
         "Persistence"
       ],
-      "comments": "Accessibility-feature hijack (T1546.008): AccessibilityHijackDetector (accessibility_hijack.enable, off by default) fires on IFEO or SilentProcessExit debugger redirection of sethc/Utilman/osk/Magnifier or on replacement of the protected binary itself. 90 = protected accessibility binary replaced, 85 = IFEO/SilentProcessExit redirect, 80 = accessibility name executed from a user-writable path, 70 = executed outside System32 elsewhere. Critical: the classic sticky-keys-to-SYSTEM backdoor. 55+ alerted; 70+ here.",
+      "comments": "Accessibility-feature hijack (T1546.008): AccessibilityHijackDetector (accessibility_hijack.enable, off by default; min_score 55) fires on IFEO or SilentProcessExit debugger redirection of sethc/Utilman/osk/Magnifier or on replacement of the protected binary itself. 90 = protected accessibility binary replaced, 85 = IFEO/SilentProcessExit redirect, 80 = accessibility binary executed from a user-writable path, 70 = accessibility binary executed outside System32/SysWOW64 elsewhere. Critical: the classic sticky-keys-to-SYSTEM backdoor. This rule alerts on 70 and above. 60 (accessibility binary staged in a user-writable path) is stamped with accessibility_hijack_score for correlation and hunting but stays below this threshold.",
       "match": {
         "accessibility_hijack_score": {
           "regex": "^(?:7[0-9]|[89][0-9]|100)$"
@@ -11270,7 +11324,7 @@
       "condition": "all",
       "mitre_attack": ["T1562.004"],
       "mitre_tactic": ["Defense Evasion"],
-      "comments": "Windows Firewall rule tampering detected. A high-risk inbound allow rule was added or a blocking rule was removed.",
+      "comments": "Windows Firewall rule tampering (T1562.004). Alerts on a high-risk inbound allow rule being added: RDP, SMB, SSH or WinRM ports, or any port (60). Other inbound allow rules (50) and the removal of a block rule (35) are stamped with firewall_tamper_score for correlation and hunting but stay below this rule's threshold.",
       "match": {
         "firewall_tamper_score": {"regex": "^(?:5[5-9]|[6-9][0-9]|100)$"}
       }
@@ -11282,7 +11336,7 @@
       "condition": "all",
       "mitre_attack": ["T1053.005"],
       "mitre_tactic": ["Persistence", "Execution"],
-      "comments": "Suspicious scheduled task activity detected. A task referencing suspicious paths was created or quickly deleted.",
+      "comments": "Suspicious scheduled task activity (T1053.005). Alerts on a task deleted within scheduled_task.window_seconds of its registration (quick_delete, 80, verdict MALICIOUS). A task whose name references temp, powershell or cmd.exe scores 45 with signal suspicious_task and stays below this rule's threshold.",
       "match": {
         "scheduled_task_score": {"regex": "^(?:5[5-9]|[6-9][0-9]|100)$"}
       }

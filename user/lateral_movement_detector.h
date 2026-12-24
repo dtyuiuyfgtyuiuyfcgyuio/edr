@@ -43,6 +43,8 @@
 
 #include "edr_event.h"
 #include "event_bus.h"
+#include <map>
+#include <set>
 
 namespace edr {
 
@@ -61,8 +63,8 @@ public:
 
 private:
     struct KeyState {
-        std::set<std::string> destIps;
-        std::set<std::string> ports;
+        std::map<std::string, uint64_t> destIps;
+        std::map<std::string, uint64_t> ports;
         bool flagged = false;
         uint64_t lastSeen100ns = 0;
     };
@@ -72,6 +74,7 @@ private:
     static bool IsLateralPort(const std::string& portStr, std::string& portOut);
     static bool IsLoopback(const std::string& ip);
 
+    uint64_t m_watermark = 0;
     bool     m_enabled;
     uint64_t m_window100ns;
     uint32_t m_windowSeconds;

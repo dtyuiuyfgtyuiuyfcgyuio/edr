@@ -131,7 +131,7 @@ private:
                             ev.fields["command_line"] = cmdline;
                         }
                         if (m_bus)
-                            m_health.RecordEventSubmitted(!m_bus->Push(ev));
+                            m_health.RecordEventSubmitted(m_bus->PushDetailed(ev));
                     }
                 }
                 if (m_stop.load()) {

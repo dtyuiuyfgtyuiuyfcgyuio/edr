@@ -24,6 +24,7 @@
 #include "event_bus.h"
 #include "policy_validate.h"
 #include "policy_queue_sync.h"
+#include "registry_payload.h"
 #include "response_policy.h"
 
 namespace {
@@ -379,6 +380,68 @@ static void TestKillProcessIoctlContract(void)
 
 /* ---- ParseDriverEvent: BLOCK event round-trips the TLV fields ---- */
 
+static void TestRegistryPayloadBounds()
+{
+    constexpr unsigned long capacity = 2048u - sizeof(EDR_EVENT_HEADER);
+    constexpr unsigned short keyLimit = capacity - sizeof(EDR_TLV_HEADER);
+    const std::wstring key(32767, L'k');
+    const wchar_t value[] = L"v";
+    auto encode = [&](unsigned long budget, unsigned short keyBytes,
+                      unsigned short type, unsigned char operation,
+                      const wchar_t* data, unsigned short dataBytes,
+                      unsigned long expectedBytes, bool truncated) {
+        // A short budget exercises each TLV boundary without a live callback.
+        std::vector<unsigned char> guarded(budget + 2, 0xa5);
+        EDR_EVENT_HEADER header{};
+        header.type = type;
+        const auto used = EdrBuildRegistryPayload(
+            &header, guarded.data() + 1, budget, key.data(), keyBytes,
+            operation, data, dataBytes);
+        CHECK(used == expectedBytes);
+        CHECK(used <= budget);
+        CHECK(guarded.front() == 0xa5 && guarded.back() == 0xa5);
+        for (size_t i = used + 1; i < guarded.size(); ++i)
+            CHECK(guarded[i] == 0xa5);
+        CHECK(header.flags == (truncated ? EDR_FLAG_TRUNCATED : 0u));
+        edr::Event event;
+        if (used <= budget) {
+            bool malformed = false;
+            CHECK(edr::ParseDriverEvent(header, guarded.data() + 1, used, event, malformed));
+            CHECK(!malformed && event.flags == header.flags);
+        }
+        return event;
+    };
+    for (unsigned short length : {0u, 1u, keyLimit + 1u, keyLimit + 2u, 65534u}) {
+        const auto event = encode(capacity, length, EDR_EVT_REG_WRITE, 0,
+                                  value, 2, 0, true);
+        CHECK(!event.fields.count(edr::field::kRegKey));
+        CHECK(!event.fields.count(edr::field::kRegValue));
+    }
+    for (unsigned long budget : {0ul, 3ul, 4ul, 5ul})
+        encode(budget, 2, EDR_EVT_REG_WRITE, 0, value, 2, 0, true);
+
+    auto event = encode(capacity, keyLimit, EDR_EVT_REG_WRITE, 0,
+                        value, 2, capacity, true);
+    CHECK(event.fields.at(edr::field::kRegKey) == std::string(keyLimit / 2, 'k'));
+    CHECK(!event.fields.count(edr::field::kRegValue));
+    event = encode(12, 2, EDR_EVT_REG_WRITE, 0, value, 2, 12, false);
+    CHECK(event.fields.at(edr::field::kRegValue) == "v");
+    event = encode(11, 2, EDR_EVT_REG_WRITE, 0, value, 2, 6, true);
+    CHECK(!event.fields.count(edr::field::kRegValue));
+    encode(12, 2, EDR_EVT_REG_WRITE, 0, value, 1, 6, true);
+    encode(12, 2, EDR_EVT_REG_WRITE, 0, nullptr, 2, 6, true);
+    event = encode(10, 2, EDR_EVT_REG_DELETE, 0, nullptr, 0, 6, true);
+    CHECK(!event.fields.count(edr::field::kRegOperation));
+    CHECK(!event.fields.count(edr::field::kRegValue));
+    event = encode(11, 2, EDR_EVT_REG_DELETE, 0, value, 2, 11, true);
+    CHECK(event.fields.at(edr::field::kRegOperation) == "delete_value");
+    event = encode(15, 2, EDR_EVT_REG_DELETE, 1, nullptr, 0, 15, false);
+    CHECK(event.fields.at(edr::field::kRegOperation) == "delete_key");
+    CHECK(event.fields.at(edr::field::kRegValue).empty());
+    event = encode(17, 2, EDR_EVT_REG_DELETE, 0, value, 2, 17, false);
+    CHECK(event.fields.at(edr::field::kRegValue) == "v");
+}
+
 static void TestParseDriverBlockEvent(void)
 {
     struct ::EDR_EVENT_HEADER hdr = {};
@@ -577,6 +640,12 @@ static void TestBuildDriverPolicy(void)
               p, (const unsigned short*)sibling.data(),
               (unsigned long)(sibling.size() * sizeof(wchar_t))) == 0);
 
+    const std::wstring samePrefix = match + L".backup";
+    CHECK(EdrPolicyEngineMatchFile(p, (const unsigned short*)samePrefix.data(),
+              (unsigned long)(samePrefix.size() * sizeof(wchar_t))) == 0);
+    const unsigned char loopback[] = {127, 0, 0, 1};
+    CHECK(EdrPolicyEngineIpv4IsSpecial(loopback) == 1);
+
     /* net rule 0 exact port; rule 1 is any-port */
     unsigned char ip[4] = {203, 0, 113, 7};
     CHECK(EdrPolicyEngineMatchNet(p, ip, 8443) == 1);
@@ -673,6 +742,7 @@ int main()
     TestWholeTableRejection();
     TestPolicyVersionConstants();
     TestKillProcessIoctlContract();
+    TestRegistryPayloadBounds();
     TestParseDriverBlockEvent();
     TestRenameDestinationIsOptional();
     TestParseDriverNetConnectEvent();

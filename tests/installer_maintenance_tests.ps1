@@ -186,6 +186,19 @@ try {
 
         # Simulate Windows reboot: edrdrv is now Stopped (demand-start).
         $script:svcState['edrdrv'] = 'Stopped'
+        $Action = 'Recover'
+        Invoke-EdrSetup
+        Invoke-EdrSetup
+        Check ($script:svcStart['edrdrv'] -eq 3 -and $script:svcState['edrdrv'] -eq 'Stopped') 'Startup recovery undid a planned reboot'
+        Check (Test-Path (Join-Path (Get-EdrMaintenanceRoot $DataDir) 'journal.json')) 'Startup discarded prepared state'
+        $TransactionId = '' # Manual WDM cancellation has no installer transaction ID.
+        $Action = 'Rollback'
+        Invoke-EdrSetup
+        Check ($script:svcStart['edrdrv'] -eq 1 -and $script:svcState['edrdrv'] -eq 'Running') 'Explicit cancellation failed'
+        $Action = 'PrepareMaintenanceReboot'
+        Invoke-EdrSetup
+        $script:svcState['edrdrv'] = 'Stopped'
+        $Action = 'Uninstall'
         $script:failStep = 'driver'
         $failedPostReboot = $false
         try { Invoke-EdrSetup } catch { $failedPostReboot = $_.Exception.Message -like '*Injected driver removal failure*' }

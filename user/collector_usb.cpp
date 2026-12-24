@@ -318,9 +318,8 @@ private:
             ev.fields[field::kUsbFileSystem] = drive.fileSystem;
         ev.fields[field::kUsbDeviceType] = "storage";
         if (m_bus != nullptr) {
-            const bool accepted = m_bus->Push(ev);
-            m_health.RecordEventSubmitted(!accepted);
-            if (accepted) m_emitCount.fetch_add(1);
+            if (m_health.RecordEventSubmitted(m_bus->PushDetailed(ev)))
+                m_emitCount.fetch_add(1);
         }
     }
 

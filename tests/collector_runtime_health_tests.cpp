@@ -1,3 +1,4 @@
+#include "driver_policy_session.h"
 #include "collector_runtime_health_tests.h"
 
 #include <windows.h>
@@ -56,9 +57,41 @@ std::string ToUtf8(const std::wstring& value) {
     return result;
 }
 
+void TestPolicySessionUsesOnlyCurrentConnection() {
+    unsigned attempts = 0;
+    edr::DriverPolicySession session([&]() {
+        ++attempts;
+        if (attempts == 3) throw 1;
+        return attempts != 1;
+    });
+    session.Poll(0);
+    CRH_CHECK(!session.IsConnected() && !session.Confirmed() && attempts == 0);
+    session.Connected();
+    session.Poll(20);
+    CRH_CHECK(session.IsConnected() && !session.Confirmed() && session.Errors() == 1);
+    session.Poll(30019);
+    CRH_CHECK(attempts == 1);
+    session.Poll(30020);
+    session.Poll(70000);
+    CRH_CHECK(session.Confirmed() && attempts == 2);
+    session.Disconnected();
+    session.Poll(70001);
+    CRH_CHECK(!session.Confirmed() && !session.IsConnected() && attempts == 2);
+    session.Connected();
+    session.Poll(70002);
+    CRH_CHECK(!session.Confirmed() && session.Errors() == 2);
+    session.Disconnected();
+    session.Connected();
+    session.Poll(70003);
+    CRH_CHECK(session.Confirmed() && attempts == 4);
+}
+
 void TestDriverHealthDoesNotRequireOpeningDevice() {
     std::unique_ptr<edr::ICollector> driver(edr::CreateDriverCollector());
     const auto sample = driver->GetHealthSnapshot();
+    CRH_CHECK(sample.counters.at("device_connected") == 0);
+    CRH_CHECK(sample.counters.at("policy_confirmed") == 0);
+    CRH_CHECK(sample.counters.at("policy_publish_errors") == 0);
     CRH_CHECK(sample.supported);
     CRH_CHECK(!sample.running);
     CRH_CHECK(sample.state == "stopped");
@@ -98,13 +131,17 @@ void TestDriverQueueCounterAppearsOnlyAfterStatsObservation() {
 void TestRuntimeHealthSeparatesSubmissionFromOverflow() {
     edr::CollectorRuntimeHealth health;
     health.WorkerStarted();
-    health.RecordEventSubmitted(false);
-    health.RecordEventSubmitted(true); // eviction of an older queued event
+    CRH_CHECK(health.RecordEventSubmitted(edr::EventPushResult::Accepted));
+    CRH_CHECK(health.RecordEventSubmitted(edr::EventPushResult::AcceptedWithEviction));
+    CRH_CHECK(!health.RecordEventSubmitted(edr::EventPushResult::Rejected));
     auto sample = health.Snapshot();
     CRH_CHECK(sample.running);
     CRH_CHECK(sample.state == "starting");
     CRH_CHECK(sample.counters.at("events_submitted") == 2);
     CRH_CHECK(sample.counters.at("bus_overflow_observed") == 1);
+    CRH_CHECK(sample.counters.at("bus_rejected") == 1);
+    CRH_CHECK(sample.busDropped == 2 && sample.eventsPushed == 2);
+    CRH_CHECK(sample.lastSuccess100ns == 0);
     health.RecordSnapshotSuccess();
     sample = health.Snapshot();
     CRH_CHECK(sample.state == "running");
@@ -196,6 +233,7 @@ void TestProcessPollReportsSuccessfulSnapshotAndStoppedState() {
 
 void RunCollectorRuntimeHealthTests() {
     std::fprintf(stderr, "[collector_health] stopped driver without device open\n");
+    TestPolicySessionUsesOnlyCurrentConnection();
     TestDriverHealthDoesNotRequireOpeningDevice();
     std::fprintf(stderr, "[collector_health] observed driver queue counter\n");
     TestDriverQueueCounterAppearsOnlyAfterStatsObservation();

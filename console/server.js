@@ -337,6 +337,16 @@ function normalizeNativeAlert(input, sourceId) {
         }
     }
     Object.keys(event).forEach(key => event[key] === undefined && delete event[key]);
+    const creationTimes = [input.createTime100ns, input.CreateTime100ns,
+        fields.createTime100ns, fields.CreateTime100ns, eventFields.createTime100ns,
+        eventFields.CreateTime100ns, event.createTime100ns, event.CreateTime100ns]
+        .filter(value => value !== undefined);
+    if (creationTimes.length) {
+        const exact = decimalUint64String(creationTimes[0], 'event.createTime100ns', true);
+        if (creationTimes.some(value => value !== exact))
+            throw new ValidationError('conflicting process creation time');
+        event.createTime100ns = exact;
+    }
     const mitreAttack = boundedStringArray(
         input.mitre_attack ?? event.mitre_attack, 'mitre_attack');
     const mitreTactic = boundedStringArray(
@@ -882,6 +892,26 @@ function mitreTechniques(alert) {
     return alert.mitre_attack || alert.event?.mitre_attack || [];
 }
 
+// The legacy top-level mode describes termination only. A peer that cannot
+// enforce the caller's expectation must never receive a simulated action.
+async function probeActionReadiness(client) {
+    try { return await client.readiness(); }
+    catch (cause) {
+        // This ID is for the probe, not for the as-yet unsent business request.
+        const error = new Error(cause.message, { cause });
+        error.code = cause.code;
+        error.dispatched = false;
+        throw error;
+    }
+}
+
+function actionMode(readiness, capability) {
+    const mode = readiness?.capabilities?.[capability];
+    if (capability === 'terminate' && mode !== readiness?.effective_mode) return undefined;
+    if (mode !== 'dry_run' && mode !== 'real') return undefined;
+    return readiness.expected_mode_version === 2 ? mode : 'local_only';
+}
+
 function createRuntime(options = {}) {
     const env = options.env || process.env;
     const dataDir = options.dataDir || __dirname;
@@ -966,6 +996,7 @@ function createRuntime(options = {}) {
     };
     const files = {
         alerts: path.join(dataDir, 'alerts.jsonl'),
+        rejections: path.join(dataDir, 'ingest-rejections.jsonl'),
         events: path.join(dataDir, 'events.jsonl'),
         audit: path.join(dataDir, 'audit.jsonl'),
         triage: path.join(dataDir, 'triage.jsonl'),
@@ -1056,6 +1087,13 @@ function createRuntime(options = {}) {
     const processes = new ProcessInventory();
     const wsClients = new Set();
     const recentAlerts = new Map();
+    function alertFingerprint(alert) {
+        return crypto.createHash('sha256').update(JSON.stringify([
+            alert.sourceId, alert.id || '', alert.rule, alert.timestamp, alert.event,
+        ])).digest('hex');
+    }
+    for (const alert of alerts.slice(-LIMITS.dedupIds))
+        recentAlerts.set(alertFingerprint(alert), true);
     const alertTriage = new Map();
     const triageHistory = [];
 
@@ -1278,15 +1316,13 @@ function createRuntime(options = {}) {
 
     function addAlert(alert) {
         assertIngestStorageReady('alerts');
-        const fingerprint = crypto.createHash('sha256').update(JSON.stringify([
-            alert.sourceId, alert.id || '', alert.rule, alert.timestamp, alert.event,
-        ])).digest('hex');
+        const fingerprint = alertFingerprint(alert);
         if (recentAlerts.has(fingerprint)) return false;
         appendIngestRecord('alerts', alert);
         recentAlerts.set(fingerprint, true);
         if (recentAlerts.size > LIMITS.dedupIds) recentAlerts.delete(recentAlerts.keys().next().value);
         alerts.push(alert);
-        if (alerts.length > LIMITS.alerts) alerts = alerts.slice(-Math.floor(LIMITS.alerts / 2));
+        if (alerts.length > LIMITS.alerts) alerts = alerts.slice(-LIMITS.alerts);
         broadcast('alert', decorateAlert(alert));
         return true;
     }
@@ -1329,6 +1365,28 @@ function createRuntime(options = {}) {
     }));
     app.use(express.static(path.join(__dirname, 'public')));
 
+    // Only authenticated, single-record schema errors are final. A proxy's
+    // generic 400, partial batch, auth failure or disk error is never an ACK.
+    function rejectIngest(req, res, next, error) {
+        if (!(error instanceof ValidationError) || Array.isArray(req.body) ||
+            req.get('X-EDR-Rejection-Receipt') !== 'sha256-v1' || !req.rawJsonBody)
+            return next(error);
+        try {
+            const file = withinDataDir(files.rejections);
+            const size = fs.statSync(file, { throwIfNoEntry: false })?.size ?? 0;
+            if (size >= 16 * 1024 * 1024) throw new Error('ingest rejection evidence quota exhausted');
+            const sha256 = crypto.createHash('sha256').update(req.rawJsonBody).digest('hex');
+            appendJsonLineImpl(file, {
+                timestamp: new Date().toISOString(), sourceId: req.auth.sourceId,
+                route: req.path, reason: 'invalid_payload', sha256, bytes: Buffer.byteLength(req.rawJsonBody),
+            }, true);
+            return res.set('X-EDR-Rejected-SHA256', sha256).status(400).json({ error: error.message });
+        } catch (storageError) {
+            logger.error('[edr-console] rejection evidence unavailable', storageError.message);
+            return next(new IngestStorageUnavailableError());
+        }
+    }
+
     app.post('/ingest', auth('ingest'), (req, res, next) => {
         try {
             const sourceId = isObject(req.body) && req.body.sourceId !== undefined
@@ -1337,7 +1395,7 @@ function createRuntime(options = {}) {
             const alert = normalizeNativeAlert(req.body, sourceId);
             const dedup = !addAlert(alert);
             res.json({ ok: true, dedup, alert: decorateAlert(alert) });
-        } catch (error) { next(error); }
+        } catch (error) { return rejectIngest(req, res, next, error); }
     });
 
     app.post('/ingest/falco', auth('ingest'), (req, res, next) => {
@@ -1360,7 +1418,7 @@ function createRuntime(options = {}) {
                 else dedup += 1;
             }
             res.json({ ok: true, accepted, dedup });
-        } catch (error) { next(error); }
+        } catch (error) { return rejectIngest(req, res, next, error); }
     });
 
     app.get('/api/alerts', auth('read'), async (req, res, next) => {
@@ -1463,6 +1521,7 @@ function createRuntime(options = {}) {
     app.get('/api/stats', auth('read'), (_req, res) => {
         const stats = {
             total: alerts.length,
+            alertWindow: { limit: LIMITS.alerts, retained: alerts.length },
             open: 0,
             endpoints: endpointInventory().length,
             events: events.length,
@@ -1643,23 +1702,38 @@ function createRuntime(options = {}) {
         } catch (error) { next(error); }
     });
 
-    app.get('/api/alerts/:caseId/activity', auth('read'), (req, res, next) => {
+    async function findAlertWindow(res, caseId) {
+        const loaded = await ledgerQueryGate.run(() => verifiedAlerts());
+        if (ledgerUnavailable(res, loaded)) return null;
+        snapshotHeaders(res, loaded);
+        const alert = loaded.records.find(item => alertCaseId(item) === caseId);
+        if (alert) return { alert, records: loaded.records };
+        const incomplete = loaded.completeness.status !== 'complete';
+        res.status(incomplete ? 503 : 404).json({
+            error: incomplete ? 'alert lookup incomplete within retained history' : 'alert not found',
+            code: incomplete ? 'ledger_window_incomplete' : 'alert_not_found',
+            ...snapshotMetadata(loaded),
+        });
+        return null;
+    }
+
+    app.get('/api/alerts/:caseId/activity', auth('read'), async (req, res, next) => {
         try {
             const caseId = boundedString(req.params.caseId, 'caseId', 64, true);
-            if (!alerts.some(alert => alertCaseId(alert) === caseId))
-                return res.status(404).json({ error: 'alert not found' });
+            if (!await findAlertWindow(res, caseId)) return;
             return res.json(triageHistory.filter(activity => activity.caseId === caseId).slice().reverse());
         } catch (error) { return next(error); }
     });
 
     /* Similar alerts: same rule + same source, for clustering/review. */
-    app.get('/api/alerts/:caseId/similar', auth('read'), (req, res, next) => {
+    app.get('/api/alerts/:caseId/similar', auth('read'), async (req, res, next) => {
         try {
             const caseId = boundedString(req.params.caseId, 'caseId', 64, true);
-            const alert = alerts.find(item => alertCaseId(item) === caseId);
-            if (!alert) return res.status(404).json({ error: 'alert not found' });
+            const window = await findAlertWindow(res, caseId);
+            if (!window) return;
+            const alert = window.alert;
             const limit = Math.min(Math.max(Number.parseInt(req.query.limit, 10) || 20, 1), LIMITS.queryLimit);
-            const similar = alerts
+            const similar = window.records
                 .filter(item => item.rule === alert.rule && item.sourceId === alert.sourceId && alertCaseId(item) !== caseId)
                 .sort((left, right) => right.timestamp.localeCompare(left.timestamp))
                 .slice(0, limit)
@@ -1668,15 +1742,16 @@ function createRuntime(options = {}) {
         } catch (error) { return next(error); }
     });
 
-    app.patch('/api/alerts/:caseId/triage', auth('admin'), (req, res, next) => {
+    app.patch('/api/alerts/:caseId/triage', auth('admin'), async (req, res, next) => {
         try {
             if (Object.keys(req.query).length) throw new ValidationError('query parameters are not accepted');
             rejectDuplicateJsonKeys(req.rawJsonBody || '');
             if (!isObject(req.body)) throw new ValidationError('request body must be an object');
             exactKeys(req.body, ['status', 'note', 'assignee', 'priority'], 'request body');
             const caseId = boundedString(req.params.caseId, 'caseId', 64, true);
-            const alert = alerts.find(item => alertCaseId(item) === caseId);
-            if (!alert) return res.status(404).json({ error: 'alert not found' });
+            const window = await findAlertWindow(res, caseId);
+            if (!window) return;
+            const alert = window.alert;
             const status = boundedString(req.body.status, 'status', 32, true);
             if (!TRIAGE_STATUSES.has(status)) throw new ValidationError('status is not supported');
             const assignee = boundedString(req.body.assignee, 'assignee', 256) || '';
@@ -1705,7 +1780,7 @@ function createRuntime(options = {}) {
     });
 
     /* Batch triage: update status/note/assignee/priority for many cases. */
-    app.post('/api/alerts/triage/batch', auth('admin'), (req, res, next) => {
+    app.post('/api/alerts/triage/batch', auth('admin'), async (req, res, next) => {
         try {
             if (Object.keys(req.query).length) throw new ValidationError('query parameters are not accepted');
             rejectDuplicateJsonKeys(req.rawJsonBody || '');
@@ -1727,9 +1802,15 @@ function createRuntime(options = {}) {
             const now = new Date().toISOString();
             const updated = [];
             const missing = [];
+            const snapshot = await ledgerQueryGate.run(() => verifiedAlerts());
+            if (ledgerUnavailable(res, snapshot)) return;
+            snapshotHeaders(res, snapshot);
+            const index = new Map(snapshot.records.map(item => [alertCaseId(item), item]));
+            if (snapshot.completeness.status !== 'complete' && caseIds.some(id => !index.has(id)))
+                return res.status(503).json({ code: 'ledger_window_incomplete', ...snapshotMetadata(snapshot) });
             for (const rawCaseId of caseIds) {
                 const caseId = boundedString(rawCaseId, 'caseId', 64, true);
-                const alert = alerts.find(item => alertCaseId(item) === caseId);
+                const alert = index.get(caseId);
                 if (!alert) { missing.push(caseId); continue; }
                 const previous = alertTriage.get(caseId);
                 const activity = {
@@ -1795,17 +1876,39 @@ function createRuntime(options = {}) {
         } catch (error) { return next(error); }
     });
 
-    app.get('/api/process-tree', auth('read'), (_req, res) => {
+    app.get('/api/process-tree', auth('read'), (req, res) => {
         const inventory = processes.metadata();
-        const nodes = [...processes.values()].map(process => ({ ...process, inventory, children: [] }));
-        const byKey = new Map(nodes.map(node => [node.processKey, node]));
-        const roots = [];
-        for (const node of nodes) {
-            const parent = byKey.get(node.parentProcessKey);
-            if (parent && parent !== node) parent.children.push(node);
-            else roots.push(node);
+        const limit = boundedInteger(req.query.max_nodes, 'max_nodes') ?? processes.maxProcesses;
+        if (!limit || limit > processes.maxProcesses || Array.isArray(req.query.max_nodes))
+            throw new ValidationError('max_nodes is outside the process inventory budget');
+        const children = new Map();
+        const top = [];
+        for (const process of processes.values()) {
+            const parent = processes.get(process.parentProcessKey);
+            if (!parent || parent === process) top.push(process);
+            else {
+                if (!children.has(parent)) children.set(parent, []);
+                children.get(parent).push(process);
+            }
         }
-        res.json(roots);
+        // Only materialize the requested prefix. Missing cyclic components
+        // must not be reported as a complete empty inventory.
+        const roots = [];
+        const stack = [{ rows: top, output: roots, index: 0 }];
+        let emitted = 0;
+        while (stack.length && emitted < limit) {
+            const level = stack[stack.length - 1];
+            if (level.index >= level.rows.length) { stack.pop(); continue; }
+            const process = level.rows[level.index++];
+            const node = { ...process, inventory, children: [] };
+            level.output.push(node);
+            emitted++;
+            if (stack.length < 64 && children.has(process))
+                stack.push({ rows: children.get(process), output: node.children, index: 0 });
+        }
+        const clipped = emitted < processes.size;
+        if (clipped) for (const root of roots) root.query_truncated = true;
+        res.set('X-EDR-Tree-Truncated', String(clipped)).json(roots);
     });
 
     app.get('/api/process-timeline', auth('read'), (req, res, next) => {
@@ -2038,10 +2141,9 @@ function createRuntime(options = {}) {
                     }
                     if (responseFoundationEnabled && responseClient) {
                         try {
-                            const readiness = await responseClient.readiness();
-                            const readinessMode = readiness === true ? 'dry_run' :
-                                readiness && readiness.effective_mode;
-                            if (realTerminationEnabled && readiness.effective_mode !== 'real') {
+                            const readiness = await probeActionReadiness(responseClient);
+                            const readinessMode = actionMode(readiness, action);
+                            if (realTerminationEnabled && readinessMode !== 'real') {
                                 appendJsonLine(files.audit, {
                                     timestamp: new Date().toISOString(), action,
                                     effective_mode: 'real', status: 'not_ready',
@@ -2052,7 +2154,7 @@ function createRuntime(options = {}) {
                             }
                             if (realTerminationEnabled) assertResponseAuditWritable(readiness);
                             if (!realTerminationEnabled && readinessMode !== 'dry_run') {
-                                if (readinessMode === 'real') {
+                                if (readinessMode === 'real' || readinessMode === 'local_only') {
                                     const audit = {
                                         timestamp: new Date().toISOString(), action,
                                         effective_mode: 'dry_run', status: 'local_only',
@@ -2072,7 +2174,7 @@ function createRuntime(options = {}) {
                                 return res.status(503).json({ ok: false, action,
                                     effective_mode: 'dry_run', status: 'native_not_ready', target });
                             }
-                            const result = await responseClient.terminate({ reason, target,
+                            const result = await responseClient.terminate({ expectedMode: readinessMode, reason, target,
                                 maxTreeSize, suspendBeforeTerminate });
                             if (realTerminationEnabled) {
                                 if (result.effective_mode !== 'real')
@@ -2106,14 +2208,14 @@ function createRuntime(options = {}) {
                             const uncertain = realTerminationEnabled && error.dispatched;
                             logger.warn('[edr-console] native response unavailable', error.message);
                             appendJsonLine(files.audit, {
-                                timestamp: new Date().toISOString(), action,
+                                timestamp: new Date().toISOString(), requestId: error.requestId, action,
                                 effective_mode: realTerminationEnabled ? 'real' : 'dry_run',
                                 status: error.code === 'EDR_RESPONSE_AUDIT_UNAVAILABLE' ? 'audit_failed' :
                                     (uncertain ? 'outcome_unknown' :
                                         (realTerminationEnabled ? 'not_ready' : 'native_unavailable')),
                                 reason, target, requestedBy: sourceIdentity(req.get('x-api-key')),
                             });
-                            return res.status(503).json({ ok: false, action,
+                            return res.status(503).json({ ok: false, requestId: error.requestId, action,
                                 effective_mode: realTerminationEnabled ? 'real' : 'dry_run',
                                 status: error.code === 'EDR_RESPONSE_AUDIT_UNAVAILABLE' ? 'audit_failed' :
                                     (uncertain ? 'outcome_unknown' :
@@ -2139,8 +2241,8 @@ function createRuntime(options = {}) {
                                 effective_mode: 'real', status: 'not_ready', target });
                         }
                         try {
-                            const readiness = await responseClient.readiness();
-                            if (readiness.capabilities?.quarantine !== 'real') {
+                            const readiness = await probeActionReadiness(responseClient);
+                            if (actionMode(readiness, 'quarantine') !== 'real') {
                                 appendJsonLine(files.audit, {
                                     timestamp: new Date().toISOString(), action,
                                     effective_mode: 'real', status: 'native_not_ready', reason, target,
@@ -2150,7 +2252,7 @@ function createRuntime(options = {}) {
                                     effective_mode: 'real', status: 'native_not_ready', target });
                             }
                             assertResponseAuditWritable(readiness);
-                            const result = await responseClient.quarantine({ reason, target });
+                            const result = await responseClient.quarantine({ expectedMode: 'real', reason, target });
                             if (result.effective_mode !== 'real')
                                 return res.status(503).json({ ok: false, action,
                                     effective_mode: 'real', status: 'outcome_unknown', target });
@@ -2173,11 +2275,11 @@ function createRuntime(options = {}) {
                                 (error.dispatched ? 'outcome_unknown' : 'native_unavailable');
                             logger.warn('[edr-console] native response unavailable', error.message);
                             appendJsonLine(files.audit, {
-                                timestamp: new Date().toISOString(), action,
+                                timestamp: new Date().toISOString(), requestId: error.requestId, action,
                                 effective_mode: 'real', status, reason, target,
                                 requestedBy: sourceIdentity(req.get('x-api-key')),
                             });
-                            return res.status(503).json({ ok: false, action,
+                            return res.status(503).json({ ok: false, requestId: error.requestId, action,
                                 effective_mode: 'real', status, target });
                         }
                     }
@@ -2222,13 +2324,12 @@ function createRuntime(options = {}) {
                 if (!enableReal || !responseFoundationEnabled || !responseClient) {
                     if (responseFoundationEnabled && responseClient) {
                         try {
-                            const readiness = await responseClient.readiness();
-                            const capabilityMode = readiness && readiness.capabilities &&
-                                readiness.capabilities[capabilityKey];
+                            const readiness = await probeActionReadiness(responseClient);
+                            const capabilityMode = actionMode(readiness, capabilityKey);
                             if (capabilityMode !== 'dry_run') {
                                 /* A console dry-run must never forward a suspend/resume to a
                                  * native channel whose matching capability is real. */
-                                if (capabilityMode === 'real') {
+                                if (capabilityMode === 'real' || capabilityMode === 'local_only') {
                                     const audit = {
                                         timestamp: new Date().toISOString(), action,
                                         effective_mode: 'dry_run', status: 'local_only', reason, target, requestedBy,
@@ -2245,7 +2346,7 @@ function createRuntime(options = {}) {
                                 appendJsonLine(files.audit, audit);
                                 return res.status(503).json({ ok: false, action, effective_mode: 'dry_run', status: 'native_not_ready', target });
                             }
-                            const result = await responseClient[clientMethod]({ reason, target });
+                            const result = await responseClient[clientMethod]({ expectedMode: 'dry_run', reason, target });
                             if (result.effective_mode === 'dry_run') {
                                 let consoleAuditWritten = true;
                                 try {
@@ -2272,10 +2373,10 @@ function createRuntime(options = {}) {
                             const status = dispatched ? 'outcome_unknown' : 'native_not_ready';
                             logger.warn('[edr-console] native response unavailable', error.message);
                             appendJsonLine(files.audit, {
-                                timestamp: new Date().toISOString(), action,
+                                timestamp: new Date().toISOString(), requestId: error.requestId, action,
                                 effective_mode: 'dry_run', status, reason, target, requestedBy,
                             });
-                            return res.status(503).json({ ok: false, action, effective_mode: 'dry_run', status, target });
+                            return res.status(503).json({ ok: false, requestId: error.requestId, action, effective_mode: 'dry_run', status, target });
                         }
                     }
                     const audit = {
@@ -2286,8 +2387,8 @@ function createRuntime(options = {}) {
                     return res.status(503).json({ ok: false, action, effective_mode: 'dry_run', status: 'not_ready', target });
                 }
                 try {
-                    const readiness = await responseClient.readiness();
-                    if (readiness.capabilities?.[capabilityKey] !== 'real') {
+                    const readiness = await probeActionReadiness(responseClient);
+                    if (actionMode(readiness, capabilityKey) !== 'real') {
                         const audit = {
                             timestamp: new Date().toISOString(), action,
                             effective_mode: 'dry_run', status: 'native_not_ready', reason, target, requestedBy,
@@ -2296,7 +2397,7 @@ function createRuntime(options = {}) {
                         return res.status(503).json({ ok: false, action, effective_mode: 'dry_run', status: 'native_not_ready', target });
                     }
                     assertResponseAuditWritable(readiness);
-                    const result = await responseClient[clientMethod]({ reason, target });
+                    const result = await responseClient[clientMethod]({ expectedMode: 'real', reason, target });
                     if (result.effective_mode !== 'real') {
                         const audit = {
                             timestamp: new Date().toISOString(), action,
@@ -2324,10 +2425,10 @@ function createRuntime(options = {}) {
                         (dispatched ? 'outcome_unknown' : 'native_unavailable');
                     logger.warn('[edr-console] native response unavailable', error.message);
                     appendJsonLine(files.audit, {
-                        timestamp: new Date().toISOString(), action,
+                        timestamp: new Date().toISOString(), requestId: error.requestId, action,
                         effective_mode: 'real', status, reason, target, requestedBy,
                     });
-                    return res.status(503).json({ ok: false, action, effective_mode: 'real', status, target });
+                    return res.status(503).json({ ok: false, requestId: error.requestId, action, effective_mode: 'real', status, target });
                 }
             } catch (error) { return next(error); }
         };
@@ -2371,8 +2472,8 @@ function createRuntime(options = {}) {
                     effective_mode: 'real', status: 'not_ready', target });
             }
             try {
-                const readiness = await responseClient.readiness();
-                if (readiness.capabilities?.quarantine_restore !== 'real') {
+                const readiness = await probeActionReadiness(responseClient);
+                if (actionMode(readiness, 'quarantine_restore') !== 'real') {
                     appendJsonLine(files.audit, {
                         timestamp: new Date().toISOString(), action: 'restore_quarantine',
                         effective_mode: 'real', status: 'native_not_ready', reason, target,
@@ -2384,7 +2485,7 @@ function createRuntime(options = {}) {
                 }
                 assertResponseAuditWritable(readiness);
                 const result = await responseClient.restoreQuarantine({
-                    reason, sourceRequestId,
+                    expectedMode: 'real', reason, sourceRequestId,
                 });
                 if (result.effective_mode !== 'real')
                     return res.status(503).json({ ok: false,
@@ -2413,10 +2514,10 @@ function createRuntime(options = {}) {
                 logger.warn('[edr-console] native quarantine restore unavailable',
                     error.message);
                 appendJsonLine(files.audit, {
-                    timestamp: new Date().toISOString(), action: 'restore_quarantine',
+                    timestamp: new Date().toISOString(), requestId: error.requestId, action: 'restore_quarantine',
                     effective_mode: 'real', status, reason, target, requestedBy,
                 });
-                return res.status(503).json({ ok: false,
+                return res.status(503).json({ ok: false, requestId: error.requestId,
                     action: 'restore_quarantine', effective_mode: 'real',
                     status, target });
             }
@@ -2450,13 +2551,12 @@ function createRuntime(options = {}) {
             if (!realDeleteFileEnabled || !responseFoundationEnabled || !responseClient) {
                 if (responseFoundationEnabled && responseClient) {
                     try {
-                        const readiness = await responseClient.readiness();
-                        const deleteFileMode = readiness && readiness.capabilities &&
-                            readiness.capabilities.delete_file;
+                        const readiness = await probeActionReadiness(responseClient);
+                        const deleteFileMode = actionMode(readiness, 'delete_file');
                         if (deleteFileMode !== 'dry_run') {
                             /* A console dry-run must never forward a delete to a
                              * native channel whose delete_file capability is real. */
-                            if (deleteFileMode === 'real') {
+                            if (deleteFileMode === 'real' || deleteFileMode === 'local_only') {
                                 const audit = {
                                     timestamp: new Date().toISOString(), action: 'delete_file',
                                     effective_mode: 'dry_run', status: 'local_only', reason, target, requestedBy,
@@ -2473,7 +2573,7 @@ function createRuntime(options = {}) {
                             appendJsonLine(files.audit, audit);
                             return res.status(503).json({ ok: false, action: 'delete_file', effective_mode: 'dry_run', status: 'native_not_ready', target });
                         }
-                        const result = await responseClient.deleteFile({ reason, target });
+                        const result = await responseClient.deleteFile({ expectedMode: 'dry_run', reason, target });
                         if (result.effective_mode === 'dry_run') {
                             let consoleAuditWritten = true;
                             try {
@@ -2500,10 +2600,10 @@ function createRuntime(options = {}) {
                         const status = dispatched ? 'outcome_unknown' : 'native_not_ready';
                         logger.warn('[edr-console] native response unavailable', error.message);
                         appendJsonLine(files.audit, {
-                            timestamp: new Date().toISOString(), action: 'delete_file',
+                            timestamp: new Date().toISOString(), requestId: error.requestId, action: 'delete_file',
                             effective_mode: 'dry_run', status, reason, target, requestedBy,
                         });
-                        return res.status(503).json({ ok: false, action: 'delete_file', effective_mode: 'dry_run', status, target });
+                        return res.status(503).json({ ok: false, requestId: error.requestId, action: 'delete_file', effective_mode: 'dry_run', status, target });
                     }
                 }
                 const audit = {
@@ -2514,8 +2614,8 @@ function createRuntime(options = {}) {
                 return res.status(503).json({ ok: false, action: 'delete_file', effective_mode: 'dry_run', status: 'not_ready', target });
             }
             try {
-                const readiness = await responseClient.readiness();
-                if (readiness.capabilities?.delete_file !== 'real') {
+                const readiness = await probeActionReadiness(responseClient);
+                if (actionMode(readiness, 'delete_file') !== 'real') {
                     const audit = {
                         timestamp: new Date().toISOString(), action: 'delete_file',
                         effective_mode: 'dry_run', status: 'native_not_ready', reason, target, requestedBy,
@@ -2524,7 +2624,7 @@ function createRuntime(options = {}) {
                     return res.status(503).json({ ok: false, action: 'delete_file', effective_mode: 'dry_run', status: 'native_not_ready', target });
                 }
                 assertResponseAuditWritable(readiness);
-                const result = await responseClient.deleteFile({ reason, target });
+                const result = await responseClient.deleteFile({ expectedMode: 'real', reason, target });
                 if (result.effective_mode !== 'real') {
                     const audit = {
                         timestamp: new Date().toISOString(), action: 'delete_file',
@@ -2553,10 +2653,10 @@ function createRuntime(options = {}) {
                 const effectiveMode = 'real';
                 logger.warn('[edr-console] native response unavailable', error.message);
                 appendJsonLine(files.audit, {
-                    timestamp: new Date().toISOString(), action: 'delete_file',
+                    timestamp: new Date().toISOString(), requestId: error.requestId, action: 'delete_file',
                     effective_mode: effectiveMode, status, reason, target, requestedBy,
                 });
-                return res.status(503).json({ ok: false, action: 'delete_file', effective_mode: effectiveMode, status, target });
+                return res.status(503).json({ ok: false, requestId: error.requestId, action: 'delete_file', effective_mode: effectiveMode, status, target });
             }
         } catch (error) { return next(error); }
     });
@@ -2587,7 +2687,7 @@ function createRuntime(options = {}) {
                         effective_mode: 'real', status: 'not_ready' });
                 }
                 try {
-                    const readiness = await responseClient.readiness();
+                    const readiness = await probeActionReadiness(responseClient);
                     if (readiness.capabilities?.host_isolation !== 'real') {
                         appendJsonLine(files.audit, {
                             timestamp: new Date().toISOString(), action,
@@ -2621,11 +2721,11 @@ function createRuntime(options = {}) {
                         (error.dispatched ? 'outcome_unknown' : 'native_unavailable');
                     logger.warn('[edr-console] native response unavailable', error.message);
                     appendJsonLine(files.audit, {
-                        timestamp: new Date().toISOString(), action,
+                        timestamp: new Date().toISOString(), requestId: error.requestId, action,
                         effective_mode: 'real', status, reason,
                         requestedBy: sourceIdentity(req.get('x-api-key')),
                     });
-                    return res.status(503).json({ ok: false, action,
+                    return res.status(503).json({ ok: false, requestId: error.requestId, action,
                         effective_mode: 'real', status });
                 }
             } catch (error) { next(error); }
@@ -3240,17 +3340,15 @@ function createRuntime(options = {}) {
                                 if (evidence.chain_trust.status !== 'verified') requireVerifiedAlertEvidence();
                                 try {
                                     const readiness = await responseClient.readiness();
-                                    const readinessMode = readiness === true ? 'dry_run' : readiness && readiness.effective_mode;
+                                    const readinessMode = actionMode(readiness, action);
                                     if (enableReal) {
-                                        if ((action === 'terminate' &&
-                                            (readiness.effective_mode !== 'real' || readiness.capabilities?.terminate === 'dry_run')) ||
-                                            (action !== 'terminate' && readiness.capabilities?.[action] !== 'real')) {
+                                        if (readinessMode !== 'real') {
                                             status = 'not_ready';
                                             effectiveMode = 'real';
                                         } else {
                                             assertResponseAuditWritable(readiness);
                                             actionCallStarted = true;
-                                            const result = await responseClient[action]({ reason: stepReason, target });
+                                            const result = await responseClient[action]({ expectedMode: 'real', reason: stepReason, target });
                                             status = result.status || 'failed';
                                             effectiveMode = result.effective_mode || 'real';
                                             outcomeDetail = result;
@@ -3261,7 +3359,7 @@ function createRuntime(options = {}) {
                                         }
                                     } else {
                                         if (readinessMode !== 'dry_run') {
-                                            if (readinessMode === 'real') {
+                                            if (readinessMode === 'real' || readinessMode === 'local_only') {
                                                 status = 'local_only';
                                                 effectiveMode = 'dry_run';
                                             } else {
@@ -3270,7 +3368,7 @@ function createRuntime(options = {}) {
                                             }
                                         } else {
                                             actionCallStarted = true;
-                                            const result = await responseClient[action]({ reason: stepReason, target });
+                                            const result = await responseClient[action]({ expectedMode: 'dry_run', reason: stepReason, target });
                                             if (result.effective_mode === 'dry_run' && result.ok !== false) {
                                                 status = 'native_dry_run_accepted';
                                                 effectiveMode = 'dry_run';
@@ -3321,13 +3419,13 @@ function createRuntime(options = {}) {
                                 if (evidence.chain_trust.status !== 'verified') requireVerifiedAlertEvidence();
                                 try {
                                     const readiness = await responseClient.readiness();
-                                    if (readiness.capabilities?.quarantine !== 'real') {
+                                    if (actionMode(readiness, 'quarantine') !== 'real') {
                                         status = 'native_not_ready';
                                         effectiveMode = 'real';
                                     } else {
                                         assertResponseAuditWritable(readiness);
                                         actionCallStarted = true;
-                                        const result = await responseClient.quarantine({ reason: stepReason, target });
+                                        const result = await responseClient.quarantine({ expectedMode: 'real', reason: stepReason, target });
                                         if (result.effective_mode !== 'real') {
                                             status = 'outcome_unknown';
                                             effectiveMode = 'real';
@@ -4177,12 +4275,13 @@ function createRuntime(options = {}) {
         logger.warn('[edr-console] WebSocket unavailable');
     }
 
-    function start(port = Number.parseInt(env.PORT, 10) || 8080, host = env.EDR_BIND_HOST || '127.0.0.1') {
+    async function start(port = Number.parseInt(env.PORT, 10) || 8080, host = env.EDR_BIND_HOST || '127.0.0.1') {
         try {
             assertBindAllowed(deploymentSecurity, keys, host);
         } catch (error) {
             return Promise.reject(error);
         }
+        await require('./audit_chain').prepareAuditWriter(files.audit);
         return new Promise((resolve, reject) => {
             server.once('error', reject);
             server.listen(port, host, () => {

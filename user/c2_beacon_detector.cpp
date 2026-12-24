@@ -11,6 +11,7 @@
  * resets and the threshold must be re-met before fields are emitted again.
  */
 #include "c2_beacon_detector.h"
+#include "observation_identity.h"
 
 #include <windows.h>
 
@@ -90,13 +91,16 @@ bool C2BeaconDetector::Inspects(uint16_t type) {
 void C2BeaconDetector::PurgeExpired(uint64_t now100ns) {
     for (auto it = m_keys.begin(); it != m_keys.end();) {
         KeyState& state = it->second;
+        uint32_t qualified = 0;
         for (auto ep = state.endpoints.begin(); ep != state.endpoints.end();) {
-            if (now100ns >= ep->second.lastSeen100ns &&
-                now100ns - ep->second.lastSeen100ns > m_window100ns)
-                ep = state.endpoints.erase(ep);
-            else
-                ++ep;
+            auto& times = ep->second.times;
+            while (!times.empty() && now100ns - *times.begin() > m_window100ns)
+                times.erase(times.begin());
+            if (times.size() >= m_minConnectionsPerEndpoint) ++qualified;
+            if (times.empty()) ep = state.endpoints.erase(ep);
+            else ++ep;
         }
+        if (qualified < m_minRepeatEndpoints) state.flagged = false;
         if (state.endpoints.empty())
             it = m_keys.erase(it);
         else
@@ -108,7 +112,7 @@ void C2BeaconDetector::WriteState(Event& event, const KeyState& state) {
     uint32_t repeatCount = 0;
     std::vector<std::string> destinations;
     for (const auto& entry : state.endpoints) {
-        if (entry.second.count >= m_minConnectionsPerEndpoint) {
+        if (entry.second.times.size() >= m_minConnectionsPerEndpoint) {
             ++repeatCount;
             if (destinations.size() < 6)
                 destinations.push_back(entry.first);
@@ -127,10 +131,12 @@ void C2BeaconDetector::Enrich(Event& event) {
     if (!m_enabled || event.pid == 0) return;
 
     const uint64_t now = EventTime(event);
-    PurgeExpired(now);
+    m_watermark = (std::max)(m_watermark, now);
+    if (m_watermark - now > m_window100ns) return;
+    PurgeExpired(m_watermark);
 
     const std::string image = BaseName(FieldValue(event, field::kImage));
-    const std::string key = std::to_string(event.pid) + "@" + image;
+    const std::string key = ObservationIdentity(event, image);
 
     const std::string ip = FieldValue(event, field::kDstIp);
     const std::string port = FieldValue(event, field::kDstPort);
@@ -141,21 +147,20 @@ void C2BeaconDetector::Enrich(Event& event) {
     const std::string endpoint = ip + ":" + port;
 
     KeyState& state = m_keys[key];
-    auto existing = state.endpoints.find(endpoint);
-    if (existing == state.endpoints.end()) {
-        EndpointInfo info;
-        info.count = 1;
-        info.lastSeen100ns = now;
-        state.endpoints.emplace(endpoint, info);
-    } else {
-        ++existing->second.count;
-        existing->second.lastSeen100ns = now;
+    if (state.endpoints.size() >= 256 && !state.endpoints.count(endpoint)) {
+        auto oldest = std::min_element(state.endpoints.begin(), state.endpoints.end(),
+            [](const auto& a, const auto& b) { return *a.second.times.rbegin() < *b.second.times.rbegin(); });
+        state.endpoints.erase(oldest);
+        event.fields["c2_beacon_capacity_evicted"] = "true";
     }
-    state.lastSeen100ns = now;
+    auto& times = state.endpoints[endpoint].times;
+    times.insert(now);
+    if (times.size() > m_minConnectionsPerEndpoint) times.erase(times.begin());
+    state.lastSeen100ns = (std::max)(state.lastSeen100ns, now);
 
     uint32_t repeatCount = 0;
     for (const auto& entry : state.endpoints) {
-        if (entry.second.count >= m_minConnectionsPerEndpoint)
+        if (entry.second.times.size() >= m_minConnectionsPerEndpoint)
             ++repeatCount;
     }
 
